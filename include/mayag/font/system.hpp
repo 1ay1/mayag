@@ -292,6 +292,7 @@ using EnvLookup = const char* (*)(const char*);
         case target::os_kind::apple:
             under("HOME", "/Library/Fonts");
             dirs.emplace_back("/Library/Fonts");
+            dirs.emplace_back("/Network/Library/Fonts");
             dirs.emplace_back("/System/Library/Fonts");
             dirs.emplace_back("/System/Library/Fonts/Supplemental");
             break;
@@ -299,13 +300,30 @@ using EnvLookup = const char* (*)(const char*);
             under("WINDIR", "\\Fonts");
             under("LOCALAPPDATA", "\\Microsoft\\Windows\\Fonts");
             break;
-        default:   // the free desktops and every other POSIX
+        default: {   // the free desktops and every other POSIX
+            under("XDG_DATA_HOME", "/fonts");
             under("HOME", "/.local/share/fonts");
             under("HOME", "/.fonts");
+            // XDG_DATA_DIRS: where Flatpak, Nix and Snap profiles put theirs
+            if (const char* v = env("XDG_DATA_DIRS"); v != nullptr) {
+                std::string_view rest{v};
+                while (!rest.empty()) {
+                    const auto colon = rest.find(':');
+                    const std::string_view d = rest.substr(0, colon);
+                    if (!d.empty()) dirs.emplace_back(std::string{d} + "/fonts");
+                    rest = colon == std::string_view::npos ? std::string_view{} : rest.substr(colon + 1);
+                }
+            }
             dirs.emplace_back("/usr/share/fonts");
             dirs.emplace_back("/usr/local/share/fonts");
             dirs.emplace_back("/run/host/fonts");        // flatpak
+            // one directory named twice (XDG_DATA_DIRS lists /usr/share): once
+            std::vector<std::filesystem::path> once;
+            for (auto& d : dirs)
+                if (std::find(once.begin(), once.end(), d) == once.end()) once.push_back(std::move(d));
+            dirs = std::move(once);
             break;
+        }
     }
     return dirs;
 }
@@ -616,6 +634,13 @@ inline void save_cache(const std::string& path,
 
 }  // namespace detail
 
+/// A family as a typeface menu shows it.
+struct FamilyInfo {
+    std::string name;
+    bool        monospace = false;   ///< every cut fixed-pitch: a terminal's choice
+    std::uint16_t faces = 0;         ///< weights and slants installed
+};
+
 /// The enumerated system fonts. Built once, then queried.
 class Database {
   public:
@@ -632,6 +657,9 @@ class Database {
 
     [[nodiscard]] const std::vector<FontEntry>& entries() const noexcept { return entries_; }
     [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+    /// Every installed family a typeface menu can offer, by name (see
+    /// build_families): built once with the scan, no face opened.
+    [[nodiscard]] const std::vector<FamilyInfo>& families() const noexcept { return families_; }
 
     /// Find by family name, case-insensitively, choosing the face whose
     /// weight and slant are closest to what was asked for.
@@ -732,6 +760,10 @@ class Database {
 
   private:
     void scan() {
+        scan_entries();
+        build_families();
+    }
+    void scan_entries() {
         // Every directory under the font roots, with its mtime. Adding or
         // removing a font changes its directory's mtime, so this list is the
         // cache key (fontconfig's trick). The file list comes from the same
@@ -759,6 +791,29 @@ class Database {
     }
 
     std::vector<FontEntry> entries_;
+    std::vector<FamilyInfo> families_;
+
+    // One row per family a typeface menu can offer: it has a face this
+    // engine draws (outlines, not a colour/bitmap-only face) that covers
+    // Latin, its name doesn't start with '.' (Apple's private UI faces).
+    // Sorted by name, case-insensitively. Built from the scan, so it costs
+    // nothing beyond it -- no face is opened.
+    void build_families() {
+        std::unordered_map<std::string, std::size_t> at;
+        for (const auto& e : entries_) {
+            if (e.family.empty() || e.family.front() == '.' || !e.outlines || e.color || !e.has_latin()) continue;
+            const auto [it, fresh] = at.try_emplace(e.family, families_.size());
+            if (fresh) families_.push_back(FamilyInfo{e.family, e.monospace, 0});
+            FamilyInfo& f = families_[it->second];
+            f.monospace = f.monospace && e.monospace;   // every cut fixed-pitch, or it isn't a mono family
+            ++f.faces;
+        }
+        std::sort(families_.begin(), families_.end(), [](const FamilyInfo& a, const FamilyInfo& b) {
+            return std::lexicographical_compare(a.name.begin(), a.name.end(), b.name.begin(), b.name.end(), [](char x, char y) {
+                return std::tolower(static_cast<unsigned char>(x)) < std::tolower(static_cast<unsigned char>(y));
+            });
+        });
+    }
 };
 
 // ════════════════════════════════════════════════════════════════════════
@@ -1258,6 +1313,57 @@ struct AttachedFamily {
     std::size_t face = 0;  ///< its index in the stack (select_family)
 };
 
+/// A family's faces, opened (load_family) but not yet in any stack: the
+/// part of attaching a family that touches files, done on any thread.
+struct LoadedFamily {
+    struct Cut { std::shared_ptr<Face> face; std::uint16_t weight = 400; bool italic = false; };
+    std::string      name;   ///< the family's own name, as the database spells it
+    std::vector<Cut> cuts;   ///< the regular first; then every other static weight and slant
+    [[nodiscard]] bool empty() const noexcept { return cuts.empty(); }
+};
+
+/// Open the first installed family of `families`: its regular and, unless it
+/// is variable (one file plays every weight) or `all_cuts` is off (a menu
+/// row's preview needs only the regular), its other cuts. Empty when none is
+/// installed. Reads files: keep it off the UI thread.
+[[nodiscard]] inline LoadedFamily load_family(std::span<const std::string_view> families, bool all_cuts = true) {
+    LoadedFamily out;
+    const Database& db = Database::instance();
+    const FontEntry* e = db.first_available(families, 400, false);
+    if (e == nullptr) return out;
+    auto face = Face::from_file(e->path, e->face_index);
+    if (face == nullptr) return out;
+    const bool variable = face->is_variable();
+    out.name = e->family;
+    out.cuts.push_back({std::move(face), e->weight, e->italic});
+    if (!variable && all_cuts)
+        for (const auto& o : db.entries()) {
+            if (o.family != out.name || (o.path == e->path && o.face_index == e->face_index)) continue;
+            if (auto sib = Face::from_file(o.path, o.face_index)) out.cuts.push_back({std::move(sib), o.weight, o.italic});
+        }
+    return out;
+}
+[[nodiscard]] inline LoadedFamily load_family(std::string_view family, bool all_cuts = true) {
+    const std::array<std::string_view, 1> one{family};
+    return load_family(one, all_cuts);
+}
+
+/// Put a loaded family in `stack` as `role` (the stack's owner, on its
+/// thread). Nothing when `f` is empty. Faces the stack already holds (the
+/// same family attached before, from a cache) are reused, not added again.
+inline std::optional<AttachedFamily> attach_loaded(FontStack& stack, FontFamily role, const LoadedFamily& f) {
+    if (f.empty()) return std::nullopt;
+    if (const auto have = stack.face_index(f.cuts.front().face.get())) {
+        (void)stack.select_family(role, *have);   // its siblings came with it the first time
+        stack.name_family(role, f.name);
+        return AttachedFamily{f.name, *have};
+    }
+    const std::size_t at = stack.add_family(role, f.cuts.front().face);
+    stack.name_family(role, f.name);
+    for (std::size_t i = 1; i < f.cuts.size(); ++i) stack.add_sibling(at, f.cuts[i].face, f.cuts[i].weight, f.cuts[i].italic);
+    return AttachedFamily{f.name, at};
+}
+
 /// Give `stack` a face for a family ROLE, chosen from a preference list
 /// (`font-family: a, b, c`), with every other static weight and slant of
 /// that family attached as siblings so bold and italic runs use the real
@@ -1266,24 +1372,9 @@ struct AttachedFamily {
 /// falls back to the UI chain).
 inline std::optional<AttachedFamily> attach_family(FontStack& stack, FontFamily role,
                                                    std::span<const std::string_view> families = {}) {
-    const Database& db = Database::instance();
     const auto defaults = mono_font_families();
     if (families.empty() && role == FontFamily::mono) families = defaults;
-    const FontEntry* e = db.first_available(families, 400, false);
-    if (e == nullptr) return std::nullopt;
-    auto face = Face::from_file(e->path, e->face_index);
-    if (face == nullptr) return std::nullopt;
-    const bool variable = face->is_variable();
-    const std::string fam = e->family;
-    const std::size_t at = stack.add_family(role, std::move(face));
-    stack.name_family(role, fam);
-    if (!variable) {
-        for (const auto& o : db.entries()) {
-            if (o.family != fam || (o.path == e->path && o.face_index == e->face_index)) continue;
-            if (auto sib = Face::from_file(o.path, o.face_index)) stack.add_sibling(at, std::move(sib), o.weight, o.italic);
-        }
-    }
-    return AttachedFamily{fam, at};
+    return attach_loaded(stack, role, load_family(families));
 }
 
 }  // namespace mayag::typo::system

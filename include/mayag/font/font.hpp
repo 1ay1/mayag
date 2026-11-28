@@ -1194,10 +1194,27 @@ class FontStack : public Shaper {
         return family_names_[index_of(role)];
     }
     void name_family(FontFamily role, std::string name) { family_names_[index_of(role)] = std::move(name); }
+    /// Give `role` no face of its own again: its text falls back to the UI
+    /// chain until a face is attached (a role being reloaded with another
+    /// family must not show the old one meanwhile).
+    void unset_family(FontFamily role) {
+        if (family_face_[index_of(role)] == static_cast<std::size_t>(-1)) return;
+        family_face_[index_of(role)] = static_cast<std::size_t>(-1);
+        family_names_[index_of(role)].clear();
+        clear_shape_cache();
+    }
 
     [[nodiscard]] const Face* family_face(FontFamily role) const noexcept {
         const std::size_t i = family_face_[index_of(role)];
         return i < faces_.size() ? faces_[i].get() : nullptr;
+    }
+    /// Where `face` already sits in the stack, if it does: re-attaching a
+    /// family that was loaded before reuses its faces instead of adding them
+    /// again (a typeface menu being browsed back and forth).
+    [[nodiscard]] std::optional<std::size_t> face_index(const Face* face) const noexcept {
+        for (std::size_t i = 0; i < faces_.size(); ++i)
+            if (faces_[i].get() == face) return i;
+        return std::nullopt;
     }
 
     /// Register another weight/style of an already-added face (Menlo Bold for

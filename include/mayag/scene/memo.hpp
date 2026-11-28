@@ -182,6 +182,9 @@ class MemoCache {
     }
 
     void forget(std::uint64_t key) { entries_.erase(key); }
+    /// Every stored subtree is stale: a font role now resolves to another
+    /// face, so text measured and laid out before is the wrong size.
+    void forget_all() { entries_.clear(); }
 
     /// Why memo() hit or missed, since the last reset (MAYAG_FRAMESTATS).
     struct Stats { std::uint64_t hits = 0, miss_new = 0, miss_taken = 0, miss_unready = 0, miss_interaction = 0; } stats;

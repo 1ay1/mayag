@@ -176,6 +176,7 @@ class headless_app {
     void tick() {
         host_.pump(*cx_);
         host_.flush_handled(kernel_);
+        host_.take_fonts(kernel_);
         if (window_.driving_frames()) host_.tick_frame(kernel_, 1.0 / 60.0);
         const auto t = step();
         if (t.model_changed || host_.owes_frame() || window_.driving_frames()) draw();
@@ -353,6 +354,7 @@ class embedded_app {
             again_ = false;
             host_.pump(*cx_);
             host_.flush_handled(kernel_);
+            host_.take_fonts(kernel_);   // faces in, and their answers, before this step's view
             const auto t = kernel_.step(fwd_);
             if (t.quit() || kernel_.quitting()) { finish(t.exit.value_or(0)); break; }
             if (first_ || t.model_changed || host_.owes_frame()) {

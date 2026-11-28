@@ -9,6 +9,7 @@
 // and the window host (host.hpp) carries them out. `window_cmd<Msg>` is the
 // whole set, for a program that doesn't want to list them.
 
+#include "../core/font_family.hpp"
 #include "../platform/types.hpp"
 #include "../render/draw_list.hpp"
 
@@ -105,6 +106,38 @@ struct read_clipboard {
     template <class Id, class F, class M>
     static auto fmap_with(const Id& id, F&& f, ReadClipboard<M> e) -> ReadClipboard<std::invoke_result_t<F, const Id&, M>> {
         return {[id, f = std::forward<F>(f), g = std::move(e.make)](std::string s) { return f(id, g(std::move(s))); }};
+    }
+};
+
+/// Put an installed font family into a role of the app's font stack, to
+/// show text in it (a typeface picker: every installed family offered, each
+/// loaded when it is shown or chosen). The files are read off the UI
+/// thread; the faces join the stack between frames, and `done(name)` -- the
+/// family's own name, "" when it isn't installed -- is folded BEFORE the
+/// first frame drawn with them, so the app re-measures (a terminal's cell)
+/// in step with the new face. Loaded families are kept: choosing one again
+/// costs nothing. `all_cuts` off: the regular alone (a menu row's preview).
+///
+///     return LoadFont<Msg>{custom_family(0), "Iosevka", true,
+///                          [](std::string got) -> Msg { return FontIn{std::move(got)}; }};
+template <class Msg> struct LoadFont {
+    FontFamily  role = FontFamily::ui;
+    std::string family;
+    bool        all_cuts = true;
+    std::function<Msg(std::string)> done;
+};
+struct load_font {
+    static constexpr std::string_view name = "load_font";
+    template <class Msg> using type = LoadFont<Msg>;
+    template <class F, class M>
+    static auto fmap(F&& f, LoadFont<M> e) -> LoadFont<std::invoke_result_t<F, M>> {
+        return {e.role, std::move(e.family), e.all_cuts,
+                [f = std::forward<F>(f), g = std::move(e.done)](std::string s) { return f(g(std::move(s))); }};
+    }
+    template <class Id, class F, class M>
+    static auto fmap_with(const Id& id, F&& f, LoadFont<M> e) -> LoadFont<std::invoke_result_t<F, const Id&, M>> {
+        return {e.role, std::move(e.family), e.all_cuts,
+                [id, f = std::forward<F>(f), g = std::move(e.done)](std::string s) { return f(id, g(std::move(s))); }};
     }
 };
 

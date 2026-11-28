@@ -21,6 +21,7 @@
 
 #include "control.hpp"
 #include "knob.hpp"
+#include "scroll_view.hpp"
 #include "virtual_list.hpp"
 #include "../app/handlers.hpp"
 
@@ -109,12 +110,15 @@ template <ControlContext C>
 }
 
 /// The open list, for an Overlay. `filtered` = select_filter(opts, query);
-/// `hot` indexes into it. `pick(i)` (an option index) and `wheel(Vec2)`
-/// return the caller's messages.
-template <ControlContext C, class Pick, class Wheel>
+/// `hot` indexes into it. `pick(i)` (an option index) returns the caller's
+/// message for a click; `bind(ScrollOp)` one for a wheel or the scrollbar
+/// (scroll_view's: drag the thumb, click the track); `hover(k)` one for the
+/// pointer arriving on row k of `filtered` -- browsing with the pointer is
+/// trying, the same as the arrow keys.
+template <ControlContext C, class Pick, class Bind, class Hover>
 [[nodiscard]] inline Node select_menu(const C& c, std::string_view id, const std::vector<SelectOption>& opts,
                                       const std::vector<int>& filtered, int current, int hot, std::string_view query,
-                                      const ScrollState& sc, float width_px, Pick pick, Wheel wheel) {
+                                      const ScrollState& sc, float width_px, Pick pick, Bind bind, Hover hover) {
     const Theme& t = c.theme;
     const std::string base{id};
     const float fs = t.type(Tier::body);
@@ -145,10 +149,14 @@ template <ControlContext C, class Pick, class Wheel>
                 | bg(is_hot ? t.accent.fade(0.16f) : hov ? t.text_primary.fade(0.05f) : t.overlay.fade(0.0f))
                 | border(t.stroke(1), is_hot ? t.accent.fade(0.35f) : t.overlay.fade(0.0f))
                 | pointer_cursor | role(a11y::Role::menu_item) | label(o.label) | id_of(base, static_cast<std::size_t>(oi))
+                | on_enter([m = hover(k)] { return m; })
                 | on_click([m = pick(oi)] { return m; })).build();
     });
-    Node list = (v(std::move(rows)) | width(pct(100)) | height(list_h) | grow(1.0f, 1.0f) | min_size(0, kSelectRowH) | scroll(sc) | clip
-                 | on_scroll([wheel](const Scrolled& s) { return wheel(s.delta); })).build();
+    // the list in a scroll_view: a scrollbar that shows where in the list
+    // you are and how much there is (59 typefaces, 900 schemes), and can be
+    // dragged or clicked; the wheel scrolls it too
+    Node list = (node(scroll_view(c, base + ".list", sc, std::move(rows) | width(pct(100)), bind))
+                 | width(pct(100)) | height(list_h) | grow(1.0f, 1.0f) | min_size(0, kSelectRowH) | clip).build();
     if (n == 0)
         list = (h(text_owned("nothing matches") | font(fs) | fg(t.text_disabled)) | height(kSelectRowH * 2.0f)
                 | width(pct(100)) | center).build();
@@ -162,6 +170,16 @@ template <ControlContext C, class Pick, class Wheel>
               std::move(hints))
             | width(width_px) | bg(t.overlay) | border(t.stroke(1), t.border_strong) | radius(t.radius_medium) | clip
             | shadow(28.0f, rgba<0x00000080>, {0.0f, 10.0f}) | role(a11y::Role::menu) | label(id)).build();
+}
+
+/// The option indices a select menu scrolled to `sc` shows (and a row either
+/// side): what an app with costly options -- a typeface each -- prepares,
+/// and nothing more. `filtered` as select_filter returns it.
+[[nodiscard]] inline std::vector<int> select_visible(const std::vector<int>& filtered, const ScrollState& sc) {
+    const int n = static_cast<int>(filtered.size());
+    const int first = std::clamp(static_cast<int>(sc.offset.y / kSelectRowH) - 1, 0, std::max(n - 1, 0));
+    const int last = std::min(n, first + kSelectVisible + 3);
+    return {filtered.begin() + first, filtered.begin() + last};
 }
 
 /// Scroll a select menu so row `hot` is visible.

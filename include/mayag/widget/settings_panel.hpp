@@ -312,6 +312,11 @@ inline std::vector<int> menu_filtered(const SettingsPanelState& st, const std::v
     if (st.menu < 0 || static_cast<std::size_t>(st.menu) >= specs.size()) return {};
     return select_filter(setting_select_options(specs[static_cast<std::size_t>(st.menu)]), st.menu_query);
 }
+/// The options the open menu shows now (select_visible): an app whose
+/// options cost something to draw (typefaces) prepares these.
+inline std::vector<int> menu_visible(const SettingsPanelState& st, const std::vector<SettingSpec>& specs) {
+    return select_visible(menu_filtered(st, specs), st.menu_scroll);
+}
 inline void menu_move(SettingsPanelState& st, const std::vector<SettingSpec>& specs, int d, bool preview) {
     const auto f = menu_filtered(st, specs);
     if (f.empty()) return;
@@ -688,7 +693,16 @@ template <ControlContext C, class On>
                                                            settings_ops::close_menu(x, false);
                                                        }});
                                                    },
-                                                   [on](Vec2 d) { return on(SettingsOp{[d](SettingsPanelState& x) { x.menu_scroll.scroll_by(d); }}); }),
+                                                   [on](ScrollOp op) { return on(SettingsOp{[op = std::move(op)](SettingsPanelState& x) { op(x.menu_scroll); }}); },
+                                                   // the pointer on a row: it is the hot row, and tried live
+                                                   // (browsing is trying, as with the arrow keys)
+                                                   [on, i, filtered](int k) {
+                                                       return on(SettingsOp{[i, oi = filtered[static_cast<std::size_t>(k)], k](SettingsPanelState& x) {
+                                                           if (x.menu != static_cast<int>(i) || x.menu_hot == k) return;
+                                                           x.menu_hot = k;
+                                                           x.out.push_back({E::Op::set, i, static_cast<float>(oi), 0});
+                                                       }});
+                                                   }),
                             .id = part_id(id, kSetMenuPart),
                             .anchor_id = node_id(tid),
                             .placement = Placement::below_end,

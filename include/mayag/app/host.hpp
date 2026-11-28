@@ -62,6 +62,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -338,6 +339,11 @@ class window_host {
         // them on the very next turn (a message is pending), which draws.
         flush_handled(k);
         take_pastes(k);
+        // Font families read on the font lane: into the stack now, and their
+        // answers to the kernel -- which folds them on the very next turn. Not
+        // drawn this pass: the frame that first shows a new face is drawn
+        // after the program has answered it (re-measured a terminal cell).
+        if (take_fonts(k)) { draw_owed_ = true; return; }
 
         // The frame tick goes straight into the kernel on this thread (no
         // mailbox, no wake syscall) and is folded on the next turn, which
@@ -524,6 +530,7 @@ class window_host {
         const auto now = now_();
         if (window_wants_redraw()) return true;
         if (paste_ready()) return true;   // the clipboard lane has the text: fold its paste
+        if (font_ready()) return true;    // a font family is read: into the stack, then its answer
         if (external_loop_ && tick_pending_) return true;   // a display-link frame draws now
         // a scheduled step has come (a spinner's next glyph): a frame is owed
         if ((dirty_ || draw_owed_ || change_due(now)) && now >= next_draw_at(now)) return true;
@@ -559,7 +566,7 @@ class window_host {
         auto hint = wait_hint_inner();
         // A clipboard read in flight can't wake the loop itself (it is a
         // future, not a message): look again every millisecond until it lands.
-        if (!pastes_.empty()) hint = hint ? std::min(*hint, ns{1'000'000}) : ns{1'000'000};
+        if (!pastes_.empty() || !font_jobs_.empty() || !fonts_done_.empty()) hint = hint ? std::min(*hint, ns{1'000'000}) : ns{1'000'000};
         const double rep = window_repeat_in();
         if (rep < 0.0) return hint;
         const ns r{static_cast<std::int64_t>(rep * 1e9)};
@@ -645,6 +652,34 @@ class window_host {
         } else {
             return e.make(window_.get_clipboard());
         }
+    }
+    /// A font family into a role (effects.hpp, LoadFont): the files are read
+    /// on the font lane, one worker, in order; the faces join the stack in
+    /// take_fonts(), between frames, and `done` is folded before the first
+    /// frame that draws them. A family loaded before comes from the cache at
+    /// once. Scripted windows load inline (deterministic tests).
+    template <class Msg>
+    std::optional<Msg> handle(LoadFont<Msg> e) {
+        static_assert(std::same_as<Msg, typename P::Msg>, "LoadFont answers with the program's Msg");
+        if (font_trace()) ::mayag::diag::say("mayag: font  ask   role %zu  '%s'%s\n", index_of(e.role), e.family.c_str(), e.all_cuts ? "" : " (regular)");
+        std::string key = font_key(e.family, e.all_cuts);
+        const std::uint64_t seq = font_latest_[index_of(e.role)] = ++font_seq_;
+        // loaded before, or a scripted window (deterministic): ready now, but
+        // attached in take_fonts like any other, so the face and its answer
+        // land together, before the next view()
+        if (fonts_loaded_.contains(key) || platform::has<W, platform::cap::scripted>) {
+            if (!fonts_loaded_.contains(key)) fonts_loaded_[key] = typo::system::load_family(e.family, e.all_cuts);
+            fonts_done_.push_back({e.role, std::move(key), std::move(e.done), seq});
+            return std::nullopt;
+        }
+        if (!font_lane_) font_lane_.emplace(1u);
+        font_jobs_.push_back({e.role, std::move(key), std::move(e.done),
+                              font_lane_->submit(+[](std::stop_token, std::string fam, bool all) {
+                                  auto f = std::make_unique<typo::system::LoadedFamily>(typo::system::load_family(fam, all));
+                                  if (font_trace()) ::mayag::diag::say("mayag: font  read  '%s'  %zu cuts\n", fam.c_str(), f->cuts.size());
+                                  return FontBox{std::move(f)};
+                              }, std::move(e.family), e.all_cuts), seq});
+        return std::nullopt;
     }
     /// mayag::run: the world, in Cmd order, on the WORLD LANE (see effects.hpp):
     /// one worker, FIFO, so effects keep their order and a frame never waits
@@ -1601,6 +1636,38 @@ class window_host {
     [[nodiscard]] bool paste_ready() const {
         return !pastes_.empty() && pastes_.front().text.ready();
     }
+    /// Font families whose files are read: into the stack, in the order they
+    /// were asked for, and their answers into the kernel -- before view(), so
+    /// the frame that first draws a face is laid out with it.
+    template <class K>
+    bool take_fonts(K& k) {
+        bool any = false;
+        for (auto& d : std::exchange(fonts_done_, {})) {
+            if (d.seq != font_latest_[index_of(d.role)]) continue;   // a later ask for this role wins
+            const auto& f = fonts_loaded_[d.key];
+            attach_font(d.role, f);
+            k.dispatch(d.done(f.name));
+            any = true;
+        }
+        while (!font_jobs_.empty() && font_jobs_.front().loaded.ready()) {
+            FontJob j = std::move(font_jobs_.front());
+            font_jobs_.erase(font_jobs_.begin());
+            typo::system::LoadedFamily f;
+            try { if (auto r = j.loaded.try_take(); r && r->f) f = std::move(*r->f); } catch (...) {}
+            auto& kept = fonts_loaded_[j.key] = std::move(f);
+            // a later ask for this role (a menu browsed faster than faces
+            // load): kept for later, not shown
+            if (j.seq != font_latest_[index_of(j.role)]) continue;
+            attach_font(j.role, kept);
+            k.dispatch(j.done(kept.name));
+            dirty_ = true;
+            any = true;
+        }
+        return any;
+    }
+    [[nodiscard]] bool font_ready() const {
+        return !fonts_done_.empty() || (!font_jobs_.empty() && font_jobs_.front().loaded.ready());
+    }
 
   private:
     // ── tooltips ─────────────────────────────────────────────────────────
@@ -2172,6 +2239,39 @@ class window_host {
     };
     std::optional<jaal::kernel::pool> clip_lane_;
     std::vector<Paste>  pastes_;
+    // LoadFont: families read on the font lane, then kept by (name, cuts)
+    struct FontBox { std::unique_ptr<typo::system::LoadedFamily> f; };
+    struct FontJob {
+        FontFamily                                     role;
+        std::string                                    key;
+        std::function<typename P::Msg(std::string)>    done;   // runs on the loop
+        jaal::kernel::job_result<FontBox>              loaded;
+        std::uint64_t                                  seq = 0;   // the ask's order (font_latest_)
+    };
+    std::optional<jaal::kernel::pool> font_lane_;
+    std::vector<FontJob> font_jobs_;
+    struct FontDone { FontFamily role; std::string key; std::function<typename P::Msg(std::string)> done; std::uint64_t seq = 0; };
+    std::vector<FontDone> fonts_done_;   // ready at once (cached, scripted): attached by take_fonts
+    std::uint64_t font_seq_ = 0;
+    std::array<std::uint64_t, font_family_count> font_latest_{};   // per role: the newest ask, the only one shown
+    std::unordered_map<std::string, typo::system::LoadedFamily> fonts_loaded_;
+    [[nodiscard]] static std::string font_key(std::string_view fam, bool all) {
+        return std::string{fam} + (all ? "\x01" : "\x02");
+    }
+    /// MAYAG_FONT_TRACE=1: every LoadFont asked and every face attached.
+    [[nodiscard]] static bool font_trace() noexcept {
+        static const bool on = [] { const char* e = std::getenv("MAYAG_FONT_TRACE"); return e != nullptr && *e != '\0' && *e != '0'; }();
+        return on;
+    }
+    // A role to a loaded family (or to nothing, when it isn't installed).
+    // Every memoised subtree measured text with the old face: dropped.
+    void attach_font(FontFamily role, const typo::system::LoadedFamily& f) {
+        if (font_trace()) ::mayag::diag::say("mayag: font  in    role %zu  '%s'  %zu cuts\n", index_of(role), f.name.c_str(), f.cuts.size());
+        if (f.empty()) cfg_.fonts->unset_family(role);
+        else (void)typo::system::attach_loaded(*cfg_.fonts, role, f);
+        memos_.forget_all();
+        dirty_ = true;
+    }
     BusyLoopDetector    busy_{};
     bool                busy_warned_ = false;
     bool                input_since_render_ = false;

@@ -285,6 +285,18 @@ void test_every_os_table() {
     check(first_dir(K::apple) == "/home/u/Library/Fonts" && first_dir(K::windows) == "C:\\Windows\\Fonts" &&
               first_dir(K::gnu_linux) == "/home/u/.local/share/fonts",
           "font directories: the user's own first, on macOS, Windows and Linux");
+    {   // XDG: $XDG_DATA_HOME and every $XDG_DATA_DIRS entry (Flatpak, Nix), each directory once
+        const auto xdg = [](const char* v) -> const char* {
+            if (std::string_view{v} == "XDG_DATA_HOME") return "/home/u/.data";
+            if (std::string_view{v} == "XDG_DATA_DIRS") return "/nix/profile/share:/usr/share::/var/lib/flatpak/exports/share";
+            return fake_env(v);
+        };
+        const auto ds = d::font_directories(K::gnu_linux, xdg);
+        const auto has = [&](std::string_view p) { return std::ranges::count(ds, std::filesystem::path{p}); };
+        check(ds.front() == "/home/u/.data/fonts" && has("/nix/profile/share/fonts") == 1 &&
+                  has("/var/lib/flatpak/exports/share/fonts") == 1 && has("/usr/share/fonts") == 1,
+              "font directories: XDG data dirs searched, each once");
+    }
     check(d::cache_path(K::apple, fake_env) == "/home/u/Library/Caches/mayag/fonts.cache" &&
               d::cache_path(K::gnu_linux, fake_env) == "/home/u/.cache/mayag/fonts.cache" &&
               !d::cache_path(K::windows, fake_env).empty(),
