@@ -243,7 +243,9 @@ class window_host {
         if constexpr (std::same_as<time_point, std::chrono::steady_clock::time_point>) {
             if (!external_loop_ && cfg_.vsync) {
                 if (auto c = jaal::platform::display_clock::open()) {
-                    using H = typename Cx::reactor::handle;
+                    // The native reactor's type, as clock_reg_ is: a foreign-loop
+                    // context (embedded_app) has no `reactor` to ask.
+                    using H = jaal::platform::native_reactor::handle;
                     if (auto reg = cx.watch(static_cast<H>(c->handle().get()), jaal::interest::read, kClock)) {
                         dclock_.emplace(std::move(*c));
                         clock_reg_.emplace(std::move(*reg));
