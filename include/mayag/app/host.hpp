@@ -1446,8 +1446,10 @@ class window_host {
                 if (is_press) {
                     auto gone = overlays_.dismissed_by(*pos);
                     // a press on a menu's own trigger is the trigger's (it toggles), not "outside"
+                    bool on_trigger = false;
                     std::erase_if(gone, [&](std::uint64_t oid) {
-                        for (const auto& o : overlays_.items()) if (o.id == oid) return on_anchor(o, *pos);
+                        for (const auto& o : overlays_.items())
+                            if (o.id == oid && on_anchor(o, *pos)) { on_trigger = true; return true; }
                         return false;
                     });
                     if (!gone.empty()) {
@@ -1455,7 +1457,9 @@ class window_host {
                         dirty_ = true;
                         return;
                     }
-                    if (overlays_.captures_input()) return;
+                    // ...so it reaches the trigger, even though that menu captures
+                    // every other press (a select in a page, not inside a modal)
+                    if (overlays_.captures_input() && !on_trigger) return;
                 }
                 if (std::holds_alternative<MouseMove>(ev)) update_cursor();
             }

@@ -179,6 +179,7 @@ template <ControlContext C>
 /// A one- or two-letter mark for the foreground process.
 [[nodiscard]] inline const char* process_glyph(std::string_view p, bool remote = false) {
     if (remote || p == "ssh" || p == "mosh" || p == "et") return "\u21C4";
+    if (p == "settings") return "\u2699";
     if (p == "edit" || p == "vim" || p == "nvim" || p == "vi" || p == "hx" || p == "helix" || p == "nano" || p == "emacs" || p == "micro") return "\u270E";
     if (p == "cargo" || p == "make" || p == "ninja" || p == "cmake" || p == "go" || p == "gradle" || p == "bazel" || p == "zig") return "\u2699";
     if (p == "npm" || p == "node" || p == "pnpm" || p == "yarn" || p == "bun" || p == "deno") return "\u2B22";

@@ -793,7 +793,7 @@ template <ControlContext C, class On>
                   | grow() | height(pct(100)) | min_size(0, 0))
             | width(pct(100)) | height(pct(100)) | role(a11y::Role::dialog) | label(p.title)).build();
     if (p.windowed)
-        return (node(std::move(panel)) | width(pct(100)) | height(pct(100)) | clip | bg(t.background)).build();
+        return (node(std::move(panel)) | width(pct(100)) | height(pct(100)) | clip | bg(t.background) | id_of(base)).build();
     return (node(std::move(panel))
             | size(p.width, p.height) | clip | bg(t.background) | border(t.stroke(1), mix(t.background, t.text_primary, 0.16f))
             | radius(t.rounded(10.0f)) | shadow(40.0f, rgba<0x00000090>, {0.0f, 16.0f})).build();
