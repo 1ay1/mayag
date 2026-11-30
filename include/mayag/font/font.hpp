@@ -1662,6 +1662,10 @@ class FontStack : public Shaper {
         if (!params.ligatures) {
             feats.push_back({ot::make_tag('l', 'i', 'g', 'a'), 0});
             feats.push_back({ot::make_tag('c', 'l', 'i', 'g'), 0});
+            // coding fonts (Fira Code, JetBrains Mono, Lilex, ...) draw != as
+            // a sign through contextual alternates, not `liga`: off too, or
+            // "no ligatures" still turns code into maths
+            feats.push_back({ot::make_tag('c', 'a', 'l', 't'), 0});
         }
         const auto plan_lang = std::span<const std::uint32_t>{params.languages.data(),
             static_cast<std::size_t>(std::count_if(params.languages.begin(), params.languages.end(),

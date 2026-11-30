@@ -29,9 +29,22 @@ struct ChangedFile {
     bool        staged = false;
 };
 
+/// How a changes_panel is shown. `actions`: the Commit / Discard / Open PR
+/// buttons (off: a review that only reads). `note`: one quiet line under the
+/// header ("claude is writing src/x.cpp"). `diff_from`: the first diff line
+/// shown (the app scrolls it).
+struct ChangesPanelOptions {
+    bool        actions = true;
+    std::string note;
+    std::string empty = "No changes";
+    int         diff_from = 0;
+    int         diff_rows = 400;
+};
+
 template <ControlContext C>
 [[nodiscard]] inline Node changes_panel(const C& c, std::string_view id, std::string_view branch,
-                                        const std::vector<ChangedFile>& files, int chosen, const std::vector<DiffLine>& diff) {
+                                        const std::vector<ChangedFile>& files, int chosen, const std::vector<DiffLine>& diff,
+                                        const ChangesPanelOptions& op = {}) {
     const Theme& t = c.theme;
     int add = 0, rem = 0;
     std::vector<Node> rows;
@@ -68,13 +81,20 @@ template <ControlContext C>
                 text_owned("+" + std::to_string(add)) | font(t.type(Tier::small)) | semibold | fg(var::success),
                 text_owned("\u2212" + std::to_string(rem)) | font(t.type(Tier::small)) | semibold | fg(var::danger),
                 spacer(),
-                node(btn(changes_action::discard, "Discard", false, true)),
-                node(btn(changes_action::pr, "Open PR", false, false)),
-                node(btn(changes_action::commit, "Commit", true, false)))
+                when(op.actions, node(btn(changes_action::discard, "Discard", false, true))),
+                when(op.actions, node(btn(changes_action::pr, "Open PR", false, false))),
+                when(op.actions, node(btn(changes_action::commit, "Commit", true, false))))
                   | gap(t.spaced(8)) | align(Align::center) | pad(t.spaced(8), t.spaced(12)) | width(pct(100)) | bg(var::surface) | border(t.stroke(1), t.border),
+              when(!op.note.empty(), h(text_owned(op.note) | font(t.type(Tier::small)) | fg(var::text_secondary) | ellipsis | grow() | min_size(0, 0))
+                                       | pad(t.spaced(4), t.spaced(12)) | width(pct(100)) | bg(var::surface) | inner_shadow(0.0f, t.border, {0.0f, -1.0f})),
               h(v(v_list(std::move(rows), 1.0f)) | width(280) | pad(t.spaced(6)) | height(pct(100)) | border(t.stroke(1), t.border),
-                v(node(diff.empty() ? (v(text<"No changes"> | font(t.type(Tier::body)) | fg(var::text_disabled)) | pad(t.spaced(20))).build()
-                                    : diff_view(t, diff, t.type(Tier::body), 3)))
+                v(node(diff.empty() ? (v(text_owned(op.empty) | font(t.type(Tier::body)) | fg(var::text_disabled)) | pad(t.spaced(20))).build()
+                                    : [&] {
+                                          const auto a = std::clamp(op.diff_from, 0, static_cast<int>(diff.size()) - 1);
+                                          const auto b = std::min(static_cast<int>(diff.size()), a + std::max(op.diff_rows, 1));
+                                          const std::vector<DiffLine> part(diff.begin() + a, diff.begin() + b);
+                                          return diff_view(t, part, t.type(Tier::body), 3);
+                                      }()))
                     | grow() | min_size(0, 0) | pad(t.spaced(6), 0) | clip)
                   | grow() | width(pct(100)) | min_size(0, 0) | align(Align::stretch))
             | width(pct(100)) | height(pct(100)) | bg(var::background) | role(a11y::Role::group) | label("changes")).build();

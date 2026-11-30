@@ -86,7 +86,7 @@ struct DiffStats { int added = 0, removed = 0; };
                               | fg(var::text_disabled) | text_align(TextAlign::right) | width(gutter),
                           text_owned(sign) | font(size) | bold | fg(tone) | width(size * 1.2f)
                               | text_align(TextAlign::center),
-                          text_owned(l.text) | font(size) | no_ligatures
+                          text_owned(l.text) | font(size) | monospace | no_ligatures
                               | fg(l.op == Op::same ? t.text_secondary : tone) | grow())
                         | gap(t.spaced(6)) | align(Align::center) | pad(t.spaced(1), t.spaced(6)) | width(pct(100))
                         | bg(l.op == Op::same ? t.surface.fade(0.0f) : t.tint(tone, 0.10f))).build());
