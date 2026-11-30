@@ -222,6 +222,12 @@ struct FilePaneProps {
     /// leads the title band (side_tabs). Empty: none.
     std::vector<SideTab> views;
     int         view = 0;
+    /// Files open in the app's editor tabs (full paths, on this pane's
+    /// machine): their rows wear a dot -- hollow open, filled unsaved -- and
+    /// `active_file`'s (the editor in front) its edge, so the tree always
+    /// says what you are editing.
+    std::vector<std::string> open_files, dirty_files;
+    std::string active_file;
 };
 
 /// One row as shown: a top-level entry, or one inside an expanded folder.
@@ -1325,6 +1331,11 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         const bool drop_here = dragging && st.drag->over == static_cast<int>(q) && e.dir &&
                                std::find(st.drag->paths.begin(), st.drag->paths.end(), full) == st.drag->paths.end();
         const auto lit = sel && st.focused;
+        // open in an editor tab: a dot after the name (filled while unsaved);
+        // the file in front also gets the row's edge, so you see where you are
+        const bool in_editor = !e.dir && std::find(p.open_files.begin(), p.open_files.end(), full) != p.open_files.end();
+        const bool unsaved = in_editor && std::find(p.dirty_files.begin(), p.dirty_files.end(), full) != p.dirty_files.end();
+        const bool front = !e.dir && !p.active_file.empty() && full == p.active_file;
         Color<Srgb> name_col = e.dir ? ink : t.text_secondary;
         if (p.git && e.git) name_col = mix(name_col, git_col(e.git), e.git == '?' ? 0.4f : 0.55f);
         const Icon ic = e.dir ? (r.open ? Icon::folder_open : Icon::folder) : e.link ? Icon::link : kind == d::Kind::code ? Icon::file_code : Icon::file;
@@ -1334,13 +1345,14 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         const std::string size_full = e.dir ? std::string{} : d::human(e.size);
         const std::string git_s = p.git && e.git && !e.dir ? std::string(1, e.git == '?' ? 'U' : e.git == 'U' ? '!' : e.git) : std::string{};
         const float git_w = p.git && e.git ? (e.dir ? 5.0f : detail::text_advance(c, git_s, nf2, p.family)) + 7.0f : 0.0f;
+        const float dot_w = in_editor ? 6.0f + 7.0f : 0.0f;
         const float age_w = age_full.empty() ? 0.0f : detail::text_advance(c, age_full, nf2, p.family) + 7.0f;
         const float size_w = size_full.empty() ? 0.0f : detail::text_advance(c, size_full, nf2, p.family) + 7.0f;
         // the tree's chevron: a lane every row keeps once any folder is open, so names line up
         const bool tree = !st.expanded.empty() && st.filter.empty() && p.children;
         const float chev_w = tree ? 12.0f : 0.0f;
         // the row's inner width: the pane, less the list's and the row's padding and the scrollbar's lane
-        const float inner = p.width - 12.0f - 16.0f - 10.0f - ri - 7.0f - lead - chev_w;
+        const float inner = p.width - 12.0f - 16.0f - 10.0f - ri - 7.0f - lead - chev_w - dot_w;
         const float name_w = detail::text_advance(c, e.name, nf, p.family);
         // The name is what the row is for: when it doesn't fit, the age goes
         // first, then the size (the hover peek still shows both), and only
@@ -1385,6 +1397,10 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
             cells.push_back((h(fuzzy ? (fuzzy_text(e.name, r.hits, nf, name_col, t.accent) | family(p.family) | min_size(0, 0)).build()
                                      : (cell(std::move(shown), nf, name_col) | ellipsis | min_size(0, 0)).build())
                              | grow() | min_size(0, 0) | clip).build());
+            if (in_editor)   // open in an editor tab: hollow, or filled while unsaved
+                cells.push_back((box() | size(6.0f, 6.0f) | radius(3.0f) | bg(unsaved ? t.accent : paper.fade(0.0f))
+                                 | border(1.2f, front || unsaved ? t.accent : mix(t.accent, faint, 0.35f))
+                                 | tooltip(unsaved ? "open, unsaved" : "open in a tab")).build());
             if (p.git && e.git) {
                 const auto gc = git_col(e.git);
                 if (e.dir) cells.push_back((box() | size(5.0f, 5.0f) | radius(2.5f) | bg(gc)).build());
@@ -1449,6 +1465,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
                         | bg(row_bg) | when(cut_out, opacity(0.45f))
                         | when(drop_here, border(1.0f, t.accent.fade(0.7f)))
                         | when(lit, inner_shadow(0.0f, t.accent, {2.0f, 0.0f}))
+                        | when(!lit && front, inner_shadow(0.0f, t.accent.fade(0.55f), {2.0f, 0.0f}))
                         | when(!lit && e.fresh > 0.0f, inner_shadow(0.0f, t.accent.fade(e.fresh), {2.0f, 0.0f}))
                         | pointer_cursor | when(!dragging, tooltip(e.link && !e.target.empty() ? e.name + " \u2192 " + e.target : e.when)) | id_of_raw(rid)
                         // a press may begin a drag: remember what it would carry
