@@ -97,6 +97,17 @@ enum class TabMotion : std::uint8_t {
 /// When a tab shows its close button.
 enum class TabClose : std::uint8_t { hover, always, never };
 
+/// The strip's paper and its edge hairline in each style: what chrome beside
+/// it (a side panel's title band) wears to read as one line across the window.
+struct TabStripPaper { Color<Srgb> paper, hairline; };
+[[nodiscard]] inline TabStripPaper tab_strip_paper(const Theme& t, TabStripStyle s) {
+    if (s == TabStripStyle::line) {
+        const auto bar = mix(t.background, t.text_primary, 0.045f);
+        return {bar, mix(bar, t.text_primary, 0.08f)};
+    }
+    return {t.surface, t.border};
+}
+
 struct TabStripOptions {
     float inset_left = 0.0f;       ///< room for window controls (macOS traffic lights: 78)
     bool  show_numbers = false;    ///< ⌘ held: show ⌘1..9

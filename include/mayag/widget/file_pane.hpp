@@ -28,19 +28,26 @@
 #include "control.hpp"
 #include "fuzzy.hpp"
 #include "icons.hpp"
+#include "context_menu.hpp"
+#include "tab_strip.hpp"   // window_controls, for a panel that holds the window's corner
 #include "scroll_view.hpp"
+#include "text_field.hpp"
 #include "virtual_list.hpp"
 #include "../app/handlers.hpp"
+#include "../core/text_edit.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <initializer_list>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -72,9 +79,27 @@ struct FilePaneAction {
         download, upload, reveal, copy_path,
         follow,      ///< back to the shell's directory, and stay with it
         close,
+        // where you have been
+        back, forward,
+        expand,        ///< the tree opened folder `path`: list its entries
+        // the files themselves
+        create,        ///< make `path`: a folder when it ends in the separator; missing parents too
+        rename,        ///< `paths[0]` becomes `path`
+        trash,         ///< `paths` to the Trash (remote: deleted, after asking)
+        duplicate,     ///< `paths`, each beside itself ("name copy.ext")
+        copy, cut,     ///< `paths` onto the pane's clipboard
+        paste_into,    ///< the clipboard into folder `path`
+        move,          ///< `paths` into folder `path` (a drop); copied when `copy`
+        drop_shell,    ///< `paths` dropped on the terminal: typed at its prompt
+        new_tab,       ///< a terminal tab in folder `path`
+        open_external, ///< `path` in the OS's app for it
+        search,        ///< `path` is the filter: look for it across the project (⌘P)
+        undo,          ///< take back the last change to the files
     };
     Kind        kind = Kind::list;
     std::string path;
+    std::vector<std::string> paths;
+    bool        copy = false;
 };
 
 /// One row as shown: which entry, and which of its characters the filter matched.
@@ -82,6 +107,31 @@ struct FileShown {
     std::size_t i = 0;
     std::vector<std::uint16_t> hits;
     int score = 0;
+};
+
+/// A name being typed in place: a new file / folder, or a rename.
+struct FileNaming {
+    enum class Kind : std::uint8_t { create, rename } kind = Kind::create;
+    std::string   dir;            ///< the folder it goes in
+    std::string   from;           ///< rename: the path renamed
+    bool          folder = false; ///< create: a folder (a trailing / does the same)
+    TextEditState text;
+    std::string   error;          ///< why Enter can't take it yet
+    std::string   skip;           ///< the text of the key that began it (a, A, r): not typed in
+};
+/// The right-click menu: on row `row` (-1: the folder shown).
+struct FileMenu { int row = -1; int key = -1; bool at_pointer = true; Vec2 at{}; bool has_at = false; };
+/// Rows on their way somewhere: pressed, then dragged past the threshold.
+struct FileDrag {
+    int  from = -1;               ///< the row pressed
+    bool on = false;              ///< moved far enough to be a drag
+    bool copy = false;            ///< alt held at the press: copy, not move
+    std::vector<std::string> paths;
+    int  over = -1;               ///< the row under the pointer
+    bool shell = false;           ///< over the terminal: paste the paths
+    float grab_y = 0.0f;          ///< where in its row the press was
+    float row_w = 0.0f;           ///< the row's width (its local x past it: off the pane)
+    bool release = false;         ///< let go: the app drops it (file_pane_drop)
 };
 
 struct FilePaneState {
@@ -92,6 +142,15 @@ struct FilePaneState {
     bool          filtering = false;        ///< typing narrows the list (/)
     std::string   filter;
     FileSort      sort = FileSort::name;
+    bool          reverse = false;          ///< the sort turned around (S)
+    std::set<std::string> expanded;         ///< folders opened in place (the tree), by path
+    std::set<std::string> marked;           ///< a multiple selection, by path (empty: just `sel`)
+    int           anchor = -1;              ///< where a shift-extended selection started
+    std::optional<FileNaming> naming;
+    std::optional<FileMenu>   menu;
+    std::optional<FileDrag>   drag;
+    std::optional<Vec2>       menu_point;   ///< the last right-click (window px): where a menu opens
+    std::string               top;          ///< the folder shown (the app keeps it): never "opened" in its own tree
     std::vector<FilePaneAction> out;
 
     /// The last file_pane_view answer and what it was computed from: derived
@@ -102,7 +161,7 @@ struct FilePaneState {
         std::uint64_t fingerprint = 0;
         std::size_t   size = 0;
         std::string   filter;
-        bool          hidden = false, dirs = false, valid = false;
+        bool          hidden = false, dirs = false, valid = false, reverse = false;
         FileSort      sort = FileSort::name;
         std::shared_ptr<const std::vector<FileShown>> out;
     };
@@ -142,6 +201,32 @@ struct FilePaneProps {
     /// The face of names, paths and sizes (an app passes its terminal's or its
     /// interface's role).
     FontFamily  family = FontFamily::mono;
+    /// Expanded folders' entries, by the folder's path (the tree).
+    std::shared_ptr<const std::map<std::string, std::vector<FileEntry>>> children;
+    std::vector<std::string> clip;     ///< the pane's clipboard
+    bool        clip_cut = false;      ///< ...cut, not copied: those rows dim
+    std::string undo;                  ///< what ⌘Z takes back ("" = nothing)
+    bool        can_back = false, can_forward = false;   ///< the history has somewhere to go
+    /// The title band's height: the app passes its tab strip's, so the two
+    /// sit level and read as one line of chrome (0: its own 30 px).
+    float       title_h = 0.0f;
+    /// The band's paper and hairline (the strip's: tab_strip_paper); alpha 0 =
+    /// the theme's surface and border.
+    Color<Srgb> title_bg{}, title_line{};
+    /// The window's own − □ × at the band's outer end: a panel docked on
+    /// the right of a window with no system title bar holds its corner.
+    bool        window_controls = false;
+};
+
+/// One row as shown: a top-level entry, or one inside an expanded folder.
+struct FileRow {
+    const FileEntry* e = nullptr;     ///< null: the phantom row a new name is typed in
+    std::string_view dir;             ///< the folder it is in (a view into the props)
+    int         depth = 0;
+    bool        open = false;         ///< an expanded folder
+    bool        waiting = false;      ///< ...whose entries are still being listed
+    bool        phantom = false;
+    std::vector<std::uint16_t> hits;  ///< the filter's matched characters
 };
 
 namespace file_pane_detail {
@@ -282,30 +367,11 @@ enum class Kind : std::uint8_t { dir, code, config, doc, image, archive, exec, o
 
 /// The rows in the order shown: dotfiles hidden unless asked for (or the
 /// filter starts with "."), then either the filter's best matches first or
-/// the chosen sort, folders on top when `dirs_first`.
-[[nodiscard]] inline std::vector<FileShown> file_pane_view(const std::vector<FileEntry>& all, const FilePaneState& st,
-                                                           bool dirs_first = true) {
+/// the chosen sort (turned around by `reverse`), folders on top when
+/// `dirs_first`. Unmemoised: file_pane_view keeps the top level's answer.
+[[nodiscard]] inline std::vector<FileShown> file_pane_order(const std::vector<FileEntry>& all, const FilePaneState& st,
+                                                            bool dirs_first = true) {
     namespace d = file_pane_detail;
-    // The order depends only on the entries and four settings; a scroll, a
-    // hover or a selection change does not touch it. So the last answer is
-    // kept (per thread) and reused while those are the same -- sorting 3000
-    // names case-insensitively every frame was most of a scrolling frame's
-    // CPU in a big folder, and the key handler sorts again on every key.
-    auto& memo = st.view_memo;
-    std::uint64_t fp = 1469598103934665603ull;
-    const auto mix = [&](std::uint64_t x) { fp = (fp ^ x) * 1099511628211ull; };
-    for (const auto& e : all) {
-        mix(std::hash<std::string>{}(e.name));
-        mix(static_cast<std::uint64_t>(e.mtime) ^ (e.size << 1) ^ static_cast<std::uint64_t>(e.dir));
-    }
-    if (memo.valid && memo.out && memo.size == all.size() && memo.fingerprint == fp && memo.filter == st.filter &&
-        memo.hidden == st.show_hidden && memo.dirs == dirs_first && memo.sort == st.sort)
-        return *memo.out;
-    const auto remember = [&](std::vector<FileShown> v) {
-        memo = {fp, all.size(), st.filter, st.show_hidden, dirs_first, true, st.sort,
-                std::make_shared<const std::vector<FileShown>>(v)};
-        return v;
-    };
     std::vector<FileShown> v;
     v.reserve(all.size());
     const bool dot_query = !st.filter.empty() && st.filter[0] == '.';
@@ -321,12 +387,11 @@ enum class Kind : std::uint8_t { dir, code, config, doc, image, archive, exec, o
             if (a.score != b.score) return a.score > b.score;
             return d::ci_less(all[a.i].name, all[b.i].name);
         });
-        return remember(std::move(v));
+        return v;
     }
-    std::stable_sort(v.begin(), v.end(), [&](const FileShown& a, const FileShown& b) {
-        const auto& x = all[a.i];
-        const auto& y = all[b.i];
-        if (dirs_first && x.dir != y.dir) return x.dir;
+    // "before" in the chosen order; reversing turns that around but never
+    // the folders-first split (folders stay on top, as Finder and VS Code keep them)
+    const auto before = [&](const FileEntry& x, const FileEntry& y) {
         switch (st.sort) {
             case FileSort::modified: if (x.mtime != y.mtime) return x.mtime > y.mtime; break;
             case FileSort::size: if (!x.dir && !y.dir && x.size != y.size) return x.size > y.size; break;
@@ -338,31 +403,303 @@ enum class Kind : std::uint8_t { dir, code, config, doc, image, archive, exec, o
             case FileSort::name: break;
         }
         return d::ci_less(x.name, y.name);
+    };
+    std::stable_sort(v.begin(), v.end(), [&](const FileShown& a, const FileShown& b) {
+        const auto& x = all[a.i];
+        const auto& y = all[b.i];
+        if (dirs_first && x.dir != y.dir) return x.dir;
+        return st.reverse ? before(y, x) : before(x, y);
     });
-    return remember(std::move(v));
+    return v;
+}
+
+/// file_pane_order of the folder shown, remembered.
+[[nodiscard]] inline std::vector<FileShown> file_pane_view(const std::vector<FileEntry>& all, const FilePaneState& st,
+                                                           bool dirs_first = true) {
+    // The order depends only on the entries and five settings; a scroll, a
+    // hover or a selection change does not touch it. So the last answer is
+    // kept (per thread) and reused while those are the same -- sorting 3000
+    // names case-insensitively every frame was most of a scrolling frame's
+    // CPU in a big folder, and the key handler sorts again on every key.
+    auto& memo = st.view_memo;
+    std::uint64_t fp = 1469598103934665603ull;
+    const auto mix = [&](std::uint64_t x) { fp = (fp ^ x) * 1099511628211ull; };
+    for (const auto& e : all) {
+        mix(std::hash<std::string>{}(e.name));
+        mix(static_cast<std::uint64_t>(e.mtime) ^ (e.size << 1) ^ static_cast<std::uint64_t>(e.dir));
+    }
+    if (memo.valid && memo.out && memo.size == all.size() && memo.fingerprint == fp && memo.filter == st.filter &&
+        memo.hidden == st.show_hidden && memo.dirs == dirs_first && memo.sort == st.sort && memo.reverse == st.reverse)
+        return *memo.out;
+    auto v = file_pane_order(all, st, dirs_first);
+    memo = {fp, all.size(), st.filter, st.show_hidden, dirs_first, true, st.reverse, st.sort,
+            std::make_shared<const std::vector<FileShown>>(v)};
+    return v;
+}
+
+/// The whole path of a row.
+[[nodiscard]] inline std::string file_row_path(const FileRow& r, char sep) {
+    return r.e ? file_pane_detail::join(r.dir, r.e->name, sep) : std::string{r.dir};
+}
+
+/// Every row as shown, top to bottom: the folder's entries, each expanded
+/// folder's entries under it (indented, in the same order), and the row a
+/// new name is being typed into. While a filter narrows the list the tree is
+/// flat (the matches are what you are looking for). Cheap: pointers and
+/// views into `p` -- valid while `p` is.
+[[nodiscard]] inline std::vector<FileRow> file_pane_rows(const FilePaneProps& p, const FilePaneState& st) {
+    std::vector<FileRow> rows;
+    const auto top = file_pane_view(p.entries, st, p.dirs_first);
+    rows.reserve(top.size() + 1);
+    const bool tree = st.filter.empty() && p.children && !st.expanded.empty();
+    const bool creating = st.naming && st.naming->kind == FileNaming::Kind::create;
+    const auto phantom = [&](std::string_view dir, int depth) {
+        if (creating && st.naming->dir == dir) {
+            FileRow r; r.dir = dir; r.depth = depth; r.phantom = true;
+            rows.push_back(r);
+        }
+    };
+    // depth-first, bounded: a link loop can't recurse forever
+    const auto add = [&](auto&& self, const std::vector<FileEntry>& es, const std::vector<FileShown>& order,
+                         std::string_view dir, int depth) -> void {
+        for (const auto& s : order) {
+            const FileEntry& e = es[s.i];
+            FileRow r;
+            r.e = &e; r.dir = dir; r.depth = depth; r.hits = s.hits;
+            if (tree && e.dir && depth < 24) {
+                const std::string path = file_pane_detail::join(dir, e.name, p.sep);
+                if (st.expanded.count(path)) {
+                    r.open = true;
+                    const auto it = p.children->find(path);
+                    r.waiting = it == p.children->end();
+                    rows.push_back(std::move(r));
+                    if (it != p.children->end()) {
+                        phantom(it->first, depth + 1);
+                        FilePaneState flat = st;   // a child folder: the same order, no filter
+                        flat.filter.clear();
+                        self(self, it->second, file_pane_order(it->second, flat, p.dirs_first), it->first, depth + 1);
+                    }
+                    continue;
+                }
+            }
+            rows.push_back(std::move(r));
+        }
+    };
+    phantom(p.path, 0);
+    add(add, p.entries, top, p.path, 0);
+    return rows;
+}
+/// The rows point into the props: a temporary would leave them dangling.
+std::vector<FileRow> file_pane_rows(const FilePaneProps&&, const FilePaneState&) = delete;
+
+/// The paths a command acts on: the marked rows, else the one selected.
+[[nodiscard]] inline std::vector<std::string> file_pane_targets(const std::vector<FileRow>& rows, const FilePaneState& st, char sep) {
+    std::vector<std::string> out;
+    for (const auto& r : rows)
+        if (r.e && st.marked.count(file_row_path(r, sep))) out.push_back(file_row_path(r, sep));
+    if (out.empty() && st.sel >= 0 && st.sel < static_cast<int>(rows.size()) && rows[static_cast<std::size_t>(st.sel)].e)
+        out.push_back(file_row_path(rows[static_cast<std::size_t>(st.sel)], sep));
+    return out;
+}
+
+namespace file_pane_detail {
+/// Scroll so row `i` is on screen.
+inline void reveal_row(FilePaneState& s, int i, float rh) {
+    const float y = rh * static_cast<float>(i);
+    if (y < s.scroll.offset.y) s.scroll.offset.y = y;
+    else if (s.scroll.viewport.y > 0.0f && y + rh > s.scroll.offset.y + s.scroll.viewport.y)
+        s.scroll.offset.y = y + rh - s.scroll.viewport.y;
+}
+/// The part of a name a rename selects first: all but its extension
+/// (Finder, VS Code), the whole of a folder or a dotfile.
+[[nodiscard]] inline std::size_t stem_end(std::string_view name, bool dir) {
+    if (dir) return name.size();
+    const auto dot = name.find_last_of('.');
+    return dot == std::string_view::npos || dot == 0 ? name.size() : dot;
+}
+/// The last part of a path.
+[[nodiscard]] inline std::string_view leaf_of(std::string_view path) {
+    while (path.size() > 1 && (path.back() == '/' || path.back() == '\\')) path.remove_suffix(1);
+    const auto s = path.find_last_of("/\\");
+    return s == std::string_view::npos ? path : path.substr(s + 1);
+}
+/// What is wrong with `name` as a new entry of `dir` ("" = fine).
+[[nodiscard]] inline bool ci_equal(std::string_view a, std::string_view b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) { return lc(x) == lc(y); });
+}
+[[nodiscard]] inline std::string name_problem(std::string_view name, bool rename) {
+    if (name.empty() || name == "." || name == "..") return "a name, please";
+    if (name.find('\0') != std::string_view::npos) return "no NUL in a name";
+    if (rename && (name.find('/') != std::string_view::npos || name.find('\\') != std::string_view::npos))
+        return "a name, not a path (drag it to move it)";
+    if (name.size() > 255) return "too long";
+    return {};
+}
+}  // namespace file_pane_detail
+
+/// One entry of the right-click menu (and its keyboard twin): what it says,
+/// and the op it runs.
+struct FilePaneMenuEntry {
+    MenuItem   item;
+    FilePaneOp run;
+};
+
+namespace file_pane_detail {
+/// Begin typing a name in place: a new entry of `dir`, or `from` renamed
+/// (its stem selected, so typing replaces it and the extension stays).
+[[nodiscard]] inline FilePaneOp begin_naming(FileNaming::Kind kind, std::string dir, std::string from, std::string name, bool folder,
+                                             int sel) {
+    return FilePaneOp{[=](FilePaneState& s) {
+        FileNaming n;
+        n.kind = kind; n.dir = dir; n.from = from; n.folder = folder;
+        n.text.set(name);
+        n.text.anchor = 0;
+        n.text.caret = stem_end(name, folder);
+        s.naming = std::move(n);
+        s.menu.reset();
+        s.filter.clear(); s.filtering = false;
+        if (kind == FileNaming::Kind::create) {
+            s.sel = sel;
+            // a new entry of a folder below: open it (listed, if it never was) so the name shows in place
+            if (!dir.empty() && !s.expanded.count(dir) && dir != s.top) {
+                s.expanded.insert(dir);
+                s.out.push_back({FilePaneAction::Kind::expand, dir});
+            }
+        }
+        s.focused = true;
+    }};
+}
+/// Is a child of `dir` called `name` already? (`dir`'s entries as known)
+[[nodiscard]] inline bool name_taken(const FilePaneProps& p, std::string_view dir, std::string_view name) {
+    const std::vector<FileEntry>* es = nullptr;
+    if (dir == p.path) es = &p.entries;
+    else if (p.children)
+        if (const auto it = p.children->find(std::string{dir}); it != p.children->end()) es = &it->second;
+    if (!es) return false;
+    for (const auto& e : *es)
+        if (e.name.size() == name.size() && std::equal(e.name.begin(), e.name.end(), name.begin(), [](char a, char b) { return lc(a) == lc(b); }))
+            return true;
+    return false;
+}
+}  // namespace file_pane_detail
+
+/// What a right-click on row `row` (-1: the folder itself) offers, in order.
+/// The keys are the pane's own, so the menu teaches them.
+[[nodiscard]] inline std::vector<FilePaneMenuEntry> file_pane_menu(const FilePaneProps& p, const FilePaneState& st,
+                                                                    const std::vector<FileRow>& rows, int row) {
+    namespace d = file_pane_detail;
+    using A = FilePaneAction;
+    using NK = FileNaming::Kind;
+    std::vector<FilePaneMenuEntry> out;
+    const bool remote = !p.where.empty();
+    const auto emit = [](A::Kind kind, std::string path, std::vector<std::string> paths = {}) {
+        return FilePaneOp{[kind, path, paths](FilePaneState& s) { s.menu.reset(); s.out.push_back({kind, path, paths}); }};
+    };
+    const auto add = [&](std::string label, std::string key, FilePaneOp run, bool danger = false, bool enabled = true) {
+        MenuItem it; it.label = std::move(label); it.shortcut = std::move(key); it.danger = danger; it.enabled = enabled;
+        out.push_back({std::move(it), std::move(run)});
+    };
+    const auto rule = [&] { MenuItem it; it.separator = true; out.push_back({it, FilePaneOp{[](FilePaneState&) {}}}); };
+    const FileRow* r = row >= 0 && row < static_cast<int>(rows.size()) ? &rows[static_cast<std::size_t>(row)] : nullptr;
+    if (r && !r->e) r = nullptr;
+    const std::vector<std::string> targets = r ? file_pane_targets(rows, st, p.sep) : std::vector<std::string>{};
+    const std::size_t n = targets.size();
+    const std::string many = n > 1 ? " " + std::to_string(n) + " items" : std::string{};
+    const std::string path = r ? file_row_path(*r, p.sep) : p.path;
+    const bool dir = r ? r->e->dir || (r->e->link && r->e->target.empty()) : true;
+    // where a new entry or a paste lands: an open tree folder, else beside the row
+    const std::string into = !r ? p.path : r->e->dir ? path : std::string{r->dir};
+    const std::string_view into_dir = into;
+    const int sel = st.sel;
+    if (r) {
+        if (r->e->dir) add("Open", "\u23CE", emit(A::Kind::list, path));
+        else add(remote ? "Open in an editor tab" : "Open", "\u23CE", emit(A::Kind::open, path));
+        if (!remote) add(r->e->dir ? "Open in the file manager" : "Open with its app", "O", emit(A::Kind::open_external, path));
+        if (r->e->dir && !remote) add("New terminal here", "t", emit(A::Kind::new_tab, path));
+        if (r->e->dir) add("cd here in the shell", "tab", emit(A::Kind::cd, path));
+        add("Paste path in the shell", "\u2325\u23CE", emit(A::Kind::drop_shell, {}, targets));
+        rule();
+    }
+    add("New file", "a", d::begin_naming(NK::create, into, {}, {}, false, sel));
+    add("New folder", "A", d::begin_naming(NK::create, into, {}, {}, true, sel));
+    rule();
+    if (r) {
+        add("Cut" + many, "x", emit(A::Kind::cut, {}, targets));
+        add("Copy" + many, "y", emit(A::Kind::copy, {}, targets));
+    }
+    add(p.clip.empty() ? std::string{"Paste"} : "Paste " + std::to_string(p.clip.size()) + (p.clip.size() == 1 ? " item" : " items") + " here",
+        "p", emit(A::Kind::paste_into, into), false, !p.clip.empty());
+    if (r) {
+        add("Duplicate" + many, "\u2318D", emit(A::Kind::duplicate, {}, targets));
+        rule();
+        add("Copy path", "Y", emit(A::Kind::copy_path, path));
+        add("Rename\u2026", "r", d::begin_naming(NK::rename, std::string{r->dir}, path, r->e->name, r->e->dir, sel), false, n <= 1);
+        add(remote ? "Delete" + many + "\u2026" : "Move" + many + " to the Trash", remote ? "d" : "d", emit(A::Kind::trash, {}, targets), true);
+        if (remote) { rule(); add("Download" + many, "g", emit(A::Kind::download, path, targets)); }
+        else { rule(); add("Reveal in the file manager", "o", emit(A::Kind::reveal, path)); }
+    } else {
+        add("Copy path", "Y", emit(A::Kind::copy_path, p.path));
+        if (!remote) add("New terminal here", "t", emit(A::Kind::new_tab, p.path));
+        if (remote) add("Upload here\u2026", "u", emit(A::Kind::upload, p.path));
+        else add("Reveal in the file manager", "o", emit(A::Kind::reveal, p.path));
+        rule();
+        add(st.show_hidden ? "Hide dotfiles" : "Show dotfiles", ".",
+            FilePaneOp{[](FilePaneState& s) { s.menu.reset(); s.show_hidden = !s.show_hidden; }});
+        add("Refresh", "F5", emit(A::Kind::list, p.path));
+    }
+    (void)dir; (void)into_dir;
+    if (!p.undo.empty()) { rule(); add("Undo " + p.undo, "\u2318Z", emit(A::Kind::undo, {})); }
+    return out;
 }
 
 /// The keyboard, while the pane has it. nullopt: not the pane's key (while
-/// filtering, letters arrive as text: file_pane_text).
+/// filtering or naming, letters arrive as text: file_pane_text).
+///
+///   ↑↓ jk  move (⇧ extends)   → l  open a folder in place   ← h  close it / up
+///   ⏎      open                ⌫    up a folder              ⌥← ⌥→ [ ]  back, forward
+///   space  mark                ⌘A   all                       esc  unmark, unfilter, leave
+///   a A    new file, folder    r F2 rename                    d ⌦ ⌘⌫  to the Trash
+///   y x p  copy, cut, paste    ⌘C ⌘X ⌘V the same           ⌘D  duplicate   ⌘Z undo
+///   Y      copy the path       /    filter                    s S  sort, reverse it
+///   t      a terminal here     O    its app                  o    reveal   m  the menu
 [[nodiscard]] inline std::optional<FilePaneOp> file_pane_key(const FilePaneState& st, const FilePaneProps& p, Key k, Mods md) {
     namespace d = file_pane_detail;
     using A = FilePaneAction;
-    const auto vis = file_pane_view(p.entries, st, p.dirs_first);
-    const int n = static_cast<int>(vis.size());
+    using NK = FileNaming::Kind;
+    const auto rows = file_pane_rows(p, st);
+    const int n = static_cast<int>(rows.size());
     const int cur = std::clamp(st.sel, 0, std::max(n - 1, 0));
-    const FileEntry* e = n > 0 ? &p.entries[vis[static_cast<std::size_t>(cur)].i] : nullptr;
-    const std::string sel_path = e ? d::join(p.path, e->name, p.sep) : p.path;
-    const auto emit = [](A::Kind kind, std::string path) {
-        return FilePaneOp{[kind, path](FilePaneState& s) { s.out.push_back({kind, path}); }};
+    const FileRow* r = n > 0 && rows[static_cast<std::size_t>(cur)].e ? &rows[static_cast<std::size_t>(cur)] : nullptr;
+    const FileEntry* e = r ? r->e : nullptr;
+    const std::string sel_path = r ? file_row_path(*r, p.sep) : p.path;
+    const bool primary = md.primary();
+    const float rh = d::row_h(d::name_px(p));
+    const auto emit = [](A::Kind kind, std::string path, std::vector<std::string> paths = {}, bool copy = false) {
+        return FilePaneOp{[kind, path, paths, copy](FilePaneState& s) { s.out.push_back({kind, path, paths, copy}); }};
     };
-    const auto step = [n, rh = d::row_h(d::name_px(p))](int by) {
-        return FilePaneOp{[n, by, rh](FilePaneState& s) {
-            s.sel = std::clamp(s.sel + by, 0, std::max(n - 1, 0));
-            const float y = rh * static_cast<float>(s.sel);
-            if (y < s.scroll.offset.y) s.scroll.offset.y = y;
-            else if (y + rh > s.scroll.offset.y + s.scroll.viewport.y) s.scroll.offset.y = y + rh - s.scroll.viewport.y;
+    // move to row `to`; `extend`: the marks run from the anchor to it
+    const auto go_to = [&](int to, bool extend) {
+        to = std::clamp(to, 0, std::max(n - 1, 0));
+        std::vector<std::string> span;
+        if (extend && n > 0) {
+            const int a = st.anchor >= 0 ? std::clamp(st.anchor, 0, n - 1) : cur;
+            for (int i = std::min(a, to); i <= std::max(a, to); ++i)
+                if (rows[static_cast<std::size_t>(i)].e) span.push_back(file_row_path(rows[static_cast<std::size_t>(i)], p.sep));
+        }
+        return FilePaneOp{[to, extend, span, cur, rh](FilePaneState& s) {
+            if (extend) {
+                if (s.anchor < 0) s.anchor = cur;
+                s.marked = {span.begin(), span.end()};
+            } else {
+                s.anchor = to;
+                s.marked.clear();
+            }
+            s.sel = to;
+            d::reveal_row(s, to, rh);
         }};
     };
+    const auto step = [&](int by) { return go_to(cur + by, md.shift); };
+    const std::vector<std::string> targets = file_pane_targets(rows, st, p.sep);
     const auto open_sel = [&]() -> std::optional<FilePaneOp> {
         if (!e) return std::nullopt;
         const auto kind = e->dir || e->link ? A::Kind::list : A::Kind::open;
@@ -371,6 +708,78 @@ enum class Kind : std::uint8_t { dir, code, config, doc, image, archive, exec, o
             if (kind == A::Kind::list) { s.filter.clear(); s.filtering = false; }
         }};
     };
+    // a new entry goes in the open tree folder selected, else beside the selection
+    const std::string into = !r ? p.path : e->dir ? sel_path : std::string{r->dir};
+
+    // ── typing a name in place ──
+    if (st.naming) {
+        const FileNaming& nm = *st.naming;
+        if (k == Key::escape) return FilePaneOp{[](FilePaneState& s) { s.naming.reset(); }};
+        if (k == Key::enter || k == Key::tab) {
+            std::string name = nm.text.text;
+            bool folder = nm.folder;
+            while (!name.empty() && (name.back() == '/' || name.back() == '\\')) { name.pop_back(); folder = true; }
+            std::string err = d::name_problem(name, nm.kind == NK::rename);
+            const bool same = nm.kind == NK::rename && d::join(nm.dir, name, p.sep) == nm.from;
+            if (err.empty() && same) return FilePaneOp{[](FilePaneState& s) { s.naming.reset(); }};   // unchanged: nothing to do
+            const auto first = name.find_first_of("/\\");
+            const std::string head = name.substr(0, first);
+            // a case-only rename of itself is no clash
+            const bool self = nm.kind == NK::rename && d::ci_equal(d::join(nm.dir, name, p.sep), nm.from);
+            if (err.empty() && !self && d::name_taken(p, nm.dir, first == std::string::npos ? name : head) &&
+                (first == std::string::npos || nm.kind == NK::rename))
+                err = "\u201C" + name + "\u201D is already here";
+            if (!err.empty()) return FilePaneOp{[err](FilePaneState& s) { if (s.naming) s.naming->error = err; }};
+            const std::string to = d::join(nm.dir, name, p.sep) + (folder && nm.kind == NK::create ? std::string(1, p.sep) : std::string{});
+            const auto kind = nm.kind == NK::create ? A::Kind::create : A::Kind::rename;
+            const std::vector<std::string> from = nm.kind == NK::rename ? std::vector<std::string>{nm.from} : std::vector<std::string>{};
+            return FilePaneOp{[kind, to, from](FilePaneState& s) {
+                s.naming.reset();
+                s.out.push_back({kind, to, from});
+            }};
+        }
+        if (k == Key::up || k == Key::down || k == Key::page_up || k == Key::page_down) return FilePaneOp{[](FilePaneState&) {}};
+        return FilePaneOp{[k, md](FilePaneState& s) {
+            if (!s.naming) return;
+            if (s.naming->text.handle_key(k, md)) { s.naming->error.clear(); s.naming->skip.clear(); }
+        }};
+    }
+
+    // ── the menu has the keys ──
+    if (st.menu) {
+        const auto items = file_pane_menu(p, st, rows, st.menu->row);
+        const int m = static_cast<int>(items.size());
+        const auto usable = [&](int i) { return items[static_cast<std::size_t>(i)].item.enabled && !items[static_cast<std::size_t>(i)].item.separator; };
+        const auto next = [&](int from, int dir) {
+            for (int i = 1; i <= m; ++i) {
+                const int j = ((from + dir * i) % m + m) % m;
+                if (usable(j)) return j;
+            }
+            return -1;
+        };
+        switch (k) {
+            case Key::escape: return FilePaneOp{[](FilePaneState& s) { s.menu.reset(); }};
+            case Key::down: case Key::j: case Key::up: case Key::k: {
+                const int to = next(st.menu->key < 0 && (k == Key::up || k == Key::k) ? m : st.menu->key, k == Key::down || k == Key::j ? 1 : -1);
+                return FilePaneOp{[to](FilePaneState& s) { if (s.menu) s.menu->key = to; }};
+            }
+            case Key::enter: case Key::space:
+                if (st.menu->key >= 0 && st.menu->key < m && usable(st.menu->key)) return items[static_cast<std::size_t>(st.menu->key)].run;
+                return FilePaneOp{[](FilePaneState&) {}};
+            default: return FilePaneOp{[](FilePaneState& s) { s.menu.reset(); }};
+        }
+    }
+    const auto menu_at_selection = [&] {
+        return FilePaneOp{[row = r ? cur : -1](FilePaneState& s) { s.menu = FileMenu{row, -1, false}; }};
+    };
+    const auto skipping = [](FilePaneOp begin, std::string ch) {
+        return FilePaneOp{[begin = std::move(begin), ch](FilePaneState& s) {
+            begin(s);
+            if (s.naming) s.naming->skip = ch;
+        }};
+    };
+
+    // ── the filter field has the keys ──
     if (st.filtering) {
         switch (k) {
             case Key::escape: return FilePaneOp{[](FilePaneState& s) { s.filter.clear(); s.filtering = false; s.sel = 0; }};
@@ -382,6 +791,7 @@ enum class Kind : std::uint8_t { dir, code, config, doc, image, archive, exec, o
                     s.sel = 0;
                 }};
             case Key::enter:
+                if (!e && !st.filter.empty()) return emit(A::Kind::search, st.filter);   // nothing here: look through the project
                 if (md.alt && e) return emit(A::Kind::paste, sel_path);
                 return open_sel();
             case Key::tab: return emit(A::Kind::cd, e && e->dir ? sel_path : p.path);
@@ -392,35 +802,111 @@ enum class Kind : std::uint8_t { dir, code, config, doc, image, archive, exec, o
             default: return std::nullopt;
         }
     }
+
+    // ── the primary modifier: the desktop's file-manager keys ──
+    if (primary && !md.alt) {
+        if (md.shift && k != Key::n) return std::nullopt;   // ctrl+shift+c / v / t...: the terminal's and the app's
+        switch (k) {
+            case Key::a: {
+                std::vector<std::string> all;
+                for (const auto& row : rows) if (row.e) all.push_back(file_row_path(row, p.sep));
+                return FilePaneOp{[all](FilePaneState& s) { s.marked = {all.begin(), all.end()}; }};
+            }
+            case Key::c: return emit(A::Kind::copy, {}, targets);
+            case Key::x: return emit(A::Kind::cut, {}, targets);
+            case Key::v: return emit(A::Kind::paste_into, into);
+            case Key::d: if (!targets.empty()) return emit(A::Kind::duplicate, {}, targets); return FilePaneOp{[](FilePaneState&) {}};
+            case Key::z: return emit(A::Kind::undo, {});
+            case Key::backspace: case Key::del: if (!targets.empty()) return emit(A::Kind::trash, {}, targets); return FilePaneOp{[](FilePaneState&) {}};
+            case Key::up: return emit(A::Kind::list, d::parent(p.path));
+            case Key::down: return open_sel();
+            case Key::enter: return emit(A::Kind::open_external, sel_path);
+            case Key::bracket_left: return emit(A::Kind::back, {});
+            case Key::bracket_right: return emit(A::Kind::forward, {});
+            case Key::n:
+                if (md.shift) return d::begin_naming(NK::create, into, {}, {}, true, cur);
+                return std::nullopt;
+            default: return std::nullopt;   // the app's own shortcut
+        }
+    }
+    if (primary && md.alt && k == Key::c) return emit(A::Kind::copy_path, sel_path);   // VS Code's
+    if (md.alt && !primary) {
+        if (k == Key::left) return emit(A::Kind::back, {});
+        if (k == Key::right) return emit(A::Kind::forward, {});
+        if (k == Key::up) return emit(A::Kind::list, d::parent(p.path));
+    }
+
     switch (k) {
         case Key::escape:
+            if (!st.marked.empty()) return FilePaneOp{[](FilePaneState& s) { s.marked.clear(); s.anchor = -1; }};
             if (!st.filter.empty()) return FilePaneOp{[](FilePaneState& s) { s.filter.clear(); s.sel = 0; }};
             return FilePaneOp{[](FilePaneState& s) { s.focused = false; }};
         case Key::down: case Key::j: return step(1);
         case Key::up: case Key::k: return step(-1);
         case Key::page_down: return step(10);
         case Key::page_up: return step(-10);
-        case Key::home: return step(-1 << 20);
-        case Key::end: return step(1 << 20);
+        case Key::home: return go_to(0, md.shift);
+        case Key::end: return go_to(n - 1, md.shift);
+        case Key::space:   // mark, then on to the next (yazi, nnn)
+            if (!e) return FilePaneOp{[](FilePaneState&) {}};
+            return FilePaneOp{[sel_path, next = std::min(cur + 1, std::max(n - 1, 0)), rh](FilePaneState& s) {
+                if (!s.marked.erase(sel_path)) s.marked.insert(sel_path);
+                s.anchor = s.sel;
+                s.sel = next;
+                d::reveal_row(s, next, rh);
+            }};
         case Key::enter:
-            if (md.alt && e) return emit(A::Kind::paste, sel_path);
+            if (md.alt && !targets.empty()) return emit(A::Kind::drop_shell, {}, targets);
             return open_sel();
         case Key::right: case Key::l:
+            if (e && e->dir && p.children && st.filter.empty()) {   // the tree: open it in place, then step in
+                if (!r->open) return FilePaneOp{[sel_path](FilePaneState& s) {
+                    s.expanded.insert(sel_path);
+                    s.out.push_back({A::Kind::expand, sel_path});
+                }};
+                if (cur + 1 < n && rows[static_cast<std::size_t>(cur + 1)].depth > r->depth) return go_to(cur + 1, false);
+                return FilePaneOp{[](FilePaneState&) {}};
+            }
             if (e && (e->dir || e->link)) return emit(A::Kind::list, sel_path);
-            return std::nullopt;
-        case Key::left: case Key::h: case Key::backspace:
+            return FilePaneOp{[](FilePaneState&) {}};
+        case Key::left: case Key::h:
+            if (r && r->open) return FilePaneOp{[sel_path](FilePaneState& s) { s.expanded.erase(sel_path); }};
+            if (r && r->depth > 0) {   // to the folder it is in
+                for (int i = cur - 1; i >= 0; --i)
+                    if (rows[static_cast<std::size_t>(i)].depth < r->depth) return go_to(i, false);
+            }
             return emit(A::Kind::list, d::parent(p.path));
+        case Key::backspace: return emit(A::Kind::list, d::parent(p.path));
+        case Key::bracket_left: return emit(A::Kind::back, {});
+        case Key::bracket_right: return emit(A::Kind::forward, {});
         case Key::tab: return emit(A::Kind::cd, e && e->dir ? sel_path : p.path);
         case Key::slash: return FilePaneOp{[](FilePaneState& s) { s.filtering = true; s.sel = 0; s.scroll.offset.y = 0.0f; }};
         case Key::s:
-            return FilePaneOp{[](FilePaneState& s) { s.sort = static_cast<FileSort>((static_cast<int>(s.sort) + 1) % 4); s.sel = 0; }};
+            if (md.shift) return FilePaneOp{[](FilePaneState& s) { s.reverse = !s.reverse; }};
+            return FilePaneOp{[](FilePaneState& s) { s.sort = static_cast<FileSort>((static_cast<int>(s.sort) + 1) % 4); s.reverse = false; s.sel = 0; }};
         case Key::period: return FilePaneOp{[](FilePaneState& s) { s.show_hidden = !s.show_hidden; s.sel = 0; }};
-        case Key::r: case Key::f5: return emit(A::Kind::list, p.path);
-        case Key::y: return emit(A::Kind::copy_path, sel_path);
+        case Key::f5: return emit(A::Kind::list, p.path);
+        case Key::r: case Key::f2:
+            if (!e || targets.size() > 1) return FilePaneOp{[](FilePaneState&) {}};
+            return skipping(d::begin_naming(NK::rename, std::string{r->dir}, sel_path, e->name, e->dir, cur), k == Key::r ? "r" : "");
+        case Key::a: return skipping(d::begin_naming(NK::create, into, {}, {}, md.shift, cur), md.shift ? "A" : "a");
+        case Key::d: case Key::del:
+            if (targets.empty()) return FilePaneOp{[](FilePaneState&) {}};
+            return emit(A::Kind::trash, {}, targets);
+        case Key::y:
+            if (md.shift) return emit(A::Kind::copy_path, sel_path);
+            return emit(A::Kind::copy, {}, targets);
+        case Key::x: return emit(A::Kind::cut, {}, targets);
+        case Key::p: return emit(A::Kind::paste_into, into);
         case Key::f: return emit(A::Kind::follow, {});
-        case Key::d: if (e && !p.where.empty()) return emit(A::Kind::download, sel_path); return std::nullopt;
-        case Key::u: if (!p.where.empty()) return emit(A::Kind::upload, p.path); return std::nullopt;
-        case Key::o: return emit(A::Kind::reveal, sel_path);
+        case Key::g: if (e && !p.where.empty()) return emit(A::Kind::download, sel_path, targets); return FilePaneOp{[](FilePaneState&) {}};
+        case Key::u: if (!p.where.empty()) return emit(A::Kind::upload, p.path); return FilePaneOp{[](FilePaneState&) {}};
+        case Key::o:
+            if (md.shift) return emit(A::Kind::open_external, sel_path);
+            return emit(A::Kind::reveal, sel_path);
+        case Key::t: if (p.where.empty()) return emit(A::Kind::new_tab, e && e->dir ? sel_path : into); return FilePaneOp{[](FilePaneState&) {}};
+        case Key::m: return menu_at_selection();
+        case Key::f10: if (md.shift) return menu_at_selection(); return std::nullopt;
         default: break;
     }
     return std::nullopt;
@@ -428,6 +914,19 @@ enum class Kind : std::uint8_t { dir, code, config, doc, image, archive, exec, o
 
 /// Typed text, while the pane has the keyboard: the filter's, when filtering.
 [[nodiscard]] inline std::optional<FilePaneOp> file_pane_text(const FilePaneState& st, std::string_view text) {
+    if (st.naming) {   // typing a name in place
+        std::string add{text};
+        return FilePaneOp{[add](FilePaneState& s) {
+            if (!s.naming) return;
+            if (!s.naming->skip.empty()) {   // the key that began it, arriving as text too
+                const bool same = add == s.naming->skip;
+                s.naming->skip.clear();
+                if (same) return;
+            }
+            s.naming->text.insert(add);
+            s.naming->error.clear();
+        }};
+    }
     if (!st.filtering) return std::nullopt;
     std::string add;
     for (char ch : text)
@@ -468,17 +967,20 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
     const auto muted = mix(ink, paper, 0.45f), faint = mix(ink, paper, 0.62f), line = mix(paper, ink, 0.09f);
     const bool remote = !p.where.empty();
     const auto vis = file_pane_view(p.entries, st, p.dirs_first);
+    const auto all_rows = file_pane_rows(p, st);
     const auto op = [on](auto f) { return on(FilePaneOp{std::move(f)}); };
-    const auto emit = [](A::Kind kind, std::string path) { return [kind, path](FilePaneState& s) { s.out.push_back({kind, path}); }; };
+    const auto emit = [](A::Kind kind, std::string path, std::vector<std::string> paths = {}) {
+        return [kind, path, paths](FilePaneState& s) { s.out.push_back({kind, path, paths}); };
+    };
     const auto mono = [&](std::string s, float size, Color<Srgb> col) { return text_owned(std::move(s)) | font(size) | monospace | fg(col); };
     const auto cell = [&](std::string s, float size, Color<Srgb> col) { return text_owned(std::move(s)) | font(size) | family(p.family) | fg(col); };
-    const auto icon_btn = [&](std::string_view bid, Icon ic, std::string tip, auto click, bool lit = false) {
+    const auto icon_btn = [&](std::string_view bid, Icon ic, std::string tip, auto click, bool lit = false, bool enabled = true) {
         const auto nid = node_id(base + "." + std::string{bid});
-        const bool hov = c.hovered(nid);
-        return (h(node(icon_node(ic, 13.0f, lit ? t.accent : hov ? ink : muted)))
+        const bool hov = enabled && c.hovered(nid);
+        return (h(node(icon_node(ic, 13.0f, !enabled ? faint.fade(0.5f) : lit ? t.accent : hov ? ink : muted)))
                 | size(24.0f, 24.0f) | center | radius(t.rounded(5.0f)) | bg(hov ? mix(paper, ink, 0.09f) : paper.fade(0.0f))
-                | pointer_cursor | tooltip(std::move(tip)) | id_of_raw(nid)
-                | on_click([op, click] { return op(click); })).build();
+                | when(enabled, pointer_cursor) | tooltip(std::move(tip)) | id_of_raw(nid)
+                | on_click([op, click, enabled]() -> decltype(op(click)) { if (!enabled) return op([](FilePaneState&) {}); return op(click); })).build();
     };
     const auto git_col = [&](char g) -> Color<Srgb> {
         switch (g) {
@@ -504,68 +1006,125 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         }
     };
 
-    // ── head: the folder, and the path to it as crumbs ────────────────────
-    const std::string leaf = [&] {
-        std::string q = p.path;
-        while (q.size() > 1 && (q.back() == '/' || q.back() == '\\')) q.pop_back();
-        const auto s = q.find_last_of("/\\");
-        return s == std::string::npos || s + 1 >= q.size() ? q : q.substr(s + 1);
-    }();
+    // ── head: one title band, level with the tab strip ─────────────────────
+    //
+    //   ‹ ›  ~ / src / hand                [⇄ prod-db]   +  ⟳  ▯
+    //
+    // The band IS the path: back / forward, then the crumbs (the last one is
+    // the folder, in full ink -- what a separate title used to repeat), the
+    // host it lists for an ssh tab, then new / refresh / hide. It wears the
+    // strip's paper and hairline, so the window's top is one line of chrome
+    // across the panel and the tabs; its empty space moves the window.
+    const auto host_tone = p.where_danger ? t.readable(t.danger) : t.info;
+    const float band = p.title_h > 0.0f ? p.title_h : 30.0f;
+    const Color<Srgb> band_bg = p.title_bg.a > 0.0f ? p.title_bg : t.surface;
+    const Color<Srgb> band_line = p.title_line.a > 0.0f ? p.title_line : t.border;
+    const float wc_w = p.window_controls ? 3.0f * std::round(band * 1.55f) : 0.0f;
+    const float bb = std::min(22.0f, band - 4.0f);   // a band button
+    const auto band_btn = [&](std::string_view bid, Icon ic, std::string tip, auto click, bool enabled = true, float isz = 13.0f) {
+        const auto nid = node_id(base + "." + std::string{bid});
+        const bool hov = enabled && c.hovered(nid);
+        return (h(node(icon_node(ic, isz, !enabled ? faint.fade(0.45f) : hov ? ink : muted)))
+                | size(bb, bb) | center | radius(t.rounded(5.0f)) | bg(hov ? mix(band_bg, ink, 0.09f) : band_bg.fade(0.0f))
+                | when(enabled, pointer_cursor) | tooltip(std::move(tip)) | id_of_raw(nid)
+                | on_click([op, click, enabled] { return op([click, enabled](FilePaneState& s) { if (enabled) click(s); }); })).build();
+    };
+    // the room the crumbs get: the band less its buttons; long paths keep their
+    // root, an ellipsis, and as many of their last folders as fit (measured)
+    const bool band_tools = p.width - wc_w - 2.0f * (bb + 2.0f) - 3.0f * (bb + 4.0f) >= 120.0f;
+    const float host_w = remote ? detail::text_advance(c, p.where, ui2, FontFamily::mono) + 26.0f : 0.0f;
+    const float crumb_room = p.width - wc_w - 2.0f * (bb + 2.0f) - (band_tools ? 3.0f : 1.0f) * (bb + 4.0f) - host_w - 22.0f;
     std::vector<Node> crumb_nodes;
     {
         const auto cr = d::crumbs(p.path, remote ? std::string_view{} : std::string_view{p.home}, p.sep);
-        std::vector<std::size_t> keep;   // long paths: the root, an ellipsis, the last three
+        const float slash_w = detail::text_advance(c, "/", ui2, FontFamily::mono) + 2.0f;
+        std::vector<float> wv(cr.size());
+        for (std::size_t i = 0; i < cr.size(); ++i)
+            wv[i] = detail::text_advance(c, cr[i].first, i + 1 == cr.size() ? ui : ui2, i + 1 == cr.size() ? FontFamily::ui : FontFamily::mono) + 6.0f + slash_w;
         constexpr std::size_t gap_mark = static_cast<std::size_t>(-1);
-        if (cr.size() > 5) {
-            keep = {0, gap_mark};
-            for (std::size_t i = cr.size() - 3; i < cr.size(); ++i) keep.push_back(i);
-        } else {
+        std::vector<std::size_t> keep;
+        float used = 0.0f;
+        for (std::size_t i = 0; i < cr.size(); ++i) used += wv[i];
+        if (used <= crumb_room || cr.size() <= 2) {
             for (std::size_t i = 0; i < cr.size(); ++i) keep.push_back(i);
+        } else {   // the root, …, and the tail that fits (the folder itself always)
+            const float ell = detail::text_advance(c, "\u2026", ui2) + 6.0f + slash_w;
+            float room = crumb_room - wv[0] - ell;
+            std::vector<std::size_t> tail;
+            for (std::size_t i = cr.size(); i-- > 1;) {
+                if (!tail.empty() && room < wv[i]) break;
+                room -= wv[i];
+                tail.push_back(i);
+            }
+            keep.push_back(0);
+            if (tail.back() > 1) keep.push_back(gap_mark);
+            for (auto it = tail.rbegin(); it != tail.rend(); ++it) keep.push_back(*it);
         }
         bool after_root = false;
         for (std::size_t n = 0; n < keep.size(); ++n) {
-            if (n > 0 && !after_root) crumb_nodes.push_back(mono("/", ui2, faint.fade(0.7f)).build());
+            if (n > 0 && !after_root) crumb_nodes.push_back(mono("/", ui2, faint.fade(0.6f)).build());
             const std::size_t k = keep[n];
-            if (k == gap_mark) { crumb_nodes.push_back(mono("\u2026", ui2, faint).build()); after_root = false; continue; }
+            if (k == gap_mark) {   // what the ellipsis hides is a click away
+                const auto gid = node_id(base + ".crumb_gap");
+                const bool hov = c.hovered(gid);
+                const std::string up = keep[n + 1] > 0 ? cr[keep[n + 1] - 1].second : p.path;
+                crumb_nodes.push_back((h(mono("\u2026", ui2, hov ? t.accent : faint)) | pad(1.0f, 3.0f) | radius(t.rounded(3.0f))
+                                       | bg(hov ? t.accent.fade(0.1f) : band_bg.fade(0.0f)) | pointer_cursor | tooltip(up) | id_of_raw(gid)
+                                       | on_click([op, f = emit(A::Kind::list, up)] { return op(f); })).build());
+                after_root = false;
+                continue;
+            }
             const bool last = k + 1 == cr.size();
             const auto cid = part_id(base + ".crumb", k);
             const bool hov = c.hovered(cid);
-            crumb_nodes.push_back((h(mono(cr[k].first, ui2, last ? t.text_secondary : hov ? t.accent : muted))
-                                   | pad(1.0f, 2.0f) | radius(t.rounded(3.0f)) | bg(hov && !last ? t.accent.fade(0.1f) : paper.fade(0.0f))
+            Node label = last ? (text_owned(cr[k].first) | font(ui) | semibold | fg(ink) | ellipsis | min_size(0, 0)).build()
+                              : mono(cr[k].first, ui2, hov ? t.accent : muted).build();
+            crumb_nodes.push_back((h(std::move(label)) | pad(1.0f, 3.0f) | radius(t.rounded(4.0f)) | min_size(0, 0)
+                                   | when(last, shrink()) | bg(hov && !last ? t.accent.fade(0.1f) : band_bg.fade(0.0f))
                                    | when(!last, pointer_cursor) | tooltip(cr[k].second) | id_of_raw(cid)
                                    | on_click([op, f = emit(A::Kind::list, cr[k].second)] { return op(f); })).build());
             after_root = cr[k].first == "/";
         }
     }
-    std::vector<Node> title_bits;
-    title_bits.push_back((text_owned(leaf.empty() ? std::string{"files"} : leaf) | font(ui) | semibold | fg(ink) | ellipsis | min_size(0, 0)).build());
-    // the machine, in the colour its tab wears: red for production
-    const auto host_tone = p.where_danger ? t.readable(t.danger) : t.info;
-    if (remote) title_bits.push_back((h(node(icon_node(Icon::server, 10.0f, host_tone)), mono(p.where, ui2, host_tone) | ellipsis | min_size(0, 0))
-                                      | gap(4.0f) | align(Align::center) | pad(1.0f, 5.0f) | radius(t.rounded(4.0f)) | bg(host_tone.fade(p.where_danger ? 0.16f : 0.1f))
-                                      | min_size(0, 0)).build());
-    auto head = h(node(icon_node(remote ? Icon::server : Icon::folder_open, 14.0f, remote ? host_tone : t.accent)),
-                  v(h_list(std::move(title_bits), 6.0f) | align(Align::center) | min_size(0, 0),
-                    h_list(std::move(crumb_nodes), 1.0f) | align(Align::center) | min_size(0, 0) | clip)
-                      | gap(2.0f) | grow() | min_size(0, 0),
-                  icon_btn("refresh", Icon::refresh, "Refresh (r)", emit(A::Kind::list, p.path)),
-                  icon_btn("close", Icon::close, "Close (ctrl+shift+e)", emit(A::Kind::close, {})))
-              | gap(8.0f) | align(Align::center) | width(pct(100)) | pad(10.0f, 8.0f, 6.0f, 12.0f);
+    std::vector<Node> band_items;
+    band_items.push_back(band_btn("back", Icon::chevron_left, "Back (\u2325\u2190 or [)", emit(A::Kind::back, {}), p.can_back, 12.0f));
+    band_items.push_back(band_btn("forward", Icon::chevron_right, "Forward (\u2325\u2192 or ])", emit(A::Kind::forward, {}), p.can_forward, 12.0f));
+    band_items.push_back((h_list(std::move(crumb_nodes), 0.0f) | align(Align::center) | grow() | min_size(0, 0) | clip | margin(0, 0, 0, 4)).build());
+    // the machine it lists, in the colour its tab wears: red for production
+    if (remote) band_items.push_back((h(node(icon_node(Icon::server, 10.0f, host_tone)), mono(p.where, ui2, host_tone) | ellipsis | min_size(0, 0))
+                                      | gap(4.0f) | align(Align::center) | height(18.0f) | pad(0, 6.0f) | radius(t.rounded(4.0f))
+                                      | bg(host_tone.fade(p.where_danger ? 0.16f : 0.1f)) | min_size(0, 0) | shrink()).build());
+    if (band_tools) {
+        band_items.push_back(band_btn("new", Icon::plus, "New file (a) \u00B7 folder (A)",
+                                      d::begin_naming(FileNaming::Kind::create, p.path, {}, {}, false, 0)));
+        band_items.push_back(band_btn("refresh", Icon::refresh, "Refresh (F5)", emit(A::Kind::list, p.path), true, 12.0f));
+    }
+    // hiding the panel: its own icon, never an × beside the window's
+    band_items.push_back(band_btn("close", p.left ? Icon::panel_left : Icon::panel_right, "Hide files (ctrl+shift+e)", emit(A::Kind::close, {})));
+    if (p.window_controls) band_items.push_back((h(window_controls(c, base, band, ui2, band_bg)) | margin(0, 0, 0, 4)).build());
+    auto head = h_list(std::move(band_items), 2.0f) | align(Align::center) | height(band) | width(pct(100))
+                | pad(0, p.window_controls ? 0.0f : 6.0f, 0, 6.0f) | bg(band_bg)
+                | inner_shadow(0.0f, band_line, {0.0f, -1.0f}) | clip | id_of_raw(node_id(base + ".titlebar"));
 
-    // ── toolbar: follow, sort, filter, up, cd, dotfiles, transfer ─────────
+    // ── toolbar: follow, sort, filter, fold, cd, dotfiles, transfer ───────
+    // (the filter field takes its place at exactly its height: the list never jumps)
     Node toolbar;
     if (st.filtering || !st.filter.empty()) {
-        const std::string count = std::to_string(vis.size()) + " of " + std::to_string(p.entries.size());
+        const std::string count = vis.empty() ? std::string{"no match"} : std::to_string(vis.size()) + " of " + std::to_string(p.entries.size());
+        const auto xid = node_id(base + ".filter_clear");
+        const bool xhov = c.hovered(xid);
         toolbar = (h((h(node(icon_node(Icon::search, 12.0f, t.accent)),
                         mono(st.filter.empty() ? std::string{"type to filter"} : st.filter, ui, st.filter.empty() ? faint : ink)
                             | ellipsis | min_size(0, 0),
                         mono(st.filtering ? "\u258F" : "", ui, t.accent),
                         spacer(),
-                        mono(count, ui2, muted),
-                        mono("esc", ui2, faint))
-                      | gap(6.0f) | align(Align::center) | height(26.0f) | width(pct(100)) | pad(0, 8.0f) | radius(t.rounded(6.0f))
+                        mono(count, ui2, vis.empty() ? t.readable(t.warning) : muted),
+                        h(node(icon_node(Icon::close, 10.0f, xhov ? ink : faint))) | size(18.0f, 18.0f) | center | radius(t.rounded(4.0f))
+                            | bg(xhov ? mix(paper, ink, 0.1f) : paper.fade(0.0f)) | pointer_cursor | tooltip("Clear (esc)") | id_of_raw(xid)
+                            | on_click([op] { return op([](FilePaneState& s) { s.filter.clear(); s.filtering = false; s.sel = 0; }); }))
+                      | gap(6.0f) | align(Align::center) | height(24.0f) | width(pct(100)) | pad(0, 4.0f, 0, 8.0f) | radius(t.rounded(6.0f))
                       | bg(t.accent.fade(0.07f)) | border(1.0f, t.accent.fade(st.filtering ? 0.45f : 0.2f))))
-                   | width(pct(100)) | pad(0, 8.0f, 6.0f, 8.0f) | inner_shadow(0.0f, line, {0.0f, -1.0f})).build();
+                   | align(Align::center) | height(32.0f) | width(pct(100)) | pad(0, 8.0f) | inner_shadow(0.0f, line, {0.0f, -1.0f})).build();
     } else {
         std::vector<Node> tools;
         // What fits decides what shows: the five actions are icons (26 px
@@ -574,10 +1133,12 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         // ever spills out over the terminal. Their tooltips still say it all.
         const std::string follow_word = p.following ? "follows the shell" : "follow the shell";
         const std::string sort_word = file_sort_names[static_cast<int>(st.sort) & 3];
+        // the way it runs: name A→Z, newest, biggest first; S (or a second click) turns it
+        const char* arrow = st.reverse ? "\u2191" : "\u2193";
         const float chip_pad = 7.0f * 2.0f + 11.0f + 5.0f;   // padding, icon, gap
         const float follow_full = chip_pad + detail::text_advance(c, follow_word, ui2);
         const float sort_full = 6.0f * 2.0f + 11.0f + 4.0f + detail::text_advance(c, sort_word, ui2);
-        const float icons = 5.0f * 26.0f, room = p.width - 14.0f - 8.0f;   // pads, the spacer's gap
+        const float icons = (st.expanded.empty() ? 4.0f : 5.0f) * 26.0f, room = p.width - 14.0f - 8.0f;   // pads, the spacer's gap
         const bool sort_words = icons + 26.0f + sort_full + 26.0f <= room;
         const bool follow_words = sort_words && icons + follow_full + sort_full + 4.0f <= room;
         {
@@ -601,40 +1162,90 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
             std::vector<Node> bits;
             bits.push_back(node(icon_node(Icon::list_tree, sort_words ? 11.0f : 13.0f, hov ? ink : muted)).build());
             if (sort_words) bits.push_back((text_owned(sort_word) | font(ui2) | fg(hov ? ink : muted)).build());
+            bits.push_back(mono(arrow, ui2, st.reverse ? t.accent : hov ? ink : faint).build());
             tools.push_back((h_list(std::move(bits), 4.0f) | align(Align::center) | height(24.0f)
                              | pad(0, sort_words ? 6.0f : 5.5f)
                              | radius(t.rounded(5.0f))
                              | bg(hov ? mix(paper, ink, 0.09f) : paper.fade(0.0f)) | pointer_cursor
-                             | tooltip("Sorted by " + sort_word + " \u2014 click or s for the next") | id_of_raw(sid)
-                             | on_click([op] {
-                                   return op([](FilePaneState& s) { s.sort = static_cast<FileSort>((static_cast<int>(s.sort) + 1) % 4); s.sel = 0; });
+                             | tooltip("Sorted by " + sort_word + (st.reverse ? ", reversed" : "") +
+                                       " \u2014 click: the other way \u00B7 right-click or s: the next order") | id_of_raw(sid)
+                             | on_click([op](const Clicked& ck) {
+                                   const bool next = ck.button == MouseButton::right;
+                                   return op([next](FilePaneState& s) {
+                                       if (next) { s.sort = static_cast<FileSort>((static_cast<int>(s.sort) + 1) % 4); s.reverse = false; }
+                                       else s.reverse = !s.reverse;
+                                   });
                                })).build());
         }
         tools.push_back(icon_btn("find", Icon::search, "Filter as you type (/)",
                                  [](FilePaneState& s) { s.filtering = true; s.focused = true; s.sel = 0; }));
-        tools.push_back(icon_btn("up", Icon::arrow_up, "Up a folder (\u232B)", emit(A::Kind::list, d::parent(p.path))));
+        // the crumbs and back already go up; what the tree needs is a way to fold it all
+        if (!st.expanded.empty())
+            tools.push_back(icon_btn("collapse", Icon::minus_square, "Close every open folder",
+                                     [](FilePaneState& s) { s.expanded.clear(); s.sel = 0; s.scroll.offset.y = 0.0f; }));
         tools.push_back(icon_btn("cd", Icon::terminal, "cd here in the shell (tab)", emit(A::Kind::cd, p.path)));
         tools.push_back(icon_btn("hidden", Icon::eye, st.show_hidden ? "Hide dotfiles (.)" : "Show dotfiles (.)",
                                  [](FilePaneState& s) { s.show_hidden = !s.show_hidden; s.sel = 0; }, st.show_hidden));
         if (remote) tools.push_back(icon_btn("upload", Icon::git_push, "Upload here (u)", emit(A::Kind::upload, p.path)));
         else tools.push_back(icon_btn("reveal", Icon::external, "Show in the file manager (o)", emit(A::Kind::reveal, p.path)));
-        toolbar = (h_list(std::move(tools), 2.0f) | align(Align::center) | width(pct(100)) | pad(0, 6.0f, 6.0f, 8.0f) | clip
+        toolbar = (h_list(std::move(tools), 2.0f) | align(Align::center) | height(32.0f) | width(pct(100)) | pad(0, 6.0f, 0, 8.0f) | clip
                    | inner_shadow(0.0f, line, {0.0f, -1.0f})).build();
     }
 
     // ── the list ───────────────────────────────────────────────────────────
     std::vector<Node> rows;
-    const auto note_row = [&](Icon ic, Color<Srgb> col, std::string title, std::string body) {
+    // a state the list can be in, with what to do about it as buttons (never a dead end)
+    struct NoteAction { std::string label, key; std::function<void(FilePaneState&)> run; };
+    const auto note_row = [&](Icon ic, Color<Srgb> col, std::string title, std::string body, std::vector<NoteAction> acts = {}) {
+        std::vector<Node> btns;
+        for (std::size_t k = 0; k < acts.size(); ++k) {
+            const auto bid = part_id(base + ".note", k);
+            const bool hov = c.hovered(bid);
+            btns.push_back((h(text_owned(acts[k].label) | font(ui2) | fg(hov ? ink : t.text_secondary),
+                              mono(acts[k].key, ui3, faint))
+                            | gap(6.0f) | align(Align::center) | height(24.0f) | pad(0, 9.0f) | radius(t.rounded(5.0f))
+                            | bg(hov ? mix(paper, ink, 0.1f) : mix(paper, ink, 0.05f)) | border(1.0f, mix(paper, ink, 0.1f))
+                            | pointer_cursor | id_of_raw(bid) | on_click([op, f = acts[k].run] { return op(f); })).build());
+        }
         return (v(h(node(icon_node(ic, 14.0f, col)), text_owned(std::move(title)) | font(ui) | semibold | fg(col) | wrap_text | grow())
                       | gap(7.0f) | align(Align::center),
-                  text_owned(std::move(body)) | font(ui2) | fg(t.text_secondary) | wrap_text | width(pct(100)))
-                | gap(5.0f) | pad(12.0f, 12.0f) | width(pct(100))).build();
+                  when(!body.empty(), text_owned(body) | font(ui2) | fg(t.text_secondary) | wrap_text | width(pct(100))),
+                  when(!btns.empty(), h_list(std::move(btns), 6.0f) | wrap | margin(4, 0, 0, 0)))
+                | gap(6.0f) | pad(14.0f, 12.0f) | width(pct(100))).build();
     };
-    if (!p.error.empty()) rows.push_back(note_row(Icon::circle_alert, t.danger, "Could not list this folder", p.error));
-    else if (p.loading && p.entries.empty()) rows.push_back(note_row(Icon::refresh, muted, remote ? "Listing over SFTP\u2026" : "Listing\u2026", ""));
-    else if (vis.empty() && !st.filter.empty())
-        rows.push_back(note_row(Icon::search, muted, "No match", "Nothing here matches \u201C" + st.filter + "\u201D."));
-    else if (vis.empty()) rows.push_back(note_row(Icon::folder, muted, "Empty", p.entries.empty() ? "" : "Only dotfiles here: . shows them."));
+    if (!p.error.empty())
+        rows.push_back(note_row(Icon::circle_alert, t.danger, "Could not list this folder", p.error,
+                                {{"Try again", "F5", emit(A::Kind::list, p.path)},
+                                 {"Up a folder", "\u232B", emit(A::Kind::list, d::parent(p.path))}}));
+    else if (p.loading && p.entries.empty()) {
+        // the shape of a listing while it comes: rows of soft bars, not a spinner on its own
+        for (int k = 0; k < 7; ++k) {
+            const float w = 0.28f + 0.07f * static_cast<float>((k * 37) % 5);
+            rows.push_back((h(box() | size(ri, ri) | radius(3.0f) | bg(mix(paper, ink, 0.08f)),
+                              box() | width(pct(w * 100.0f)) | height(std::round(nf * 0.7f)) | radius(3.0f) | bg(mix(paper, ink, 0.07f)))
+                            | gap(8.0f) | align(Align::center) | height(rh) | width(pct(100)) | pad(0, 14.0f)).build());
+        }
+    }
+    else if (vis.empty() && !st.filter.empty()) {
+        // nothing here: the same query across the whole project is one key away
+        rows.push_back(note_row(Icon::search, muted, "No match here", "Nothing in this folder matches \u201C" + st.filter + "\u201D."));
+        const auto sid = node_id(base + ".search");
+        const bool hov = c.hovered(sid);
+        rows.push_back((h(node(icon_node(Icon::search, 12.0f, t.accent)),
+                          text_owned("Search the project for \u201C" + st.filter + "\u201D") | font(ui2) | fg(hov ? ink : t.accent) | ellipsis | grow() | min_size(0, 0),
+                          mono("\u23CE", ui2, faint))
+                        | gap(7.0f) | align(Align::center) | height(28.0f) | pad(0, 10.0f) | margin(0, 6.0f) | radius(t.rounded(6.0f))
+                        | bg(t.accent.fade(hov ? 0.14f : 0.08f)) | pointer_cursor | id_of_raw(sid)
+                        | on_click([op, f = emit(A::Kind::search, st.filter)] { return op(f); })).build());
+    } else if (all_rows.empty()) {
+        if (p.entries.empty())
+            rows.push_back(note_row(Icon::folder, muted, "Empty folder", "",
+                                    {{"New file", "a", d::begin_naming(FileNaming::Kind::create, p.path, {}, {}, false, 0)},
+                                     {"New folder", "A", d::begin_naming(FileNaming::Kind::create, p.path, {}, {}, true, 0)}}));
+        else
+            rows.push_back(note_row(Icon::eye, muted, "Only dotfiles here", "",
+                                    {{"Show them", ".", [](FilePaneState& s) { s.show_hidden = true; }}}));
+    }
     std::uint64_t biggest = 0;
     for (const auto& s : vis)
         if (!p.entries[s.i].dir) biggest = std::max(biggest, p.entries[s.i].size);
@@ -647,22 +1258,61 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
     // is unknown, so assume a tall one rather than build three rows.
     ScrollState window = st.scroll;
     if (window.viewport.y <= 0.0f) window.viewport.y = 2000.0f;
-    const VisibleRange vr = visible_rows(window, static_cast<int>(vis.size()), rh, 0.0f,
+    const VisibleRange vr = visible_rows(window, static_cast<int>(all_rows.size()), rh, 0.0f,
                                          static_cast<int>(window.viewport.y / rh) + 1);
     const auto first_row = static_cast<std::size_t>(vr.first);
     const auto last_row = static_cast<std::size_t>(vr.last);
     const auto skipped_rows = [](float hpx) { return (box() | height(hpx) | width(pct(100))).build(); };
+    const std::set<std::string> clipped{p.clip.begin(), p.clip.end()};
+    // every row's path, shared by the rows' shift-click handlers (one list, not one per row)
+    auto row_paths = std::make_shared<std::vector<std::string>>();
+    row_paths->reserve(all_rows.size());
+    for (const auto& rr : all_rows) row_paths->push_back(rr.e ? file_row_path(rr, p.sep) : std::string{});
+    const float indent = std::round(nf * 1.25f);   // a tree level
+    const bool dragging = st.drag && st.drag->on;
     if (vr.pad_before > 0.0f) rows.push_back(skipped_rows(vr.pad_before));
     for (std::size_t q = first_row; q < last_row; ++q) {
-        const auto& e = p.entries[vis[q].i];
-        const auto kind = d::kind_of(e);
+        const FileRow& r = all_rows[q];
         const auto rid = part_id(base + ".row", q);
+        const float lead = static_cast<float>(r.depth) * indent;
+        // ── the row a name is typed into (a new entry, or a rename) ──
+        const bool renaming = r.e && st.naming && st.naming->kind == FileNaming::Kind::rename &&
+                              st.naming->from == file_row_path(r, p.sep);
+        if (r.phantom || renaming) {
+            const FileNaming& nm = *st.naming;
+            const bool folder = nm.folder || (!nm.text.text.empty() && nm.text.text.back() == '/');
+            const Icon ic = folder ? Icon::folder : Icon::file;
+            const auto fid = part_id(base + ".name", 0);
+            Node field = (text_field(t, nm.text, true, fid,
+                                     nm.kind == FileNaming::Kind::create ? (folder ? "folder name" : "file name \u2014 a/b.txt makes a/") : "",
+                                     nf, [&](std::string_view s) { return detail::text_advance(c, s, nf, p.family); })
+                          | family(p.family) | grow() | min_size(0, 0) | height(rh - 4.0f) | pad(0, 6.0f)
+                          | border(1.0f, nm.error.empty() ? t.accent : t.danger)).build();
+            rows.push_back((h(box() | width(lead) | height(1.0f),
+                              node(icon_node(ic, ri, folder ? t.accent : muted)), std::move(field))
+                            | gap(7.0f) | align(Align::center) | height(rh) | width(pct(100)) | pad(0, 8.0f) | id_of_raw(rid)).build());
+            if (!nm.error.empty())
+                c.overlay(Overlay{
+                    .content = (h(node(icon_node(Icon::circle_alert, 11.0f, t.danger)), text_owned(nm.error) | font(ui2) | fg(ink))
+                                | gap(5.0f) | align(Align::center) | pad(4.0f, 8.0f) | radius(t.rounded(5.0f))
+                                | bg(mix(paper, t.danger, 0.18f)) | border(1.0f, t.danger.fade(0.6f)) | elevation(t.lift(8))).build(),
+                    .id = part_id(base + ".name_err", 0), .anchor_id = rid, .placement = Placement::below_start,
+                    .dismiss = Dismiss::never, .offset = 1.0f, .layer = 31, .passthrough = true});
+            continue;
+        }
+        const auto& e = *r.e;
+        const auto kind = d::kind_of(e);
+        const std::string full = file_row_path(r, p.sep);
         const bool sel = static_cast<int>(q) == st.sel, hov = c.hovered(rid);
-        const std::string full = d::join(p.path, e.name, p.sep);
+        const bool marked = st.marked.count(full) > 0;
+        const bool cut_out = p.clip_cut && clipped.count(full) > 0;
+        // a drop target: a folder under the dragged rows, not one of them
+        const bool drop_here = dragging && st.drag->over == static_cast<int>(q) && e.dir &&
+                               std::find(st.drag->paths.begin(), st.drag->paths.end(), full) == st.drag->paths.end();
         const auto lit = sel && st.focused;
         Color<Srgb> name_col = e.dir ? ink : t.text_secondary;
         if (p.git && e.git) name_col = mix(name_col, git_col(e.git), e.git == '?' ? 0.4f : 0.55f);
-        const Icon ic = e.dir ? Icon::folder : e.link ? Icon::link : kind == d::Kind::code ? Icon::file_code : Icon::file;
+        const Icon ic = e.dir ? (r.open ? Icon::folder_open : Icon::folder) : e.link ? Icon::link : kind == d::Kind::code ? Icon::file_code : Icon::file;
 
         // the cells right of the name: measured, so the name gets exactly the rest
         const std::string age_full = p.age && e.mtime > 0 ? d::age(p.now, e.mtime) : std::string{};
@@ -671,8 +1321,11 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         const float git_w = p.git && e.git ? (e.dir ? 5.0f : detail::text_advance(c, git_s, nf2, p.family)) + 7.0f : 0.0f;
         const float age_w = age_full.empty() ? 0.0f : detail::text_advance(c, age_full, nf2, p.family) + 7.0f;
         const float size_w = size_full.empty() ? 0.0f : detail::text_advance(c, size_full, nf2, p.family) + 7.0f;
+        // the tree's chevron: a lane every row keeps once any folder is open, so names line up
+        const bool tree = !st.expanded.empty() && st.filter.empty() && p.children;
+        const float chev_w = tree ? 12.0f : 0.0f;
         // the row's inner width: the pane, less the list's and the row's padding and the scrollbar's lane
-        const float inner = p.width - 12.0f - 16.0f - 10.0f - ri - 7.0f;
+        const float inner = p.width - 12.0f - 16.0f - 10.0f - ri - 7.0f - lead - chev_w;
         const float name_w = detail::text_advance(c, e.name, nf, p.family);
         // The name is what the row is for: when it doesn't fit, the age goes
         // first, then the size (the hover peek still shows both), and only
@@ -690,8 +1343,31 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
             const std::string& ag = whole ? age_full : age_s;
             const std::string& sz = whole ? size_full : size_s;
             std::vector<Node> cells;
+            if (lead > 0.0f) {   // indent guides: one hairline per level
+                std::vector<Node> guides;
+                for (int k = 0; k < r.depth; ++k)
+                    guides.push_back((box() | width(indent) | height(rh) | inner_shadow(0.0f, line, {1.0f, 0.0f})).build());
+                cells.push_back((h_list(std::move(guides), 0.0f) | height(rh)).build());
+            }
+            if (chev_w > 0.0f) {
+                if (e.dir) {   // the chevron opens it in place (the row's click still selects)
+                    const auto cid = part_id(base + ".chev", q);
+                    const bool ch_hov = c.hovered(cid);
+                    cells.push_back((h(node(icon_node(r.open ? Icon::chevron_down : Icon::chevron_right, 10.0f,
+                                                      r.waiting ? t.accent : ch_hov ? ink : faint)))
+                                     | size(chev_w, rh) | center | pointer_cursor | id_of_raw(cid)
+                                     | on_click([op, full, open = r.open] {
+                                           return op([full, open](FilePaneState& s) {
+                                               if (open) s.expanded.erase(full);
+                                               else { s.expanded.insert(full); s.out.push_back({FilePaneAction::Kind::expand, full}); }
+                                           });
+                                       })).build());
+                } else {
+                    cells.push_back((box() | size(chev_w, rh)).build());
+                }
+            }
             cells.push_back(node(icon_node(ic, ri, e.link && !e.dir ? t.info : kind_col(kind))).build());
-            cells.push_back((h(fuzzy ? (fuzzy_text(e.name, vis[q].hits, nf, name_col, t.accent) | family(p.family) | min_size(0, 0)).build()
+            cells.push_back((h(fuzzy ? (fuzzy_text(e.name, r.hits, nf, name_col, t.accent) | family(p.family) | min_size(0, 0)).build()
                                      : (cell(std::move(shown), nf, name_col) | ellipsis | min_size(0, 0)).build())
                              | grow() | min_size(0, 0) | clip).build());
             if (p.git && e.git) {
@@ -709,29 +1385,33 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         // a name that doesn't fit is shortened in the middle -- "compile_comm…ands.json":
         // what it is and its extension both stay readable (a filter's highlighted
         // letters keep the plain end-ellipsis, so they stay where they match)
-        std::vector<Node> cells = row_cells(cut && vis[q].hits.empty() ? detail::fit_middle(c, e.name, name_room, nf, p.family) : e.name,
-                                            !vis[q].hits.empty());
-        const bool bar = p.size_bars && !e.dir && biggest > 0 && e.size > 0;
+        std::vector<Node> cells = row_cells(cut && r.hits.empty() ? detail::fit_middle(c, e.name, name_room, nf, p.family) : e.name,
+                                            !r.hits.empty());
+        const bool bar = p.size_bars && !e.dir && biggest > 0 && e.size > 0 && r.depth == 0;
         auto row_line = h_list(std::move(cells), 7.0f) | align(Align::center) | width(pct(100)) | height(bar ? rh - 3.0f : rh);
         Node content;
         if (bar) {
             const float f = std::sqrt(static_cast<float>(static_cast<double>(e.size) / static_cast<double>(biggest)));
             content = (v(std::move(row_line),
-                         h(box() | width(ri + 7.0f) | height(2.0f),
+                         h(box() | width(ri + 7.0f + chev_w) | height(2.0f),
                            box() | width(pct(std::max(f, 0.02f) * 80.0f)) | height(2.0f) | radius(1.0f) | bg(kind_col(kind).fade(sel || hov ? 0.45f : 0.24f)))
                              | height(3.0f) | width(pct(100)))
                        | width(pct(100))).build();
         } else {
             content = std::move(row_line).build();
         }
-        const auto row_bg = lit ? mix(paper, ink, 0.1f) : sel ? mix(paper, ink, 0.06f) : hov ? mix(paper, ink, 0.04f)
+        // marked rows wear the accent (a selection of several); the cursor row's
+        // edge says where the keys act; a folder about to take a drop glows
+        const auto row_bg = drop_here ? t.accent.fade(0.28f)
+                          : marked ? t.accent.fade(lit ? 0.26f : 0.17f)
+                          : lit ? mix(paper, ink, 0.1f) : sel ? mix(paper, ink, 0.06f) : hov ? mix(paper, ink, 0.04f)
                           : e.fresh > 0.0f ? t.accent.fade(0.22f * e.fresh) : paper.fade(0.0f);
         // Hovering a shortened row lifts it out whole, in place: the same row,
         // its full name, grown past the pane's edge over the terminal (VS Code's
         // tree does this). It never takes the pointer -- clicks, the drag, the
         // wheel all still land on the row under it.
-        if (hov && (cut || hidden_meta) && vis[q].hits.empty()) {
-            const float need = 16.0f + ri + 7.0f + name_w + 7.0f + meta_full + 2.0f;
+        if (hov && !dragging && (cut || hidden_meta) && r.hits.empty()) {
+            const float need = 16.0f + ri + 7.0f + name_w + 7.0f + meta_full + 2.0f + lead + chev_w;
             c.overlay(Overlay{
                 .content = (h_list(row_cells(e.name, false, true), 7.0f) | align(Align::center) | height(rh) | width(std::max(need, p.width - 22.0f))
                             | pad(0, 8.0f) | radius(t.rounded(5.0f))
@@ -746,19 +1426,74 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
                 .layer = 30,
                 .passthrough = true});
         }
+        // the paths a press would carry: the marks when it is one of them, else itself
+        std::vector<std::string> carry;
+        if (marked) carry = file_pane_targets(all_rows, st, p.sep);
+        else carry = {full};
         rows.push_back((v(std::move(content)) | height(rh) | width(pct(100)) | pad(0, 8.0f) | radius(t.rounded(5.0f))
-                        | bg(row_bg)
+                        | bg(row_bg) | when(cut_out, opacity(0.45f))
+                        | when(drop_here, border(1.0f, t.accent.fade(0.7f)))
                         | when(lit, inner_shadow(0.0f, t.accent, {2.0f, 0.0f}))
                         | when(!lit && e.fresh > 0.0f, inner_shadow(0.0f, t.accent.fade(e.fresh), {2.0f, 0.0f}))
-                        | pointer_cursor | tooltip(e.link && !e.target.empty() ? e.name + " \u2192 " + e.target : e.when) | id_of_raw(rid)
-                        | on_click([op, q, full, dir = e.dir || e.link](const Clicked& ck) {
+                        | pointer_cursor | when(!dragging, tooltip(e.link && !e.target.empty() ? e.name + " \u2192 " + e.target : e.when)) | id_of_raw(rid)
+                        // a press may begin a drag: remember what it would carry
+                        | on_press([op, q, carry, row_w = p.width - 12.0f](const Pressed& pr) {
+                              return op([q, carry, row_w, alt = pr.mods.alt, left = pr.button == MouseButton::left, y = pr.local.y](FilePaneState& s) {
+                                  if (!left) return;
+                                  FileDrag dr; dr.from = static_cast<int>(q); dr.copy = alt; dr.paths = carry; dr.grab_y = y; dr.row_w = row_w;
+                                  s.drag = std::move(dr);
+                              });
+                          })
+                        // the drag itself, by travel from the press (exact however moves coalesce):
+                        // the row under the pointer, or past the pane's inner edge, the terminal
+                        | on_drag([op, rh, left = p.left, n = static_cast<int>(all_rows.size())](const Dragged& dg) {
+                              return op([dg, rh, left, n](FilePaneState& s) {
+                                  if (!s.drag) return;
+                                  auto& dr = *s.drag;
+                                  if (!dr.on && std::hypot(dg.travel.x(), dg.travel.y()) < 4.0f) return;
+                                  dr.on = true;
+                                  // the row spans the pane: off its inner edge is the terminal
+                                  dr.shell = left ? dg.local.x > dr.row_w + 6.0f : dg.local.x < -6.0f;
+                                  const int over = dr.from + static_cast<int>(std::floor((dr.grab_y + dg.travel.y()) / rh));
+                                  dr.over = dr.shell || over < 0 || over >= n ? -1 : over;
+                              });
+                          })
+                        | on_release([op](const Released&) { return op([](FilePaneState& s) { if (s.drag) s.drag->release = true; }); })
+                        | on_click([op, q, full, dir = e.dir || e.link, span = row_paths](const Clicked& ck) {
                               // click selects and takes the keyboard; double opens;
-                              // alt-click hands the path to the shell
-                              return op([q, full, dir, twice = ck.count >= 2, alt = ck.mods.alt, mid = ck.button == MouseButton::middle](FilePaneState& s) {
-                                  s.sel = static_cast<int>(q);
+                              // ⌘click marks one more, ⇧click a run; alt-click or
+                              // middle-click hands the path to the shell; right-click the menu
+                              return op([q, full, dir, span = ck.mods.shift ? span : std::shared_ptr<const std::vector<std::string>>{},
+                                         twice = ck.count >= 2, alt = ck.mods.alt, toggle = ck.mods.primary(),
+                                         shift = ck.mods.shift, mid = ck.button == MouseButton::middle,
+                                         right = ck.button == MouseButton::right](FilePaneState& s) {
+                                  s.drag.reset();
                                   s.focused = true;
-                                  if (alt || mid) s.out.push_back({FilePaneAction::Kind::paste, full});
-                                  else if (twice) {
+                                  s.naming.reset();
+                                  const int i = static_cast<int>(q);
+                                  if (right) {   // the menu acts on the marks when it is one of them
+                                      if (!s.marked.count(full)) { s.marked.clear(); s.sel = i; s.anchor = i; }
+                                      s.menu = FileMenu{i, -1, true, s.menu_point.value_or(Vec2{}), s.menu_point.has_value()};
+                                      return;
+                                  }
+                                  s.menu.reset();
+                                  if (alt || mid) { s.out.push_back({FilePaneAction::Kind::paste, full}); return; }
+                                  if (toggle) {
+                                      if (!s.marked.erase(full)) s.marked.insert(full);
+                                      s.sel = i; s.anchor = i;
+                                      return;
+                                  }
+                                  if (shift && span) {
+                                      const int a = s.anchor >= 0 ? s.anchor : s.sel;
+                                      s.marked.clear();
+                                      for (int k = std::min(a, i); k <= std::max(a, i) && k < static_cast<int>(span->size()); ++k)
+                                          if (!(*span)[static_cast<std::size_t>(k)].empty()) s.marked.insert((*span)[static_cast<std::size_t>(k)]);
+                                      s.sel = i;
+                                      return;
+                                  }
+                                  s.marked.clear();
+                                  s.sel = i; s.anchor = i;
+                                  if (twice) {
                                       s.out.push_back({dir ? FilePaneAction::Kind::list : FilePaneAction::Kind::open, full});
                                       if (dir) { s.filter.clear(); s.filtering = false; }
                                   }
@@ -766,8 +1501,46 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
                           })).build());
     }
     if (vr.pad_after > 0.0f) rows.push_back(skipped_rows(vr.pad_after));
+    // the empty space under the rows: a right-click there is the folder's menu
+    rows.push_back((box() | height(std::max(rh * 2.0f, 40.0f)) | width(pct(100)) | id_of_raw(node_id(base + ".blank"))
+                    | on_click([op](const Clicked& ck) {
+                          return op([right = ck.button == MouseButton::right](FilePaneState& s) {
+                              s.focused = true; s.naming.reset();
+                              if (right) { s.marked.clear(); s.menu = FileMenu{-1, -1, true, s.menu_point.value_or(Vec2{}), s.menu_point.has_value()}; }
+                              else { s.menu.reset(); s.marked.clear(); }
+                          });
+                      })).build());
     Node list = scroll_view(c, base + ".list", st.scroll, v(std::move(rows)) | width(pct(100)) | pad(4.0f, 6.0f),
                             [op](ScrollOp so) { return op([so](FilePaneState& s) { so(s.scroll); }); });
+
+    // ── the menu (right-click, m, shift+F10) ──
+    if (st.menu) {
+        const auto entries = file_pane_menu(p, st, all_rows, st.menu->row);
+        std::vector<MenuItem> items;
+        for (const auto& en : entries) items.push_back(en.item);
+        const std::uint64_t anchor = st.menu->row >= 0 ? part_id(base + ".row", static_cast<std::size_t>(st.menu->row)) : node_id(base + ".list");
+        context_menu(c, base + ".menu", items, st.menu->at_pointer && st.menu->has_at ? std::optional<Vec2>{st.menu->at} : std::nullopt,
+                     anchor, st.menu->key, Placement::below_start);
+    }
+    // ── rows on their way somewhere: a card under the pointer says what and where ──
+    if (dragging) {
+        const auto& dr = *st.drag;
+        const std::size_t k = dr.paths.size();
+        const std::string what = k == 1 ? std::string{d::leaf_of(dr.paths[0])} : std::to_string(k) + " items";
+        std::string where;
+        if (dr.shell) where = "paste in the shell";
+        else if (dr.over >= 0 && dr.over < static_cast<int>(all_rows.size()) && all_rows[static_cast<std::size_t>(dr.over)].e &&
+                 all_rows[static_cast<std::size_t>(dr.over)].e->dir)
+            where = std::string{dr.copy ? "copy into " : "move into "} + all_rows[static_cast<std::size_t>(dr.over)].e->name;
+        c.overlay(Overlay{
+            .content = (h(node(icon_node(k == 1 ? Icon::file : Icon::files, 12.0f, t.accent)),
+                          cell(what, nf2, ink) | ellipsis | min_size(0, 0),
+                          when(!where.empty(), text_owned(where.empty() ? std::string{} : "\u2192 " + where) | font(ui3) | fg(t.accent)))
+                        | gap(6.0f) | align(Align::center) | pad(5.0f, 9.0f) | radius(t.rounded(6.0f))
+                        | bg(mix(paper, ink, 0.1f)) | border(1.0f, t.accent.fade(0.5f)) | elevation(t.lift(12))).build(),
+            .id = part_id(base + ".dragging", 0), .placement = Placement::cursor, .dismiss = Dismiss::never,
+            .shift = Vec2{14.0f, 10.0f}, .layer = 40, .passthrough = true});
+    }
 
     // ── preview: the selected file's first lines ──────────────────────────
     Node preview;
@@ -812,19 +1585,34 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
                 | gap(4.0f) | align(Align::center)).build();
     };
     std::vector<Node> keys;
-    if (st.filtering) {
-        keys.push_back(key("\u23CE", "open"));
+    if (st.naming) {
+        keys.push_back(key("\u23CE", st.naming->kind == FileNaming::Kind::create ? "create" : "rename"));
+        keys.push_back(key("esc", "cancel"));
+        if (st.naming->kind == FileNaming::Kind::create) keys.push_back(key("/", "ends a folder"));
+    } else if (st.filtering) {
+        keys.push_back(key("\u23CE", vis.empty() ? "search the project" : "open"));
         keys.push_back(key("\u2191\u2193", "move"));
         keys.push_back(key("esc", "clear"));
+    } else if (st.drag && st.drag->on) {
+        keys.push_back(key("drop", st.drag->copy ? "copy" : "move"));
+        keys.push_back(key("\u2325", "copy instead"));
+        keys.push_back(key("on the terminal", "paste"));
+    } else if (!st.marked.empty()) {
+        keys.push_back(key(std::to_string(st.marked.size()), "marked"));
+        keys.push_back(key("y x", "copy cut"));
+        keys.push_back(key("d", remote ? "delete" : "trash"));
+        keys.push_back(key("esc", "unmark"));
     } else if (st.focused) {
-        keys.push_back(key("\u23CE", remote ? "open / get" : "open"));
-        keys.push_back(key("/", "filter"));
-        keys.push_back(key("s", "sort"));
-        // a word, not U+21E5: the Mac's monospace faces have no ⇥, so it drew as nothing
-        keys.push_back(key("tab", "cd"));
+        keys.push_back(key("\u23CE", "open"));
+        keys.push_back(key("a", "new"));
+        keys.push_back(key("r", "rename"));
+        keys.push_back(key("m", "menu"));
+        if (!p.clip.empty()) keys.push_back(key("p", "paste " + std::to_string(p.clip.size())));
+        else keys.push_back(key("/", "filter"));
     } else {
         keys.push_back(key("click", "select"));
-        keys.push_back(key("\u2325click", "paste path"));
+        keys.push_back(key("right-click", "actions"));
+        keys.push_back(key("drag", "move"));
     }
     foot.push_back((h_list(std::move(keys), 12.0f) | align(Align::center) | width(pct(100)) | pad(7.0f, 10.0f)
                     | inner_shadow(0.0f, line, {0.0f, 1.0f})).build());
@@ -835,10 +1623,12 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
     parts.push_back((node(std::move(list)) | grow() | min_size(0, 0) | width(pct(100))).build());
     if (p.preview) parts.push_back(std::move(preview));
     parts.push_back((v(std::move(foot)) | width(pct(100))).build());
+    // who has the keys reads from across the room: the pane's inner edge is the
+    // accent while it does, and its head takes a faint wash of it
     Node body = (v(std::move(parts))
-                 | width(p.width) | height(pct(100)) | bg(mix(paper, ink, 0.025f))
-                 | inner_shadow(0.0f, st.focused ? t.accent.fade(0.5f) : line, {p.left ? -1.0f : 1.0f, 0.0f})
-                 | role(a11y::Role::group) | label("Files")).build();
+                 | width(p.width) | height(pct(100)) | bg(st.focused ? mix(mix(paper, ink, 0.025f), t.accent, 0.025f) : mix(paper, ink, 0.025f))
+                 | inner_shadow(0.0f, st.focused ? t.accent.fade(0.85f) : line, {p.left ? -2.0f : 2.0f, 0.0f})
+                 | role(a11y::Role::group) | label("Files") | id_of_raw(node_id(base))).build();
     if constexpr (std::is_same_v<OnResize, std::nullptr_t>) {
         return body;
     } else {   // a 5 px grip over the inner edge: a hairline that lights while held
@@ -856,6 +1646,58 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         return (z(std::move(body), node(std::move(grip)) | absolute(p.left ? p.width - 5.0f : 0.0f, 0.0f) | height(pct(100)))
                 | width(p.width) | height(pct(100))).build();
     }
+}
+
+/// A click on the pane's menu (an overlay: outside the row handlers). The app
+/// routes Clicked here; nullopt when the click was not on the menu.
+[[nodiscard]] inline std::optional<FilePaneOp> file_pane_menu_clicked(const FilePaneState& st, const FilePaneProps& p,
+                                                                       std::string_view id, std::uint64_t node) {
+    if (!st.menu) return std::nullopt;
+    const auto rows = file_pane_rows(p, st);
+    auto entries = file_pane_menu(p, st, rows, st.menu->row);
+    const std::string base = std::string{id} + ".menu";
+    for (std::size_t i = 0; i < entries.size(); ++i)
+        if (node == part_id(base, i)) {
+            if (!entries[i].item.enabled || entries[i].item.separator) return FilePaneOp{[](FilePaneState&) {}};
+            return std::move(entries[i].run);
+        }
+    return std::nullopt;
+}
+/// The menu's dismissal (Left on its part_menu: a click outside).
+[[nodiscard]] inline bool file_pane_menu_left(std::string_view id, std::uint64_t node) {
+    return node == part_id(std::string{id} + ".menu", part_menu);
+}
+
+/// The drag's end: where the rows go. A folder under the pointer takes them
+/// (moved, or copied when alt was held); the terminal gets them typed; the
+/// pane's own folder when dropped on its empty space. Nothing when dropped
+/// back on themselves.
+[[nodiscard]] inline FilePaneOp file_pane_drop(const FilePaneState& st, const FilePaneProps& p) {
+    using A = FilePaneAction;
+    if (!st.drag || !st.drag->on) return FilePaneOp{[](FilePaneState& s) { s.drag.reset(); }};
+    const FileDrag dr = *st.drag;
+    if (dr.shell) return FilePaneOp{[dr](FilePaneState& s) { s.drag.reset(); s.out.push_back({A::Kind::drop_shell, {}, dr.paths}); }};
+    const auto rows = file_pane_rows(p, st);
+    std::string into;
+    if (dr.over >= 0 && dr.over < static_cast<int>(rows.size()) && rows[static_cast<std::size_t>(dr.over)].e) {
+        const FileRow& r = rows[static_cast<std::size_t>(dr.over)];
+        into = r.e->dir ? file_row_path(r, p.sep) : std::string{r.dir};   // on a file: its folder
+    }
+    if (into.empty()) return FilePaneOp{[](FilePaneState& s) { s.drag.reset(); }};
+    // nothing moves into itself, or to where it already is
+    bool pointless = true;
+    for (const auto& src : dr.paths) {
+        const std::string parent = file_pane_detail::parent(src);
+        const bool inside = into == src || into.rfind(src + std::string(1, p.sep), 0) == 0;
+        if (inside) return FilePaneOp{[](FilePaneState& s) { s.drag.reset(); }};
+        if (parent != into || dr.copy) pointless = false;
+    }
+    if (pointless) return FilePaneOp{[](FilePaneState& s) { s.drag.reset(); }};
+    return FilePaneOp{[dr, into](FilePaneState& s) {
+        s.drag.reset();
+        s.marked.clear();
+        s.out.push_back({A::Kind::move, into, dr.paths, dr.copy});
+    }};
 }
 
 }  // namespace mayag::dsl

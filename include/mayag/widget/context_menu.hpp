@@ -32,23 +32,30 @@ struct MenuItem {
 
 template <ControlContext C>
 inline void context_menu(const C& c, std::string_view id, const std::vector<MenuItem>& items,
-                         std::optional<Vec2> at, std::uint64_t anchor = 0, int keyboard_index = -1) {
+                         std::optional<Vec2> at, std::uint64_t anchor = 0, int keyboard_index = -1,
+                         Placement anchored = Placement::below_end) {
     const Theme& t = c.theme;
     std::vector<Node> rows;
+    bool any_check = false;
+    for (const auto& it : items) any_check = any_check || it.checked;
     for (std::size_t i = 0; i < items.size(); ++i) {
         const MenuItem& it = items[i];
         if (!it.section.empty())
             rows.push_back((text_owned(it.section) | font(t.type(Tier::fine)) | semibold | tracking(0.6f)
                             | fg(var::text_disabled) | pad(t.spaced(6), t.spaced(10), t.spaced(2), t.spaced(10))).build());
-        if (it.separator) { rows.push_back((box() | height(1) | width(pct(100)) | bg(var::border) | margin(4, 0)).build()); continue; }
+        // a rule is a breath between groups, not a row: 1 px with 3 px of air
+        if (it.separator) { rows.push_back((box() | height(1) | width(pct(100)) | bg(var::border) | margin(3, 6)).build()); continue; }
         const auto pid = part_id(id, i);
         const bool hov = it.enabled && (c.hovered(pid) || static_cast<int>(i) == keyboard_index);
-        rows.push_back((h(text_owned(it.checked ? "\u2713" : "") | font(t.type(Tier::body)) | fg(var::accent) | width(14),
-                          text_owned(it.label) | font(t.type(Tier::body))
-                              | fg(!it.enabled ? t.text_disabled : it.danger ? t.danger : hov ? t.text_primary : t.text_primary)
-                              | grow() | min_size(0, 0),
-                          text_owned(it.shortcut) | font(t.type(Tier::small)) | fg(hov ? t.text_secondary : t.text_disabled))
-                        | gap(t.spaced(8)) | align(Align::center) | pad(0, t.spaced(10)) | height(26) | width(pct(100))
+        std::vector<Node> cells;
+        if (any_check) cells.push_back((text_owned(it.checked ? "\u2713" : "") | font(t.type(Tier::body)) | fg(var::accent) | width(14)).build());
+        cells.push_back((text_owned(it.label) | font(t.type(Tier::body))
+                         | fg(!it.enabled ? t.text_disabled : it.danger ? t.readable(t.danger) : t.text_primary)
+                         | ellipsis | grow() | min_size(0, 0)).build());
+        if (!it.shortcut.empty())
+            cells.push_back((text_owned(it.shortcut) | font(t.type(Tier::small)) | monospace
+                             | fg(!it.enabled ? t.text_disabled.fade(0.6f) : hov ? t.text_secondary : t.text_disabled)).build());
+        rows.push_back((h_list(std::move(cells), t.spaced(10)) | align(Align::center) | pad(0, t.spaced(10)) | height(24) | width(pct(100))
                         | bg(hov ? (it.danger ? t.tint(t.danger, 0.22f) : t.tint(t.accent, 0.22f)) : t.overlay.fade(0.0f))
                         | radius(t.rounded(4)) | cursor(it.enabled ? CursorShape::pointer : CursorShape::arrow)
                         | role(a11y::Role::menu_item) | disabled(!it.enabled) | label(it.label)
@@ -60,7 +67,7 @@ inline void context_menu(const C& c, std::string_view id, const std::vector<Menu
                     | role(a11y::Role::menu)).build(),
         .id = part_id(id, part_menu),
         .anchor_id = anchor,
-        .placement = at ? Placement::cursor : Placement::below_end,
+        .placement = at ? Placement::cursor : anchored,
         .dismiss = Dismiss::on_click_outside,
         .layer = 15,
         .at = at,
