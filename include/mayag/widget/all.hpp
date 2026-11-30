@@ -12,6 +12,7 @@
 #include "../mayag.hpp"
 
 #include "control.hpp"
+#include "host_list.hpp"
 #include "sheet.hpp"
 #include "activity_feed.hpp"
 #include "agent_state.hpp"
@@ -41,6 +42,7 @@
 #include "hover_card.hpp"
 #include "icon_button.hpp"
 #include "icons.hpp"
+#include "side_panel.hpp"
 #include "value_slider.hpp"
 #include "kbd.hpp"
 #include "key_hint.hpp"

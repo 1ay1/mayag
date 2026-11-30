@@ -30,6 +30,7 @@
 #include "icons.hpp"
 #include "context_menu.hpp"
 #include "tab_strip.hpp"   // window_controls, for a panel that holds the window's corner
+#include "side_panel.hpp"  // the sidebar's frame and its view switch
 #include "scroll_view.hpp"
 #include "text_field.hpp"
 #include "virtual_list.hpp"
@@ -95,6 +96,7 @@ struct FilePaneAction {
         open_external, ///< `path` in the OS's app for it
         search,        ///< `path` is the filter: look for it across the project (⌘P)
         undo,          ///< take back the last change to the files
+        view,          ///< the sidebar shows view `path` (an index: side_tabs)
     };
     Kind        kind = Kind::list;
     std::string path;
@@ -216,6 +218,10 @@ struct FilePaneProps {
     /// The window's own − □ × at the band's outer end: a panel docked on
     /// the right of a window with no system title bar holds its corner.
     bool        window_controls = false;
+    /// The sidebar's views (Files, Hosts...) and which this is: their switch
+    /// leads the title band (side_tabs). Empty: none.
+    std::vector<SideTab> views;
+    int         view = 0;
 };
 
 /// One row as shown: a top-level entry, or one inside an expanded folder.
@@ -935,11 +941,8 @@ namespace file_pane_detail {
     return FilePaneOp{[add](FilePaneState& s) { s.filter += add; s.sel = 0; s.scroll.offset.y = 0.0f; }};
 }
 
-/// Resizing by the grip. `begin`: the grip was pressed (remember the width
-/// now); then `grow` is how many pixels wider than THAT width the pane should
-/// be -- the pointer's travel since the press, so the edge stays under the
-/// pointer (no summed deltas to drift, nothing lost to clamping).
-struct FilePaneResize { bool begin = false; float grow = 0.0f; bool end = false; };
+/// Resizing by the grip (the sidebar's: side_panel.hpp).
+using FilePaneResize = SidePanelResize;
 
 /// `on_resize(FilePaneResize)` (optional): the inner edge is a grip.
 template <ControlContext C, class On, class OnResize = std::nullptr_t>
@@ -1031,9 +1034,12 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
     };
     // the room the crumbs get: the band less its buttons; long paths keep their
     // root, an ellipsis, and as many of their last folders as fit (measured)
-    const bool band_tools = p.width - wc_w - 2.0f * (bb + 2.0f) - 3.0f * (bb + 4.0f) >= 120.0f;
+    const float views_w = p.views.size() > 1 ? static_cast<float>(p.views.size()) * (bb + 2.0f) + 8.0f : 0.0f;
+    const bool band_tools = p.width - wc_w - views_w - 2.0f * (bb + 2.0f) - 3.0f * (bb + 4.0f) >= 120.0f;
+    // (the crumbs' room, below, counts back / forward only when they show)
     const float host_w = remote ? detail::text_advance(c, p.where, ui2, FontFamily::mono) + 26.0f : 0.0f;
-    const float crumb_room = p.width - wc_w - 2.0f * (bb + 2.0f) - (band_tools ? 3.0f : 1.0f) * (bb + 4.0f) - host_w - 22.0f;
+    const float nav_w = p.width - wc_w - views_w - (bb + 4.0f) >= 2.0f * (bb + 2.0f) + 90.0f ? 2.0f * (bb + 2.0f) : 0.0f;
+    const float crumb_room = p.width - wc_w - views_w - nav_w - (band_tools ? 3.0f : 1.0f) * (bb + 4.0f) - host_w - 22.0f;
     std::vector<Node> crumb_nodes;
     {
         const auto cr = d::crumbs(p.path, remote ? std::string_view{} : std::string_view{p.home}, p.sep);
@@ -1087,9 +1093,18 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         }
     }
     std::vector<Node> band_items;
-    band_items.push_back(band_btn("back", Icon::chevron_left, "Back (\u2325\u2190 or [)", emit(A::Kind::back, {}), p.can_back, 12.0f));
-    band_items.push_back(band_btn("forward", Icon::chevron_right, "Forward (\u2325\u2192 or ])", emit(A::Kind::forward, {}), p.can_forward, 12.0f));
-    band_items.push_back((h_list(std::move(crumb_nodes), 0.0f) | align(Align::center) | grow() | min_size(0, 0) | clip | margin(0, 0, 0, 4)).build());
+    if (!p.views.empty())
+        band_items.push_back(side_tabs(c, base, p.views, p.view, band_bg, bb, [op](int i) {
+            return op([i](FilePaneState& s) { s.out.push_back({FilePaneAction::Kind::view, std::to_string(i)}); });
+        }));
+    // back / forward go first when it is too narrow (\u2325\u2190 \u2325\u2192 still work): the
+    // window's buttons and the folder's name are what must never spill
+    const bool nav = p.width - wc_w - views_w - (bb + 4.0f) >= 2.0f * (bb + 2.0f) + 90.0f;
+    if (nav) {
+        band_items.push_back(band_btn("back", Icon::chevron_left, "Back (\u2325\u2190 or [)", emit(A::Kind::back, {}), p.can_back, 12.0f));
+        band_items.push_back(band_btn("forward", Icon::chevron_right, "Forward (\u2325\u2192 or ])", emit(A::Kind::forward, {}), p.can_forward, 12.0f));
+    }
+    band_items.push_back((h_list(std::move(crumb_nodes), 0.0f) | align(Align::center) | width(0) | grow() | shrink() | min_size(0, 0) | clip | margin(0, 0, 0, 4)).build());
     // the machine it lists, in the colour its tab wears: red for production
     if (remote) band_items.push_back((h(node(icon_node(Icon::server, 10.0f, host_tone)), mono(p.where, ui2, host_tone) | ellipsis | min_size(0, 0))
                                       | gap(4.0f) | align(Align::center) | height(18.0f) | pad(0, 6.0f) | radius(t.rounded(4.0f))
@@ -1623,29 +1638,12 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
     parts.push_back((node(std::move(list)) | grow() | min_size(0, 0) | width(pct(100))).build());
     if (p.preview) parts.push_back(std::move(preview));
     parts.push_back((v(std::move(foot)) | width(pct(100))).build());
-    // who has the keys reads from across the room: the pane's inner edge is the
-    // accent while it does, and its head takes a faint wash of it
-    Node body = (v(std::move(parts))
-                 | width(p.width) | height(pct(100)) | bg(st.focused ? mix(mix(paper, ink, 0.025f), t.accent, 0.025f) : mix(paper, ink, 0.025f))
-                 | inner_shadow(0.0f, st.focused ? t.accent.fade(0.85f) : line, {p.left ? -2.0f : 2.0f, 0.0f})
-                 | role(a11y::Role::group) | label("Files") | id_of_raw(node_id(base))).build();
-    if constexpr (std::is_same_v<OnResize, std::nullptr_t>) {
-        return body;
-    } else {   // a 5 px grip over the inner edge: a hairline that lights while held
-        const auto gid = node_id(base + ".grip");
-        const bool hot = c.hovered(gid) || c.pressed(gid);
-        Node hair = (box() | width(hot ? 2.0f : 0.0f) | height(pct(100)) | bg(t.accent)).build();
-        Node inner = p.left ? h(spacer(), node(std::move(hair))).build() : h(node(std::move(hair))).build();
-        Node grip = (node(std::move(inner)) | width(5.0f) | height(pct(100)) | cursor(CursorShape::resize_h) | role(a11y::Role::separator)
-                     | label("resize files") | id_of_raw(gid)
-                     | on_press([on_resize](const Pressed&) { return on_resize(FilePaneResize{.begin = true}); })
-                     | on_release([on_resize](const Released&) { return on_resize(FilePaneResize{.end = true}); })
-                     | on_drag([on_resize, left = p.left](const Dragged& dr) {
-                           return on_resize(FilePaneResize{.grow = left ? dr.travel.x() : -dr.travel.x()});
-                       })).build();
-        return (z(std::move(body), node(std::move(grip)) | absolute(p.left ? p.width - 5.0f : 0.0f, 0.0f) | height(pct(100)))
-                | width(p.width) | height(pct(100))).build();
-    }
+    // who has the keys reads from across the room: the panel's inner edge is
+    // the accent while it does (the sidebar's frame, shared by every view)
+    if constexpr (std::is_same_v<OnResize, std::nullptr_t>)
+        return side_panel_frame(c, base, std::move(parts), p.width, p.left, st.focused, "Files");
+    else
+        return side_panel_frame(c, base, std::move(parts), p.width, p.left, st.focused, "Files", on_resize);
 }
 
 /// A click on the pane's menu (an overlay: outside the row handlers). The app
