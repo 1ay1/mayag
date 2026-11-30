@@ -118,6 +118,13 @@ template <Program P>
         cascade_static(root, c.theme, size);
         layout::layout_tree(root, size, measurer);
         if (!take_scroll_geometry_changed()) break;
+        if (pass == 3) {
+            // still moving after four passes: a view that feeds a scroll
+            // measurement back into itself (see window_host's frame loop)
+            ::mayag::diag::say("mayag: settled_view: scroll measurements still changing after 4 passes; "
+                               "a view sizes something from ScrollState::viewport/content that changes it.\n");
+            break;
+        }
         root = view_of<P>(m, c);
     }
     return root;
@@ -1097,6 +1104,8 @@ class window_host {
     /// memo() hits and misses since startup (or the last report).
     [[nodiscard]] const MemoCache::Stats& memo_stats() const noexcept { return memos_.stats; }
     [[nodiscard]] bool busy_loop_detected() const noexcept { return busy_warned_; }
+    /// A scroll view's measurement never settled and its redraws were stopped.
+    [[nodiscard]] bool layout_oscillation_detected() const noexcept { return geometry_warned_; }
     [[nodiscard]] std::string_view renderer_name() const noexcept { return window_.renderer_name(); }
     [[nodiscard]] bool frames_on() const noexcept { return frames_on_; }
 
@@ -2081,9 +2090,31 @@ class window_host {
                 dirty_ = true;
             }
         }
+        // A changed scroll measurement owes one more frame (the view drew its
+        // bar from the old one). A layout that reads it converges in a frame or
+        // two; one that keeps changing with no input is feeding its own output
+        // back (a size computed from `viewport` that changes `viewport`) and
+        // would redraw -- visibly alternating -- forever. Bound it: after a few
+        // such frames in a row stop owing them, keep the last picture, and say
+        // which pattern to look for. Any frame where it holds still starts it over.
+        const bool geometry_moved = take_scroll_geometry_changed();
+        const bool owed_anyway = animation_was_requested() || tracked_.animating() || tip_waiting_ ||
+                                 starting_pending_ || frames_on_;
+        if (!geometry_moved || owed_anyway || input_since_render_) geometry_streak_ = 0;
+        else ++geometry_streak_;
+        const bool geometry_owed = geometry_moved && geometry_streak_ <= kGeometryRetries;
+        if (geometry_moved && geometry_streak_ == kGeometryRetries + 1 && !geometry_warned_) {
+            geometry_warned_ = true;
+            ::mayag::diag::say(
+                "mayag: a scroll view's measured size kept changing for %d frames with no input.\n"
+                "       The view probably sizes something from ScrollState::viewport/content that\n"
+                "       changes that measurement again (it alternates instead of settling).\n"
+                "       Stopped redrawing for it; size from the parent's space instead.\n",
+                kGeometryRetries + 1);
+        }
         motion_pending_ = animation_was_requested() || tracked_.animating() ||
                           tip_waiting_ ||
-                          take_scroll_geometry_changed() ||
+                          geometry_owed ||
                           // A `starting(...)` look lasts exactly one frame;
                           // the next one is owed or it would stick forever.
                           starting_pending_;
@@ -2298,6 +2329,10 @@ class window_host {
     bool                input_since_render_ = false;
     std::size_t         emitted_at_tick_ = 0;   // emitted_ at the last frame tick
     std::size_t         last_issue_count_ = static_cast<std::size_t>(-1);
+    // scroll measurements that keep changing with no input (see draw_impl)
+    static constexpr int kGeometryRetries = 4;
+    int                 geometry_streak_ = 0;
+    bool                geometry_warned_ = false;
 };
 
 }  // namespace mayag

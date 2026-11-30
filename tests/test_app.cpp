@@ -121,6 +121,41 @@ static_assert(mayag::Program<TestApp>);
 
 const AppConfig kCfg{.title = "test-app", .size = {480, 320}};
 
+/// Centres a column by padding its OWN scroll node with margins computed from
+/// the viewport layout measured: the shape that used to alternate between two
+/// layouts every frame, because that padding shrank the viewport it was
+/// computed from. The viewport is the padding box now, so it is one answer.
+struct Centred {
+    struct Model { ScrollState sc; };
+    struct Nop {};
+    using Msg = std::variant<Nop>;
+    using Cmd = mayag::Cmd<Msg>;
+    static Cmd update(Model&, Nop) { return {}; }
+    static Node view(const Model& m) {
+        const float vp = m.sc.viewport.x > 0 ? m.sc.viewport.x : 240.0f;
+        const float col = num::clamp(vp - 64.0f, 100.0f, 300.0f);
+        const float side = num::max(12.0f, (vp - col) * 0.5f);
+        return v(v(box() | size(col, 600) | dsl::id<"col">) | pad(0, side, 0, side) | scroll(m.sc) | grow() |
+                 min_size(0, 0)) |
+               width(pct(100)) | height(pct(100));
+    }
+};
+
+/// Feeds its scroll measurement straight back into its size, so it can never
+/// settle: the host must stop redrawing for it and say so, not flicker forever.
+struct Oscillator {
+    struct Model { ScrollState sc; };
+    struct Nop {};
+    using Msg = std::variant<Nop>;
+    using Cmd = mayag::Cmd<Msg>;
+    static Cmd update(Model&, Nop) { return {}; }
+    static Node view(const Model& m) {
+        const float w = m.sc.viewport.x > 300.0f ? 200.0f : 400.0f;   // wide when narrow, narrow when wide
+        return h(v(box() | size(100, 600)) | scroll(m.sc) | width(w) | height(200), box() | grow()) |
+               width(pct(100)) | height(pct(100));
+    }
+};
+
 /// Animates forever: the thing the busy-loop detector exists to catch.
 struct Spinner {
     struct Model { double t = 0.0; };
@@ -839,6 +874,34 @@ void test_cursor() {
           "and a plain box inherits rather than overriding");
 }
 
+/// A view that reads its scroll measurements must settle; one that can't is stopped.
+void test_scroll_feedback() {
+    section("scroll measurements that feed back");
+
+    run_headless<Centred>(AppConfig{.title = "centred", .size = {1200, 400}}, [](auto& rt) {
+        for (int i = 0; i < 4; ++i) rt.tick();
+        const auto settled = rt.window().frames_presented();
+        const auto col = rt.node_rect(node_id("col"));
+        for (int i = 0; i < 20; ++i) rt.tick();
+        check(rt.window().frames_presented() == settled,
+              "padding a scroll node by margins from its viewport settles (" +
+                  std::to_string(rt.window().frames_presented() - settled) + " extra frames)");
+        check(rt.model().sc.viewport.x == 1200.0f, "the viewport is the padding box: the node's full width");
+        check(col && std::abs(col->origin.x - 450.0f) < 1.0f, "and the column is centred");
+        check(!rt.host().layout_oscillation_detected(), "nothing is flagged");
+    });
+
+    run_headless<Oscillator>(kCfg, [](auto& rt) {
+        for (int i = 0; i < 30; ++i) rt.tick();
+        const auto stopped = rt.window().frames_presented();
+        for (int i = 0; i < 30; ++i) rt.tick();
+        check(rt.window().frames_presented() == stopped,
+              "a view that never settles stops being redrawn (" +
+                  std::to_string(rt.window().frames_presented() - stopped) + " extra frames)");
+        check(rt.host().layout_oscillation_detected(), "and it is reported");
+    });
+}
+
 /// The busy-loop warning: real runaways only.
 void test_busy_loop_detection() {
     section("busy loop");
@@ -956,6 +1019,7 @@ int main() {
     test_history();
     test_cursor();
     test_busy_loop_detection();
+    test_scroll_feedback();
     test_render_economy();
     test_close();
 

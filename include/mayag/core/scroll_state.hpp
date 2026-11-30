@@ -71,7 +71,13 @@ struct ScrollState {
     mutable Vec2 max_offset{};
 
     /// Viewport and content extents, for scrollbar geometry and page
-    /// arithmetic.
+    /// arithmetic. `viewport` is the scroll node's PADDING BOX (its own size,
+    /// like a CSS scrollport); `content` is the children's natural extent plus
+    /// the node's padding, which scrolls with them. So a view can size or pad
+    /// the scroll node from these without changing them: the node's size comes
+    /// from its parent. Only sizing the node ITSELF from them (its width from
+    /// `viewport`) can feed back, and the host stops redrawing a layout that
+    /// never settles and reports it (layout_oscillation_detected).
     mutable Vec2 viewport{};
     mutable Vec2 content{};
 

@@ -603,6 +603,14 @@ inline void arrange(Node& node, const Rect& frame, const TextMeasurer& tm) {
     // the children to fit) is what makes a scroll view show a slice of a
     // larger document instead of a squashed version of it.
     if (const ScrollState* sc = node.style().layout.scroll; sc != nullptr) {
+        // The VIEWPORT is the node's padding box, as a CSS scrollport is: the
+        // node's own padding scrolls with the content (it is added to the
+        // content's extent) instead of shrinking the viewport. So a view may
+        // pad a scroll node by any amount computed from `viewport` (centring
+        // margins, say) without that padding changing the very measurement it
+        // was computed from -- which used to make such a layout alternate
+        // between two answers every frame. The children still lay out inside
+        // the padding.
         const Rect content_box = deflate(frame, node.style().layout.padding);
 
         // Measure the CHILDREN, not the node.
@@ -636,7 +644,7 @@ inline void arrange(Node& node, const Rect& frame, const TextMeasurer& tm) {
             (ax == Axis::vertical ? natural.y : natural.x) += gaps;
         }
 
-        sc->measured(content_box.size, natural);
+        sc->measured(frame.size, natural + node.style().layout.padding.total());
 
         // Lay the children out at natural size, then translate.
         const Rect inner{content_box.origin - sc->offset,
