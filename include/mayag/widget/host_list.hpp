@@ -467,19 +467,42 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         else if (h0.link == SshHost::Link::down) { meta = "down"; meta_col = t.readable(t.danger); }
         else if (h0.link == SshHost::Link::probing) meta = "\u2026";
         else if (meta.empty()) meta = d::age(p.now, h0.last_used);
+        // the right edge is ONE slot of one width: the meta at rest, connect /
+        // files / edit while hovered -- the name and address never re-squeeze
+        constexpr float kSlotW = 3.0f * 20.0f + 2.0f * 2.0f;
+        // the name is what you are looking for. When the row is tight the
+        // address gives way first -- entirely, never a stub like "www.ag\u2026"
+        // (it stays in the tooltip) -- then the env badge shrinks to its
+        // initial (P / S / D, still its colour), and only then the name
+        // truncates. Measured in the frame's font.
+        std::string env_tag = env_name(h0.env);
+        {
+            const auto badge_w = [&](std::string_view s) {   // bold, tracked, padded, and its gap
+                return s.empty() ? 0.0f : 7.0f + 8.0f + detail::text_advance(c, s, ui3) * 1.08f + 0.5f * static_cast<float>(s.size());
+            };
+            // list pad, row pad, the dot, the slot, the gaps either side of the
+            // name, and the panel's edge + the scroll gutter (each badge or
+            // address brings its own gap)
+            const float room = p.width - 2.0f * 6.0f - (8.0f + 12.0f) - 7.0f - kSlotW - 2.0f * 7.0f - 16.0f;
+            const float name_w = detail::text_advance(c, h0.alias, nf, FontFamily::mono) + 1.0f;
+            if (room - name_w - badge_w(env_tag) < 7.0f && env_tag.size() > 1) env_tag.resize(1);   // 7: the gap the spacer brings
+            const float left = room - name_w - badge_w(env_tag) - 7.0f;
+            // the address is worth showing while ~14 of its cells fit
+            if (left < std::min(detail::text_advance(c, addr, nf2, FontFamily::mono), detail::text_advance(c, "01234567890123", nf2, FontFamily::mono))) addr.clear();
+        }
+        const std::string who = (addr.empty() && !h0.hostname.empty() && h0.hostname != h0.alias
+                                  ? h0.alias + " \u00B7 " + (h0.user.empty() ? "" : h0.user + "@") + h0.hostname : h0.alias)
+                              + (env_tag.size() == 1 ? std::string{" \u00B7 "} + env_name(h0.env) : std::string{});
         std::vector<Node> cells;
         cells.push_back((box() | size(7.0f, 7.0f) | radius(3.5f) | bg(solid ? dot : paper.fade(0.0f)) | border(1.2f, dot)).build());
         cells.push_back((text_owned(h0.alias) | font(nf) | monospace | (h0.connected ? semibold : weight(FontWeight::regular))
                          | fg(prod ? t.readable(t.danger) : ink) | ellipsis | min_size(0, 0) | shrink()).build());
-        if (!addr.empty()) cells.push_back((text_owned(addr) | font(nf2) | monospace | fg(faint) | ellipsis | min_size(0, 0) | grow()).build());
-        else cells.push_back(spacer().build());
-        if (h0.env != SshHost::Env::none)
-            cells.push_back((text_owned(env_name(h0.env)) | font(ui3) | bold | tracking(0.5f) | fg(env_tone(t, h0.env))
-                             | pad(0, 4.0f) | radius(t.rounded(3.0f)) | bg(env_tone(t, h0.env).fade(0.12f))).build());
+        if (!addr.empty()) cells.push_back((text_owned(addr) | font(nf2) | monospace | fg(faint) | ellipsis | min_size(0, 0) | grow() | shrink(1000.0f)).build());
+        if (!env_tag.empty())
+            cells.push_back((text_owned(env_tag) | font(ui3) | bold | tracking(0.5f) | fg(env_tone(t, h0.env))
+                             | pad(0, 4.0f) | radius(t.rounded(3.0f)) | bg(env_tone(t, h0.env).fade(0.12f)) | shrink(0.0f)).build());
+        if (addr.empty()) cells.push_back(spacer().build());   // the badge stays by the name
         // hovered: connect / files / edit, in place of the meta
-        // the right edge is ONE slot of one width: the meta at rest, connect /
-        // files / edit while hovered -- the name and address never re-squeeze
-        constexpr float kSlotW = 3.0f * 20.0f + 2.0f * 2.0f;
         if (hov) {
             const auto act = [&](std::size_t k, Icon ic, std::string tip, A::Kind kind) {
                 const auto aid = act_id(k);
@@ -497,7 +520,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
                              | align(Align::center) | justify(Justify::end) | width(kSlotW) | shrink(0.0f)).build());
         }
         const std::string tip = h0.link == SshHost::Link::down && !h0.link_error.empty() ? h0.alias + ": " + h0.link_error
-                              : h0.jump.empty() ? h0.alias : h0.alias + " \u00B7 via " + h0.jump;
+                              : h0.jump.empty() ? who : who + " \u00B7 via " + h0.jump;
         list_rows.push_back((h_list(std::move(cells), 7.0f) | align(Align::center) | height(rh) | width(pct(100)) | pad(0, 8.0f, 0, 12.0f)
                              | radius(t.rounded(5.0f))
                              | bg(lit ? mix(paper, ink, 0.1f) : sel ? mix(paper, ink, 0.06f) : hov ? mix(paper, ink, 0.04f) : paper.fade(0.0f))
