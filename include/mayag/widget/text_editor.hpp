@@ -51,6 +51,7 @@
 #include "../app/handlers.hpp"
 #include "../core/text_edit.hpp"
 #include "../editor/buffer.hpp"
+#include "../editor/changes.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -130,6 +131,13 @@ struct TextEditorState {
     /// the widget times the "saving…" mark with it (TextEditorProps).
     mutable double saving_seen_at = -1.0;
     std::vector<TextEditorAction> out;    ///< for the app: drain after every op
+    /// The gutter's change marks: what the text changed against `base` -- the
+    /// file as git last committed it (or, outside git, as it was opened).
+    /// Recomputed by the widget when the text's version moves.
+    std::shared_ptr<const std::vector<std::string>> base;
+    mutable std::vector<editor::GitMark> marks;
+    mutable std::uint64_t marks_version = ~0ull;
+    mutable const void* marks_base = nullptr;
 };
 
 using TextEditorOp = Edit<TextEditorState>;
@@ -868,6 +876,14 @@ template <ControlContext C, class On>
     o.rulers = {};
     o.minimap = p.minimap;
     o.sticky = p.sticky;
+    if (st.base) {   // the change marks, recomputed only when the text or its base moved
+        if (st.marks_version != ed.version() || st.marks_base != st.base.get()) {
+            st.marks = editor::change_marks(*st.base, ed.lines);
+            st.marks_version = ed.version();
+            st.marks_base = st.base.get();
+        }
+        o.git = &st.marks;
+    }
     if (p.motion) { o.caret_col = st.caret_col; o.caret_row = st.caret_row; }
     const std::uint64_t surface = node_id(code_id), bar_id = part_id(code_id, part_bar), mini_id = part_id(code_id, part_minimap);
     // The pointer resolves against the state when the op is FOLDED, not when

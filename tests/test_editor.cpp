@@ -5,12 +5,12 @@
 // against exact text and positions.
 
 #include <mayag/editor/buffer.hpp>
+#include <mayag/editor/changes.hpp>
 #include <mayag/widget/fuzzy.hpp>
 #include <mayag/widget/diff_view.hpp>
-#include <mayag/widget/diff_view.hpp>
-#include <mayag/widget/fuzzy.hpp>
 
 #include <cstdio>
+#include <random>
 #include <string>
 
 using namespace mayag;
@@ -413,6 +413,65 @@ static void test_fuzzy_and_diff() {
     check(st.added == 2 && st.removed == 1, "LCS diff counts");
 }
 
+// The git gutter: what an open file changed against its base text.
+static void test_change_marks() {
+    section("change marks");
+    using K = GitMark::Kind;
+    const std::vector<std::string> base = {"a", "b", "c", "d", "e"};
+    const auto marks = [&](std::vector<std::string> now) { return change_marks(base, now); };
+    check(marks(base).empty(), "an unchanged file has no marks");
+    {
+        const auto m = marks({"a", "B", "c", "d", "e"});
+        check(m.size() == 1 && m[0].line == 1 && m[0].kind == K::modified, "an edited line is modified");
+    }
+    {
+        const auto m = marks({"a", "b", "x", "y", "c", "d", "e"});
+        check(m.size() == 2 && m[0].line == 2 && m[0].kind == K::added && m[1].line == 3 && m[1].kind == K::added, "inserted lines are added");
+    }
+    {
+        const auto m = marks({"a", "d", "e"});
+        check(m.size() == 1 && m[0].line == 1 && m[0].kind == K::deleted, "deleted lines mark the line after them");
+    }
+    {
+        const auto m = marks({"a", "b", "c", "d"});
+        check(m.size() == 1 && m[0].kind == K::deleted && m[0].line == 3, "...or the last line, deleted at the end");
+    }
+    {
+        const auto m = marks({"a", "B", "B2", "c", "d", "e"});
+        check(m.size() == 2 && m[0].kind == K::modified && m[1].kind == K::added, "an edit that grew: modified, then added");
+    }
+    {
+        const auto m = marks({"a", "x", "c", "y", "e"});
+        check(m.size() == 2 && m[0].line == 1 && m[1].line == 3 && m[0].kind == K::modified && m[1].kind == K::modified,
+              "two edits apart: two marks, the lines between untouched");
+    }
+    // property: marks never point past the file, and an unchanged copy has none
+    std::mt19937 rng(7);
+    bool sane = true;
+    for (int t = 0; t < 300; ++t) {
+        std::vector<std::string> a, b;
+        for (int i = 0; i < 40; ++i) a.push_back(std::string(1, static_cast<char>('a' + rng() % 6)));
+        b = a;
+        for (int e = 0; e < 6; ++e) {
+            const auto at = b.empty() ? 0 : rng() % (b.size() + 1);
+            switch (rng() % 3) {
+                case 0: b.insert(b.begin() + static_cast<long>(at), "Z"); break;
+                case 1: if (at < b.size()) b.erase(b.begin() + static_cast<long>(at)); break;
+                default: if (at < b.size()) b[at] = "Q"; break;
+            }
+        }
+        for (const auto& g : change_marks(a, b)) sane = sane && g.line >= 0 && g.line < std::max<int>(static_cast<int>(b.size()), 1);
+        sane = sane && change_marks(b, b).empty();
+    }
+    check(sane, "random edits: every mark is on a line of the file, and none for an unchanged one");
+    // a big file with one change costs nothing: head/tail trimmed
+    std::vector<std::string> big(50000, "same line");
+    auto big2 = big;
+    big2[25000] = "changed";
+    const auto m = change_marks(big, big2);
+    check(m.size() == 1 && m[0].line == 25000 && m[0].kind == K::modified, "a 50k-line file with one edit: one mark");
+}
+
 int main() {
     test_basic_editing();
     test_words_and_lines();
@@ -423,6 +482,7 @@ int main() {
     test_brackets();
     test_syntax();
     test_fuzzy_and_diff();
+    test_change_marks();
     std::printf("%s  %d checks, %d failures\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }
