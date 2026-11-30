@@ -176,13 +176,19 @@ template <ControlContext C>
             parts.push_back(build_runs());
         }
     }
-    // command spans: a status stripe down the left edge
+    // command spans: a status stripe down the left edge. A failure is worth
+    // seeing from across the room; a command still running (it spans to the
+    // last row, often the whole strip) is a tick where it began until the map
+    // opens -- a full accent line read as a stray line down the window's edge.
     for (const auto& sp : s.spans) {
         using K = ScrollbackSpan::Kind;
         const auto col = sp.kind == K::error ? t.danger : sp.kind == K::running ? t.accent : t.success;
         const float y0 = static_cast<float>(sp.first) * k, y1 = static_cast<float>(sp.last + 1) * k;
-        parts.push_back((box() | size(2.0f, std::max(y1 - y0, 1.0f)) | absolute(1.0f, y0)
-                         | bg(col.fade(sp.kind == K::ok ? (open ? 0.55f : 0.35f) : 0.9f))).build());
+        const float a = sp.kind == K::error ? 0.9f : sp.kind == K::running ? (open ? 0.75f : 0.6f) : (open ? 0.55f : 0.35f);
+        // at rest a running command marks where it began (a tick), not the
+        // whole way down: a full-height stripe read as the window's border
+        const float hgt = sp.kind == K::running && !open ? std::min(y1 - y0, 8.0f) : y1 - y0;
+        parts.push_back((box() | size(2.0f, std::max(hgt, 1.0f)) | absolute(1.0f, y0) | bg(col.fade(a))).build());
     }
     // marks: prompts as hairlines across, errors as a red notch, search hits on the right edge
     for (const auto& m : s.marks) {

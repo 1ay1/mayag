@@ -297,7 +297,7 @@ inline void ssh_hosts(const C& c, std::string_view id, const TextEditState& quer
                         node(key_hint(t, chord_text({Key::s, Mods{.ctrl = true, .keymap = p.keymap}}), "pin", t.type(Tier::small)).build()),
                         node(key_hint(t, chord_text({Key::y, Mods{.ctrl = true, .keymap = p.keymap}}), "copy cmd", t.type(Tier::small)).build()),
                         node(key_hint(t, chord_text({Key::e, Mods{.ctrl = true, .keymap = p.keymap}}), "edit config", t.type(Tier::small)).build()),
-                        node(key_hint(t, chord_text({Key::h, Mods{.shift = true, .ctrl = true, .keymap = p.keymap}}), "manage hosts", t.type(Tier::small)).build()),
+                        node(key_hint(t, chord_text({Key::h, Mods{.shift = true, .ctrl = true, .keymap = p.keymap}}), "hosts sidebar", t.type(Tier::small)).build()),
                         spacer(),
                         mono(p.source, t.type(Tier::fine), faint) | ellipsis)
                         | gap(t.spaced(12)) | align(Align::center) | pad(t.spaced(6), t.spaced(14)) | width(pct(100))

@@ -571,8 +571,10 @@ template <ControlContext C, class On>
                         | on_click([on] { return on(SettingsOp{[](SettingsPanelState& s) { s.out.push_back({E::Op::reset_all, 0, 0.0f, 0}); }}); }),
                     // Close: the same as esc / q, for the pointer. A quiet square
                     // that only becomes a button under the cursor, the way
-                    // every native window's close does.
+                    // every native window's close does. A tab's page has none:
+                    // its tab's × (and esc) closes it -- one close per surface.
                     [&] {
+                        if (p.windowed) return (box() | size(0.0f, 0.0f)).build();
                         const bool ch = c.hovered(node_id(base + ".close"));
                         return (h(node(icon_node(Icon::close, 14.0f, ch ? t.text_primary : muted)))
                                 | size(30.0f, 30.0f) | center | radius(t.rounded(6.0f))
