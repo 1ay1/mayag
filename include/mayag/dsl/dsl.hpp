@@ -1865,6 +1865,16 @@ struct CursorMod {
 inline constexpr CursorMod pointer_cursor{CursorShape::pointer};
 inline constexpr CursorMod text_cursor{CursorShape::text};
 
+/// The subtree reads the keyboard itself: Tab and Enter are its own while
+/// focus is in it (or nowhere), never the window's focus traversal or a
+/// press of the focused control. For a page with its own field order and
+/// keys -- an editor form, a settings page -- the way a terminal owns them.
+struct OwnsKeysMod {
+    MAYAG_MODIFIER(OwnsKeysMod, caps::none, caps::none, caps::none, "owns_keys");
+    constexpr void apply(Style& s) const { s.owns_keys = true; }
+};
+inline constexpr OwnsKeysMod owns_keys{};
+
 /// Semantic state, announced alongside the role, and matched by the cascade
 /// (`state::selected`, `state::checked`, ...).
 ///

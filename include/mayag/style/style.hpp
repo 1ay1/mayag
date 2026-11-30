@@ -492,6 +492,10 @@ struct Style {
     /// The id was synthesised by the cascade so the node can be HOVERED
     /// (it has pointer variants but no `id<>`). Hit-testable, never a Tab stop.
     bool          hit_only = false;
+    /// This subtree reads the keyboard itself (a form with its own field
+    /// order, a page with vi keys): while focus is in it -- or nowhere -- Tab
+    /// and Enter are its keys, never focus traversal or activation.
+    bool          owns_keys = false;
     /// Eight app-defined states, matched by `st::flag<N>`.
     std::uint8_t  flags = 0;
     Transition    transition{};

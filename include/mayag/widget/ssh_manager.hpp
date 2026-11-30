@@ -132,6 +132,9 @@ struct SshManagerProps {
     std::vector<SshImportSource> imports;
     SshFilesView                 files;
     bool                         tunnels_known = true;   ///< the OS lets the app see listening ports
+    /// A tab's page rather than a card over the window: fills its box edge to
+    /// edge -- no border, radius, shadow or close button (the tab closes it).
+    bool                         windowed = false;
 };
 
 // ── pure helpers ───────────────────────────────────────────────────────────
@@ -1394,10 +1397,13 @@ template <ControlContext C, class On>
                | on_click([op] { return op([](SshManagerState& s) { s.close = true; }); });
 
     auto main_col = v(z(node(std::move(detail)) | width(pct(100)) | height(pct(100)),
-                        h(spacer(), std::move(close)) | width(pct(100)) | pad(12.0f, 12.0f, 0, 0) | absolute(0.0f, 0.0f))
+                        when(!p.windowed, h(spacer(), std::move(close)) | width(pct(100)) | pad(12.0f, 12.0f, 0, 0) | absolute(0.0f, 0.0f)))
                           | grow() | min_size(0, 0) | width(pct(100)),
                       std::move(footer))
                     | grow() | height(pct(100)) | min_size(0, 0);
+    if (p.windowed)
+        return (h(std::move(sidebar), std::move(main_col)) | size(p.width, p.height) | clip | bg(paper)
+                | role(a11y::Role::group) | label("SSH hosts") | owns_keys | id_of_raw(node_id(base))).build();
     return (h(std::move(sidebar), std::move(main_col))
             | size(p.width, p.height) | clip | bg(paper) | border(1.0f, mix(paper, ink, 0.15f)) | radius(t.rounded(12.0f))
             | shadow(48.0f, colors::black.fade(0.55f), {0.0f, 18.0f}) | role(a11y::Role::dialog) | label("SSH hosts")).build();

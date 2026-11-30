@@ -1372,7 +1372,22 @@ class window_host {
         // click cannot run a command.
         if (const auto* k = std::get_if<KeyEvent>(&ev)) {
             const Node* fnode = node_by_id(input_.focused());
-            const bool text_entry = fnode != nullptr && fnode->style().a11y_role == a11y::Role::text_field;
+            // a page that owns the keyboard (owns_keys) keeps Tab and Enter
+            // while focus is inside it, or nowhere and the page is shown
+            const auto owned = [&] {
+                std::uint64_t f = input_.focused();
+                if (f != 0 && fnode == nullptr) f = 0;   // focus on something no longer shown: nowhere
+                const auto walk = [&](const auto& self, const Node& n, bool in) -> int {   // 1 owned, 0 found unowned, -1 not here
+                    const bool here = in || n.style().owns_keys;
+                    if (f == 0 ? here : n.style().id == f) return here ? 1 : 0;   // focus nowhere: any owner shown
+                    for (const auto& kid : n.children())
+                        if (const int r = self(self, kid, here); r >= 0) return r;
+                    return -1;
+                };
+                return walk(walk, tree_, false) == 1;
+            };
+            const bool text_entry = (fnode != nullptr && fnode->style().a11y_role == a11y::Role::text_field)
+                                 || ((k->key == Key::tab || k->key == Key::enter || k->key == Key::space) && owned());
             if (k->key == Key::tab && !k->mods.ctrl && !k->mods.super && !text_entry) {
                 input_.focus_next(tree_, k->mods.shift);
                 dirty_ = true;

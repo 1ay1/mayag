@@ -512,6 +512,54 @@ void test_view_purity() {
     });
 }
 
+/// A page that reads the keyboard itself (owns_keys): a form with its own
+/// field order. Tab and Enter are the page's while focus is in it or
+/// nowhere -- never the host's focus traversal, never a press of a button
+/// it happened to leave focused (which saved nothing in hand's host editor).
+struct OwnsKeysApp {
+    struct Model { int tabs = 0, enters = 0, presses = 0; bool owned = true; };
+    struct Key_ { Key k; }; struct Press {}; struct Unown {};
+    using Msg = std::variant<Key_, Press, Unown>;
+    using Cmd = mayag::Cmd<Msg>;
+    using Sub = mayag::Sub<Msg>;
+    static Cmd init(Model&) { return {}; }
+    static Cmd update(Model& m, Key_ k) { (k.k == Key::tab ? m.tabs : m.enters) += 1; return {}; }
+    static Cmd update(Model& m, Press) { ++m.presses; return {}; }
+    static Cmd update(Model& m, Unown) { m.owned = false; return {}; }
+    static Node view(const Model& m) {
+        auto page = v(box() | size(80, 30) | dsl::id<"save"> | on_click([] { return Msg{Press{}}; }),
+                      box() | size(80, 30) | dsl::id<"other">) | size(300, 100) | dsl::id<"page">;
+        if (m.owned) return (std::move(page) | owns_keys).build();
+        return std::move(page).build();
+    }
+    static std::optional<Msg> on(const Model&, const KeyEvent& k) {
+        if (k.key == Key::tab || k.key == Key::enter) return Key_{k.key};
+        return std::nullopt;
+    }
+};
+
+void test_owns_keys() {
+    section("owns_keys");
+    run_headless<OwnsKeysApp>(kCfg, [](auto& rt) {
+        rt.press_key(Key::tab);
+        check(rt.input().focused() == 0 && rt.model().tabs == 1, "tab on an owning page, focus nowhere: the page's key, no traversal");
+        rt.click("save");   // a press leaves focus on it (not a button role)
+        const int presses = rt.model().presses;
+        rt.press_key(Key::enter);
+        check(rt.model().presses == presses && rt.model().enters == 1, "enter with focus inside the page is the page's, not a press of the focused node");
+        rt.press_key(Key::tab);
+        check(rt.input().focused() == node_id("save") && rt.model().tabs == 2, "tab inside the page does not move focus");
+    });
+    run_headless<OwnsKeysApp>(kCfg, [](auto& rt) {
+        rt.send(OwnsKeysApp::Msg{OwnsKeysApp::Unown{}});
+        rt.click("save");
+        rt.press_key(Key::enter);
+        check(rt.model().presses == 2 && rt.model().enters == 0, "without owns_keys enter presses the focused node, as before");
+        rt.press_key(Key::tab);
+        check(rt.input().focused() == node_id("other"), "...and tab traverses");
+    });
+}
+
 /// Keyboard navigation comes from the host, not from each app.
 void test_focus() {
     section("focus");
@@ -892,6 +940,7 @@ int main() {
     test_interaction();
     test_click_counts();
     test_hover_within();
+    test_owns_keys();
     test_drag_capture();
     test_effects();
     test_subscriptions();
