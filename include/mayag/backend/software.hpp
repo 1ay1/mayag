@@ -677,6 +677,7 @@ class Software {
             case ShapeKind::ring:
             case ShapeKind::arc:
             case ShapeKind::line:
+            case ShapeKind::quad:
             case ShapeKind::shadow:
             case ShapeKind::texture: {
                 kernel::Fragment f;

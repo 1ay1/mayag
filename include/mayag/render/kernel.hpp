@@ -120,6 +120,7 @@ inline constexpr u32 KIND_SHADOW      = 6u;
 inline constexpr u32 KIND_ARC         = 7u;
 inline constexpr u32 KIND_COLOR_GLYPH = 8u;
 inline constexpr u32 KIND_BACKDROP    = 9u;
+inline constexpr u32 KIND_QUAD        = 10u;
 
 inline constexpr u32 FLAG_GRADIENT  = 1u;
 inline constexpr u32 FLAG_RADIAL    = 2u;
@@ -180,6 +181,35 @@ inline constexpr u32 FLAG_GLYPH_DWRITE = 256u;
     const vec2 ba = vec2{b.x - a.x, b.y - a.y};
     const f32  h  = mg::clamp(mg::dot2(pa, ba) / mg::max(mg::dot2(ba, ba), 1e-6f), 0.0f, 1.0f);
     return mg::length2(vec2{pa.x - ba.x * h, pa.y - ba.y * h}) - thickness * 0.5f;
+}
+
+/// Squared distance from `p` to the segment `a`-`b`.
+[[nodiscard]] inline f32 segment_dist2(vec2 p, vec2 a, vec2 b) noexcept {
+    const vec2 w = vec2{p.x - a.x, p.y - a.y};
+    const vec2 e = vec2{b.x - a.x, b.y - a.y};
+    const f32  h = mg::clamp(mg::dot2(w, e) / mg::max(mg::dot2(e, e), 1e-6f), 0.0f, 1.0f);
+    const vec2 q = vec2{w.x - e.x * h, w.y - e.y * h};
+    return mg::dot2(q, q);
+}
+
+/// -1 when the edge `vi`-`vj` crosses the ray from `p` (one winding step),
+/// else 1. The product over every edge is the polygon's inside sign.
+[[nodiscard]] inline f32 edge_flip(vec2 p, vec2 vi, vec2 vj) noexcept {
+    const f32 cr = (vj.x - vi.x) * (p.y - vi.y) - (vj.y - vi.y) * (p.x - vi.x);
+    if (p.y >= vi.y && p.y < vj.y && cr > 0.0f) return -1.0f;
+    if (p.y < vi.y && p.y >= vj.y && cr <= 0.0f) return -1.0f;
+    return 1.0f;
+}
+
+/// Any simple quadrilateral a-b-c-d (either winding; convex or not), exact:
+/// the distance to the nearest edge, negative inside (Quilez's sdPolygon,
+/// unrolled). A cursor trail's corners move at different speeds, so its
+/// quad can fold briefly; a convex-only test would drop pixels there.
+[[nodiscard]] inline f32 quad(vec2 p, vec2 a, vec2 b, vec2 c, vec2 d) noexcept {
+    const f32 dd = mg::min(mg::min(segment_dist2(p, a, b), segment_dist2(p, b, c)),
+                           mg::min(segment_dist2(p, c, d), segment_dist2(p, d, a)));
+    const f32 s = edge_flip(p, a, d) * edge_flip(p, b, a) * edge_flip(p, c, b) * edge_flip(p, d, c);
+    return s * mg::sqrt(dd);
 }
 
 /// Partial ring. `start`/`sweep` are radians; a full sweep degenerates to ring.
@@ -493,6 +523,10 @@ struct Env {
     if (f.kind == KIND_LINE) {
         return coverage(segment(f.frag, vec2{f.axis.x, f.axis.y},
                                 vec2{f.axis.z, f.axis.w}, f.params.x), f.px);
+    }
+    if (f.kind == KIND_QUAD) {   // corners about the rect's centre: axis = a, b; radii = c, d
+        return coverage(quad(f.local, vec2{f.axis.x, f.axis.y}, vec2{f.axis.z, f.axis.w},
+                             vec2{f.radii.x, f.radii.y}, vec2{f.radii.z, f.radii.w}), f.px);
     }
     if (f.kind == KIND_SHADOW) {
         if ((f.flags & FLAG_INSET) != 0u) {

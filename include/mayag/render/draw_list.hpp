@@ -82,6 +82,7 @@ enum class ShapeKind : std::uint32_t {
     arc           = kernel::KIND_ARC,   ///< partial ring; param0/param1 are start/sweep radians
     color_glyph   = kernel::KIND_COLOR_GLYPH,   ///< samples an RGBA colour-glyph atlas (emoji), untinted
     backdrop      = kernel::KIND_BACKDROP,   ///< blurs the pixels already behind it (frosted glass)
+    quad          = kernel::KIND_QUAD,   ///< any simple 4-gon; axis/radii = corners about the rect centre
 };
 
 /// One GPU instance. Layout is deliberately 16-byte-aligned vec4 groups so the
@@ -384,6 +385,24 @@ class DrawList {
         i.radii  = Vec4{r, r, r, r};
         i.color  = premultiplied(c);
         i.params = {thickness, start_rad, sweep_rad, 0.0f};
+        push(i);
+    }
+
+    /// A filled quadrilateral a-b-c-d (any simple one: either winding, convex
+    /// or briefly folded), antialiased with the exact SDF. The corners travel
+    /// relative to the bounding rect's centre (axis = a, b; radii = c, d), so
+    /// translating the instance (PaintCache) moves it whole.
+    void quad(Vec2 a, Vec2 b, Vec2 c, Vec2 d, Color<Srgb> col) {
+        const Rect bounds = Rect::from_bounds(mayag::min(mayag::min(a, b), mayag::min(c, d)),
+                                              mayag::max(mayag::max(a, b), mayag::max(c, d)));
+        if (bounds.size.x <= 0.0f && bounds.size.y <= 0.0f) return;
+        const Vec2 o = bounds.center();
+        Instance i{};
+        i.kind   = static_cast<std::uint32_t>(ShapeKind::quad);
+        i.rect   = {bounds.origin.x, bounds.origin.y, bounds.size.x, bounds.size.y};
+        i.axis   = {a.x - o.x, a.y - o.y, b.x - o.x, b.y - o.y};
+        i.radii  = {c.x - o.x, c.y - o.y, d.x - o.x, d.y - o.y};
+        i.color  = premultiplied(col);
         push(i);
     }
 

@@ -240,7 +240,7 @@ static int check_metal_mirrors() {
     const C want[] = {
         {"KIND_ROUNDED_BOX", k::KIND_ROUNDED_BOX}, {"KIND_RING", k::KIND_RING}, {"KIND_LINE", k::KIND_LINE},
         {"KIND_GLYPH", k::KIND_GLYPH}, {"KIND_TEXTURE", k::KIND_TEXTURE}, {"KIND_SHADOW", k::KIND_SHADOW},
-        {"KIND_ARC", k::KIND_ARC}, {"KIND_COLOR_GLYPH", k::KIND_COLOR_GLYPH},
+        {"KIND_ARC", k::KIND_ARC}, {"KIND_COLOR_GLYPH", k::KIND_COLOR_GLYPH}, {"KIND_QUAD", k::KIND_QUAD},
         {"FLAG_GRADIENT", k::FLAG_GRADIENT}, {"FLAG_RADIAL", k::FLAG_RADIAL}, {"FLAG_ANGULAR", k::FLAG_ANGULAR},
         {"FLAG_SRGB", k::FLAG_SRGB}, {"FLAG_STROKE", k::FLAG_STROKE}, {"FLAG_INSET", k::FLAG_INSET},
         {"FLAG_GLYPH_SDF", k::FLAG_GLYPH_SDF},

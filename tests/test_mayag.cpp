@@ -1302,8 +1302,47 @@ void test_tiled_damage() {
     }
 }
 
+/// DrawList::quad (the cursor trail's shape): a slanted 4-gon fills its
+/// inside and nothing outside, its slanted edge is antialiased, a corner
+/// order that folds it still draws, and the tiled path agrees exactly.
+void test_quad() {
+    std::printf("\n-- quad --\n");
+    constexpr int W = 80, H = 40;
+    const auto at = [&](const std::vector<std::uint8_t>& px, int x, int y) { return static_cast<int>(px[(static_cast<std::size_t>(y) * W + x) * 4]); };
+    std::vector<std::uint8_t> ref;
+    for (const bool tiled : {false, true}) {
+        DrawList dl;   // a parallelogram leaning right: bottom edge 10..30, top edge 40..60
+        dl.quad(Vec2{40, 5}, Vec2{60, 5}, Vec2{30, 35}, Vec2{10, 35}, rgb<0xFFFFFF>);
+        backend::Framebuffer fb{W, H};
+        fb.clear(rgb<0x000000>);
+        if (tiled) backend::Tiled::render(dl, fb, nullptr, &backend::shared_pool(), rgb<0x000000>);
+        else       backend::Software::render(dl, fb, nullptr);
+        const auto px = fb.to_rgba8();
+        if (!tiled) {
+            ref = px;
+            check(at(px, 35, 20) == 255 && at(px, 50, 7) == 255 && at(px, 20, 33) == 255, "quad: its inside is filled");
+            check(at(px, 15, 8) == 0 && at(px, 65, 30) == 0 && at(px, 5, 20) == 0, "quad: outside stays clear (not its bounding box)");
+            int partial = 0;
+            for (int x = 0; x < W; ++x) { const int v = at(px, x, 20); if (v > 8 && v < 247) ++partial; }
+            check(partial >= 2, "quad: a slanted edge is antialiased");
+        } else {
+            check(px == ref, "quad: the tiled rasteriser draws it identically");
+        }
+    }
+    {   // corners crossing over (a trail whose corners lag differently): a bow-tie
+        DrawList dl;
+        dl.quad(Vec2{10, 5}, Vec2{70, 35}, Vec2{70, 5}, Vec2{10, 35}, rgb<0xFFFFFF>);
+        backend::Framebuffer fb{W, H};
+        fb.clear(rgb<0x000000>);
+        backend::Software::render(dl, fb, nullptr);
+        const auto px = fb.to_rgba8();
+        check(at(px, 20, 20) == 255 && at(px, 60, 20) == 255, "quad: a folded corner order still draws both lobes");
+    }
+}
+
 int main() {
     std::printf("mayag test suite\n================");
+    test_quad();
     test_clipped_away_shapes();
     test_tiled_damage();
 

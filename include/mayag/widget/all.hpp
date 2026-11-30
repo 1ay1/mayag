@@ -53,6 +53,7 @@
 #include "picker.hpp"
 #include "problems.hpp"
 #include "progress.hpp"
+#include "quad.hpp"
 #include "project_panel.hpp"
 #include "prompt_editor.hpp"
 #include "radio_group.hpp"

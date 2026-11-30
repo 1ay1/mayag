@@ -416,6 +416,17 @@ int main() {
                 d.stroke_rect(Rect{100, 80, 200, 140}, 6.0f, rgb<0xF59E0B>,
                               Corners{20, 20, 20, 20});
             }, 100, 150},
+            // The cursor trail's shape: a slanted quad. Probed inside, and in
+            // its bounding box but outside the shape (a branch that fell
+            // through to the rounded box would fill that corner).
+            {"quad (inside)", [](DrawList& d) {
+                d.fill_rect(Rect{0, 0, 400, 300}, rgb<0x101418>);
+                d.quad(Vec2{200, 50}, Vec2{300, 50}, Vec2{150, 250}, Vec2{50, 250}, rgb<0xE5E7EB>);
+            }, 175, 150},
+            {"quad (outside, in its box)", [](DrawList& d) {
+                d.fill_rect(Rect{0, 0, 400, 300}, rgb<0x101418>);
+                d.quad(Vec2{200, 50}, Vec2{300, 50}, Vec2{150, 250}, Vec2{50, 250}, rgb<0xE5E7EB>);
+            }, 70, 70},
         };
 
         for (const auto& cs : cases) {

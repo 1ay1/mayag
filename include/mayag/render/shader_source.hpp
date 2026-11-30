@@ -79,6 +79,25 @@ inline float mg_arc(float2 p, float r, float thickness, float start, float sweep
 
 inline float mg_outline(float d, float w) { return abs(d) - w * 0.5; }
 
+// kernel::quad, verbatim: exact distance to any simple quadrilateral,
+// negative inside (winding sign over the four edges).
+inline float mg_seg_d2(float2 p, float2 a, float2 b) {
+    float2 w = p - a, e = b - a;
+    float2 q = w - e * clamp(dot(w, e) / max(dot(e, e), 1e-6f), 0.0f, 1.0f);
+    return dot(q, q);
+}
+inline float mg_edge_flip(float2 p, float2 vi, float2 vj) {
+    float cr = (vj.x - vi.x) * (p.y - vi.y) - (vj.y - vi.y) * (p.x - vi.x);
+    if (p.y >= vi.y && p.y < vj.y && cr > 0.0) return -1.0;
+    if (p.y < vi.y && p.y >= vj.y && cr <= 0.0) return -1.0;
+    return 1.0;
+}
+inline float mg_quad(float2 p, float2 a, float2 b, float2 c, float2 d) {
+    float dd = min(min(mg_seg_d2(p, a, b), mg_seg_d2(p, b, c)), min(mg_seg_d2(p, c, d), mg_seg_d2(p, d, a)));
+    float s = mg_edge_flip(p, a, d) * mg_edge_flip(p, b, a) * mg_edge_flip(p, c, b) * mg_edge_flip(p, d, c);
+    return s * sqrt(dd);
+}
+
 inline float mg_coverage(float d, float px) {
     float w = max(px, 1e-6f) * 0.5f;
     return smoothstep(w, -w, d);
@@ -278,7 +297,7 @@ fragment float4 mayag_fragment(Varyings v [[stage_in]],
                                ) {
     constexpr uint KIND_ROUNDED_BOX = 0u, KIND_RING = 2u, KIND_LINE = 3u;
     constexpr uint KIND_GLYPH = 4u, KIND_TEXTURE = 5u, KIND_SHADOW = 6u, KIND_ARC = 7u;
-    constexpr uint KIND_COLOR_GLYPH = 8u;
+    constexpr uint KIND_COLOR_GLYPH = 8u, KIND_QUAD = 10u;
     constexpr uint FLAG_GRADIENT = 1u, FLAG_RADIAL = 2u, FLAG_ANGULAR = 4u;
     constexpr uint FLAG_SRGB = 8u, FLAG_STROKE = 16u, FLAG_INSET = 32u, FLAG_GLYPH_SDF = 128u;
 
@@ -314,6 +333,8 @@ fragment float4 mayag_fragment(Varyings v [[stage_in]],
     } else if (v.kind == KIND_LINE) {
         cov = mg_coverage(mg_segment(v.local + (v.axis.xy + v.axis.zw) * 0.5,
                                      v.axis.xy, v.axis.zw, v.params.x), px);
+    } else if (v.kind == KIND_QUAD) {
+        cov = mg_coverage(mg_quad(v.local, v.axis.xy, v.axis.zw, v.radii.xy, v.radii.zw), px);
     } else if (v.kind == KIND_SHADOW) {
         if ((v.flags & FLAG_INSET) != 0u) {
             float clip = mg_coverage(mg_rounded_box(v.local, v.half_size, v.radii), px);
