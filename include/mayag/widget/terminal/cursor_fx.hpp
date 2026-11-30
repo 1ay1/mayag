@@ -2,15 +2,16 @@
 // mayag::widget terminal/cursor_fx — the cursor's movement and the little shows around it
 //
 //   movement   none · glide (eased) · spring (overshoots, settles) · smear (the
-//              leading edge jumps, the tail stretches after it)
+//              cursor is at its cell at once; only the trail travels: kitty)
 //   effects    ripple · sonicboom · wireframe · pixiedust · railgun · torpedo ·
 //              fireworks (on Enter) -- a tiny particle system
-//   trails     comet (fading ghosts) · smear (tapered copies)
+//   trail      kitty's: one quad whose corners chase the cursor's corners,
+//              the leading ones fast, the trailing ones slow (Trail)
 //
-// Pure model (State) + physics (emit / step / move_*) + drawing (draw /
-// comet / smear: absolute nodes, laid over a terminal_view in its own
-// coordinates). The app owns a State, steps it on frame ticks and emits on
-// typed cursor moves.
+// Pure model (State, Trail) + physics (emit / step / move_* / trail_*) +
+// drawing (draw: absolute nodes over a terminal_view in its own coordinates;
+// the trail is drawn BY terminal_view, under the cursor). The app owns them,
+// steps them on frame ticks and emits on typed cursor moves.
 
 #include "../control.hpp"
 
@@ -44,13 +45,104 @@ struct State {
     int  last_col = -1, last_row = -1;
     double typed_at = -10.0, enter_at = -10.0;   ///< app clock
     float vx = 0.0f, vy = 0.0f;                  ///< spring velocity, cells/s
-    float tx = 0.0f, ty = 0.0f;                  ///< the tail: lags the head, cells
-    bool  tail_known = false;
     [[nodiscard]] bool busy() const noexcept { return !ps.empty(); }
 };
 
+/// The box the cursor is drawn in, in cells (a beam is a sliver of one).
+struct TrailBox {
+    float l = 0.0f, t = 0.0f, r = 0.0f, b = 0.0f;
+    friend constexpr bool operator==(const TrailBox&, const TrailBox&) = default;
+};
+
+/// kitty's cursor trail (kitty/cursor_trail.c; Neovide's smear is the same
+/// idea). Four corners, top-left, top-right, bottom-right, bottom-left, each
+/// easing exponentially toward the same corner of the cursor's box. How fast
+/// depends on which way it points: the corners leading the move (pointing
+/// along it, away from the box's centre) decay in `fast` seconds, the ones
+/// behind in `slow`, the rest in between. So the shape stretches from where
+/// the cursor was to where it is and the tail snaps in after it -- one
+/// continuous, antialiased shape. kitty measures direction in NDC, which
+/// skews with the window's aspect; this takes the cell size so it is in px.
+struct Trail {
+    float x[4]{}, y[4]{};    ///< corners, cells
+    TrailBox to{};           ///< the box they are heading for
+    float opacity = 0.0f;    ///< fades with the cursor's visibility
+    bool  known = false;     ///< has a box (else the first aim lands)
+    bool  moving = false;    ///< not yet at its box: draw it, want frames
+};
+
+inline void trail_snap(Trail& s, TrailBox b) {
+    s.x[0] = b.l; s.y[0] = b.t;
+    s.x[1] = b.r; s.y[1] = b.t;
+    s.x[2] = b.r; s.y[2] = b.b;
+    s.x[3] = b.l; s.y[3] = b.b;
+    s.to = b;
+    s.known = true;
+    s.moving = false;
+}
+
+/// Aim the trail at the cursor's box. From rest, a move under `threshold`
+/// cells on both axes snaps (typing, a TUI redrawing round its cursor):
+/// kitty's cursor_trail_start_threshold, default 2. `animate = false` snaps
+/// whatever the distance -- kitty's cases: output of a running command,
+/// the jump to the next prompt, a resize, a hidden cursor.
+inline void trail_aim(Trail& s, TrailBox to, bool animate, float threshold = 2.0f) {
+    if (!s.known) { trail_snap(s, to); return; }
+    if (to == s.to) return;
+    // kitty compares the resting top-right corner with the new one, in whole cells
+    const bool small = !s.moving && std::fabs(std::round(s.x[1] - to.r)) < threshold &&
+                       std::fabs(std::round(s.y[1] - to.t)) < threshold;
+    if (!animate || small) { trail_snap(s, to); return; }
+    s.to = to;
+    s.moving = true;
+}
+
+/// Every corner within half a pixel of its target: kitty's needs_render test.
+inline bool trail_settled(const Trail& s, float cw, float ch) {
+    const float tx[4] = {s.to.l, s.to.r, s.to.r, s.to.l}, ty[4] = {s.to.t, s.to.t, s.to.b, s.to.b};
+    for (int i = 0; i < 4; ++i)
+        if (std::fabs(tx[i] - s.x[i]) * cw >= 0.5f || std::fabs(ty[i] - s.y[i]) * ch >= 0.5f) return false;
+    return true;
+}
+
+/// One frame of kitty's corner decay. `fast`/`slow`: the seconds a leading /
+/// trailing corner takes to close all but 1/1024 of its distance (kitty's
+/// cursor_trail_decay, default 0.1 0.4). Frame-rate independent.
+inline void trail_step(Trail& s, float dt, float cw, float ch, float fast, float slow, bool visible = true) {
+    // kitty fades the trail with the cursor's visibility; at rest nothing
+    // shows, so it lands at once (an idle window draws no frames to fade in)
+    if (!s.moving) { s.opacity = visible ? 1.0f : 0.0f; return; }
+    const float fade = slow > 0.0f ? dt / slow : 1.0f;
+    s.opacity = visible ? std::min(1.0f, s.opacity + fade) : std::max(0.0f, s.opacity - fade);
+    if (!visible && s.opacity <= 0.0f) { trail_snap(s, s.to); return; }
+    if (slow <= 0.0f || fast <= 0.0f || cw <= 0.0f || ch <= 0.0f) { trail_snap(s, s.to); return; }
+    const float tx[4] = {s.to.l, s.to.r, s.to.r, s.to.l}, ty[4] = {s.to.t, s.to.t, s.to.b, s.to.b};
+    const float cx = (s.to.l + s.to.r) * 0.5f, cy = (s.to.t + s.to.b) * 0.5f;
+    const float half_diag = std::max(std::hypot((s.to.r - s.to.l) * cw, (s.to.b - s.to.t) * ch) * 0.5f, 1e-3f);
+    float dx[4], dy[4], dot[4];
+    float lo = 1e30f, hi = -1e30f;
+    for (int i = 0; i < 4; ++i) {
+        dx[i] = (tx[i] - s.x[i]) * cw;   // px, so the direction test is isotropic
+        dy[i] = (ty[i] - s.y[i]) * ch;
+        if (std::fabs(dx[i]) < 1e-4f && std::fabs(dy[i]) < 1e-4f) {
+            dx[i] = dy[i] = dot[i] = 0.0f;
+        } else {   // cosine between the way it must go and the way it points from the centre
+            dot[i] = (dx[i] * (tx[i] - cx) * cw + dy[i] * (ty[i] - cy) * ch) / half_diag / std::hypot(dx[i], dy[i]);
+        }
+        lo = std::min(lo, dot[i]);
+        hi = std::max(hi, dot[i]);
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (dx[i] == 0.0f && dy[i] == 0.0f) continue;
+        const float decay = hi == lo ? slow : slow + (fast - slow) * (dot[i] - lo) / (hi - lo);
+        const float k = 1.0f - std::exp2(-10.0f * dt / decay);
+        s.x[i] += dx[i] / cw * k;
+        s.y[i] += dy[i] / ch * k;
+    }
+    if (trail_settled(s, cw, ch)) trail_snap(s, s.to);
+}
+
 inline bool cursor_settled(const State& s, CursorAnim anim, float x, float y, float tx, float ty);
-inline bool tail_settled(const State& s, float hx, float hy, float cw, float ch);
 
 namespace detail {
 
@@ -196,27 +288,12 @@ inline std::vector<Node> draw(const State& s) {
     return out;
 }
 
-inline std::vector<Node> smear(float lx, float ly, float tx, float ty, float cw, float ch, std::uint32_t rgb) {
-    std::vector<Node> out;
-    const float dist = std::hypot(tx - lx, ty - ly);
-    if (dist < 1.0f) return out;
-    const int n = std::clamp(static_cast<int>(dist / (std::min(cw, ch) * 0.35f)), 2, 48);
-    for (int k = n; k >= 1; --k) {   // from the tail (thin, faint) to just behind the head
-        const float f = static_cast<float>(k) / static_cast<float>(n);
-        const float x = tx + (lx - tx) * f, y = ty + (ly - ty) * f;
-        const float sh = 1.0f - 0.55f * f;
-        const float w = cw * sh, h = ch * sh;
-        out.push_back((box() | size(w, h) | radius(1.0f) | absolute(x + (cw - w) * 0.5f, y + (ch - h) * 0.5f)
-                       | bg(detail::col(rgb, 0.85f * (1.0f - f) + 0.08f))).build());
-    }
-    return out;
-}
-
 inline void move_cursor(State& s, CursorAnim anim, float& x, float& y, float tx, float ty, float dt) {
     switch (anim) {
-        case CursorAnim::none: x = tx; y = ty; s.vx = s.vy = 0.0f; return;
-        case CursorAnim::glide: case CursorAnim::smear: {
-            const float k = 1.0f - std::exp(-dt * (anim == CursorAnim::smear ? 20.0f : 26.0f));
+        // smear: the cursor is at its cell at once -- the Trail is what travels
+        case CursorAnim::none: case CursorAnim::smear: x = tx; y = ty; s.vx = s.vy = 0.0f; return;
+        case CursorAnim::glide: {
+            const float k = 1.0f - std::exp(-dt * 26.0f);
             x += (tx - x) * k;
             y += (ty - y) * k;
             break;
@@ -234,42 +311,6 @@ inline void move_cursor(State& s, CursorAnim anim, float& x, float& y, float tx,
         }
     }
     if (cursor_settled(s, anim, x, y, tx, ty)) { x = tx; y = ty; s.vx = s.vy = 0.0f; }
-}
-
-inline void move_tail(State& s, float hx, float hy, float length, float dt, float cw = 0.0f, float ch = 0.0f) {
-    if (!s.tail_known || length <= 0.0f) { s.tx = hx; s.ty = hy; s.tail_known = true; return; }
-    // the longer the tail, the slower its end follows: 1x trails ~120 ms, 4x ~450 ms
-    const float rate = 26.0f / (0.25f + 0.75f * length);
-    const float k = 1.0f - std::exp(-dt * rate);
-    s.tx += (hx - s.tx) * k;
-    s.ty += (hy - s.ty) * k;
-    if (tail_settled(s, hx, hy, cw, ch)) { s.tx = hx; s.ty = hy; }
-}
-
-/// Settled once the tail is closer than comet/smear DRAW (under 1 px): in
-/// cells that is 1/cw, not a fixed 0.02 -- at 20 px cells 0.02 is 0.4 px, and
-/// the tail kept frames coming for an invisible 0.6 px of travel. Without the
-/// cell size (cw = 0) the old fixed fraction stands.
-inline bool tail_settled(const State& s, float hx, float hy, float cw = 0.0f, float ch = 0.0f) {
-    const float ex = cw > 0.0f ? 1.0f / cw : 0.02f, ey = ch > 0.0f ? 1.0f / ch : 0.02f;
-    return std::fabs(hx - s.tx) < ex && std::fabs(hy - s.ty) < ey;
-}
-
-inline std::vector<Node> comet(float hx, float hy, float tx, float ty, float cw, float ch, std::uint32_t rgb, float strength) {
-    std::vector<Node> out;
-    const float dist = std::hypot(tx - hx, ty - hy);
-    if (dist < 1.5f) return out;
-    const int n = std::clamp(static_cast<int>(dist / (std::min(cw, ch) * 0.45f)), 3, 64);
-    for (int k = n; k >= 1; --k) {   // from the tail end (small, faint) to just behind the head
-        const float f = static_cast<float>(k) / static_cast<float>(n);
-        const float x = hx + (tx - hx) * f, y = hy + (ty - hy) * f;
-        const float sh = 0.92f - 0.62f * f;
-        const float w = cw * sh, h = ch * sh;
-        const float a = std::clamp(strength, 0.2f, 1.0f) * (0.55f * (1.0f - f) * (1.0f - f) + 0.04f);
-        out.push_back((box() | size(w, h) | radius(std::min(w, h) * 0.3f) | absolute(x + (cw - w) * 0.5f, y + (ch - h) * 0.5f)
-                       | bg(detail::col(rgb, a))).build());
-    }
-    return out;
 }
 
 inline bool cursor_settled(const State& s, CursorAnim anim, float x, float y, float tx, float ty) {

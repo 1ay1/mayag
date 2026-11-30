@@ -70,7 +70,7 @@ template <ControlContext C>
     std::vector<Node> out;
     if (p.grid == nullptr || p.ease <= 0.0f) return out;
     TermViewOptions to = p.view;
-    to.focused = false; to.cursor_trail = false; to.cursor_glow = 0.0f; to.y_offset = 0.0f; to.padding = 4.0f;
+    to.focused = false; to.cursor_trail_a = 0.0f; to.cursor_glow = 0.0f; to.y_offset = 0.0f; to.padding = 4.0f;
     const bool fresh = p.fresh > 0;
     const auto tone = fresh ? t.success : t.accent;
     const bool hot = c.hovered(node_id(id));
@@ -188,7 +188,7 @@ template <ControlContext C>
     const float pch = std::round(pfs * p.view.line_height);
     const float cw_ = static_cast<float>(p.cols) * pcw + 10.0f + 12.0f;
     TermViewOptions po = p.view;
-    po.font_size = pfs; po.focused = false; po.cursor_trail = false; po.cursor_glow = 0.0f;
+    po.font_size = pfs; po.focused = false; po.cursor_trail_a = 0.0f; po.cursor_glow = 0.0f;
     po.y_offset = 0.0f; po.padding = 5.0f; po.dim_unfocused = 0.0f;
     std::vector<HudSeg> head;
     std::string tag = "L" + std::to_string(p.line + 1);

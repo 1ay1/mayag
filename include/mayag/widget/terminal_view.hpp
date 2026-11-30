@@ -24,6 +24,7 @@
 //   Scrolled on node_id(id)          -> the app scrolls its viewport
 
 #include "control.hpp"
+#include "quad.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -120,13 +121,17 @@ struct TermViewOptions {
     /// one without falls back to its UI chain, as before.
     FontFamily family = FontFamily::mono;
     /// Smooth cursor: where the cursor is DRAWN, as an offset in cells from
-    /// its cell (the app eases it toward 0). With `cursor_trail`, ghosts are
-    /// drawn from there to the cell -- a short comet as it travels.
+    /// its cell (the app eases it toward 0).
     float cursor_dx = 0.0f, cursor_dy = 0.0f;
     /// The cursor's opacity: an app fading its blink in and out passes the
     /// phase here (with cursor_on true) instead of toggling cursor_on.
     float cursor_alpha = 1.0f;
-    bool  cursor_trail = false;
+    /// kitty's cursor trail: the quad tl, tr, br, bl (cells, in the grid's
+    /// frame) the app's cursor_fx::Trail has its corners at, drawn in the
+    /// cursor colour over the text and under the cursor, which it ends in.
+    /// `cursor_trail_a` 0 = none.
+    float cursor_trail_x[4]{}, cursor_trail_y[4]{};
+    float cursor_trail_a = 0.0f;
     /// Smooth scrolling: every row is drawn this many px lower (the app passes
     /// one extra row above the viewport and a negative offset of up to a row,
     /// so the grid slides by sub-row amounts; the view clips the rest).
@@ -525,20 +530,13 @@ template <ControlContext C>
 
     // ── cursor ──
     const bool moving = std::fabs(o.cursor_dx) > 0.02f || std::fabs(o.cursor_dy) > 0.02f;
+    if (o.focused && o.cursor_trail_a > 0.0f) {   // the trail: one shape from where it was to the cell
+        const auto at = [&](int i) { return Vec2{ox + o.cursor_trail_x[i] * cw, oy + o.y_offset + o.cursor_trail_y[i] * ch}; };
+        layers.push_back(quad_node(at(0), at(1), at(2), at(3), rgb_of(th.cursor, std::clamp(o.cursor_trail_a, 0.0f, 1.0f))));
+    }
     if (g.cursor_visible && g.cursor_row >= 0 && g.cursor_row < nrows && (o.cursor_on || !o.focused || moving)) {
         const float tx = col_x(g.cursor_col), ty = row_y(g.cursor_row);
         const float x = tx + o.cursor_dx * cw, y = ty + o.cursor_dy * ch;
-        if (o.focused && o.cursor_trail && moving) {   // the comet: fading ghosts from here to the cell
-            constexpr int n = 7;
-            for (int k = n; k >= 1; --k) {
-                const float f = static_cast<float>(k) / static_cast<float>(n + 1);
-                const float gx = x + (tx - x) * f, gy = y + (ty - y) * f;
-                const float sh = 0.55f + 0.45f * (1.0f - f);
-                layers.push_back((box() | size(cw * sh, ch * sh) | radius(2.0f)
-                                  | absolute(gx + cw * (1.0f - sh) * 0.5f, gy + ch * (1.0f - sh) * 0.5f)
-                                  | bg(rgb_of(th.cursor, 0.06f + 0.16f * (1.0f - f)))).build());
-            }
-        }
         if (o.focused && o.cursor_glow > 0.0f)
             layers.push_back((box() | size(cw, ch) | absolute(x, y)
                               | shadow(cw * 1.2f, rgb_of(th.cursor, 0.25f * std::clamp(o.cursor_glow, 0.0f, 1.0f)), {0.0f, 0.0f})).build());
