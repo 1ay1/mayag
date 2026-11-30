@@ -55,6 +55,7 @@
 
 #include "../core/win32.hpp"   // windows.h, with its keyword macros removed
 #include <windowsx.h>   // GET_X_LPARAM
+#include <shellapi.h>   // DragAcceptFiles / DragQueryFileW: files dropped from Explorer
 // dwmapi.h pulls uxtheme.h, which pulls commctrl.h -- whose DPA_/DSA_
 // inline wrappers, emitted by a PCH built with -fpch-codegen, made every
 // app import functions comctl32 v5 exports only by ordinal: the exe would
@@ -304,6 +305,7 @@ class Win32Window {
                                             CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top,
                                             nullptr, nullptr, inst, w.state_.get());
         if (hwnd == nullptr) return std::nullopt;
+        ::DragAcceptFiles(hwnd, TRUE);   // files dropped from Explorer: WM_DROPFILES -> DropEvent
         startup::mark("win32: CreateWindowExW");
         w.state_->hwnd = hwnd;
         w.state_->monitor = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -450,6 +452,7 @@ class Win32Window {
                                             CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, nullptr, nullptr,
                                             ::GetModuleHandleW(nullptr), st);
         if (hwnd == nullptr) return;
+        ::DragAcceptFiles(hwnd, TRUE);
         st->hwnd = hwnd;
         ::SetWindowPlacement(hwnd, &wp);
         const BOOL dark = TRUE;
@@ -1244,6 +1247,28 @@ class Win32Window {
         };
 
         switch (msg) {
+            case WM_DROPFILES: {   // files dragged in from Explorer
+                const auto drop = reinterpret_cast<HDROP>(wp);
+                DropEvent d;
+                const UINT n = ::DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+                for (UINT k = 0; k < n; ++k) {
+                    const UINT len = ::DragQueryFileW(drop, k, nullptr, 0);
+                    std::wstring w(len + 1, L'\0');
+                    ::DragQueryFileW(drop, k, w.data(), len + 1);
+                    w.resize(len);
+                    const int bytes = ::WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+                    std::string s(static_cast<std::size_t>(std::max(bytes, 0)), '\0');
+                    ::WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), bytes, nullptr, nullptr);
+                    for (char& ch : s) if (ch == '\\') ch = '/';
+                    d.paths.push_back(std::move(s));
+                }
+                POINT pt{};
+                ::DragQueryPoint(drop, &pt);
+                d.position = {static_cast<float>(pt.x) * inv, static_cast<float>(pt.y) * inv};
+                ::DragFinish(drop);
+                if (!d.paths.empty()) push(std::move(d));
+                return 0;
+            }
             case WM_CLOSE:
                 // The app decides; never destroy the window behind its back.
                 push(CloseRequest{});

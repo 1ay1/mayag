@@ -1557,6 +1557,13 @@ class WaylandWindow {
             const auto seat_max = static_cast<std::uint32_t>(L.i_seat->version);
             w->seat_ = bind(L.i_seat, seat_max < 8 ? seat_max : 8);
             if (w->seat_ != nullptr) wl::add_listener(w->seat_, &seat_listener, w);
+            w->make_data_device();
+        } else if (id == "wl_data_device_manager") {
+            // drag-and-drop in: files dropped from a file manager (v3: actions)
+            if (L.i_ddm != nullptr && L.i_data_device != nullptr && L.i_data_offer != nullptr) {
+                w->ddm_ = bind(L.i_ddm, 3);
+                w->make_data_device();
+            }
         } else if (id == "wl_output") {
             if (w->output_ == nullptr) {
                 w->output_ = bind(L.i_output, 2);
@@ -1923,6 +1930,110 @@ class WaylandWindow {
         void (*capabilities)(void*, wl::proxy*, std::uint32_t);
         void (*name)(void*, wl::proxy*, const char*);
     } seat_listener{&on_seat_caps, &on_seat_name};
+
+    // ── drag and drop in (files from a file manager) ────────────────────
+    // wl_data_device: a drag ENTERS with an offer (its mime types come first,
+    // as offer events), MOVES, is DROPPED; then the offer's text/uri-list is
+    // read from a pipe the compositor fills. Its file:// URIs -> DropEvent.
+
+    void make_data_device() {
+        if (data_device_ != nullptr || ddm_ == nullptr || seat_ == nullptr) return;
+        const wl::Lib& L = wl::lib();
+        data_device_ = wl::request_new(ddm_, wl::ddm_get_data_device, L.i_data_device, wl::version_of(ddm_), seat_);
+        if (data_device_ != nullptr) wl::add_listener(data_device_, &data_device_listener, this);
+    }
+    static void on_offer_mime(void* data, wl::proxy* offer, const char* mime) {
+        if (std::string_view{mime} == "text/uri-list") self(data)->uri_offer_ = offer;
+    }
+    static void on_offer_source_actions(void*, wl::proxy*, std::uint32_t) {}
+    static void on_offer_action(void*, wl::proxy*, std::uint32_t) {}
+    static inline const struct {
+        void (*offer)(void*, wl::proxy*, const char*);
+        void (*source_actions)(void*, wl::proxy*, std::uint32_t);
+        void (*action)(void*, wl::proxy*, std::uint32_t);
+    } offer_listener{&on_offer_mime, &on_offer_source_actions, &on_offer_action};
+
+    static void on_dd_data_offer(void* data, wl::proxy*, wl::proxy* offer) {
+        // its mime types follow; a clipboard offer may come between a drag's and its drop
+        wl::add_listener(offer, &offer_listener, self(data));
+    }
+    static void on_dd_enter(void* data, wl::proxy*, std::uint32_t serial, wl::proxy*, wl::fixed_t x, wl::fixed_t y, wl::proxy* offer) {
+        Impl* w = self(data);
+        if (w->drag_offer_ != nullptr && w->drag_offer_ != offer) wl::request_destroy(w->drag_offer_, wl::data_offer_destroy);
+        w->drag_offer_ = offer;
+        w->drag_pos_ = Vec2{static_cast<float>(wl::fixed_to_double(x)), static_cast<float>(wl::fixed_to_double(y))};
+        if (offer != nullptr) {
+            wl::request(offer, wl::data_offer_accept, serial, w->uri_offer_ == offer ? "text/uri-list" : static_cast<const char*>(nullptr));
+            if (wl::version_of(offer) >= 3) wl::request(offer, wl::data_offer_set_actions, 1u, 1u);   // copy
+        }
+    }
+    static void on_dd_leave(void* data, wl::proxy*) {
+        Impl* w = self(data);
+        if (w->drag_offer_ != nullptr) wl::request_destroy(w->drag_offer_, wl::data_offer_destroy);
+        if (w->uri_offer_ == w->drag_offer_) w->uri_offer_ = nullptr;
+        w->drag_offer_ = nullptr;
+    }
+    static void on_dd_motion(void* data, wl::proxy*, std::uint32_t, wl::fixed_t x, wl::fixed_t y) {
+        self(data)->drag_pos_ = Vec2{static_cast<float>(wl::fixed_to_double(x)), static_cast<float>(wl::fixed_to_double(y))};
+    }
+    static void on_dd_drop(void* data, wl::proxy*) {
+        Impl* w = self(data);
+        wl::proxy* offer = std::exchange(w->drag_offer_, nullptr);
+        if (offer == nullptr) return;
+        int fds[2];
+        if (w->uri_offer_ == offer && ::pipe(fds) == 0) {
+            wl::request(offer, wl::data_offer_receive, "text/uri-list", fds[1]);
+            ::close(fds[1]);
+            wl::lib().display_flush(w->display_);
+            std::string uris;
+            // The source client writes the list; a stuck one must not hang the
+            // UI thread, so the read is bounded (a uri-list is a few KB at most).
+            char buf[4096];
+            for (int idle_ms = 0; idle_ms < 500;) {
+                pollfd pfd{fds[0], POLLIN, 0};
+                if (::poll(&pfd, 1, 50) <= 0) { idle_ms += 50; continue; }
+                const ssize_t n = ::read(fds[0], buf, sizeof buf);
+                if (n <= 0) break;
+                uris.append(buf, static_cast<std::size_t>(n));
+            }
+            ::close(fds[0]);
+            DropEvent d;
+            d.position = w->drag_pos_;
+            for (std::size_t a = 0; a < uris.size();) {
+                const std::size_t e = uris.find('\n', a);
+                std::string u = uris.substr(a, e == std::string::npos ? std::string::npos : e - a);
+                a = e == std::string::npos ? uris.size() : e + 1;
+                while (!u.empty() && (u.back() == '\r' || u.back() == ' ')) u.pop_back();
+                if (u.empty() || u[0] == '#' || u.rfind("file://", 0) != 0) continue;
+                u.erase(0, 7);
+                if (const auto s = u.find('/'); s != std::string::npos) u.erase(0, s);   // drop a host part
+                std::string p;   // %XX -> the byte
+                for (std::size_t k = 0; k < u.size(); ++k) {
+                    if (u[k] == '%' && k + 2 < u.size()) { p.push_back(static_cast<char>(std::strtol(u.substr(k + 1, 2).c_str(), nullptr, 16))); k += 2; }
+                    else p.push_back(u[k]);
+                }
+                d.paths.push_back(std::move(p));
+            }
+            if (!d.paths.empty()) w->pending_.push_back(std::move(d));
+            if (wl::version_of(offer) >= 3) wl::request(offer, wl::data_offer_finish);
+        }
+        if (w->uri_offer_ == offer) w->uri_offer_ = nullptr;
+        wl::request_destroy(offer, wl::data_offer_destroy);
+    }
+    static void on_dd_selection(void* data, wl::proxy*, wl::proxy* offer) {
+        // clipboard offers arrive here too; this device is only for drops
+        if (offer == nullptr) return;
+        if (self(data)->uri_offer_ == offer) self(data)->uri_offer_ = nullptr;
+        wl::request_destroy(offer, wl::data_offer_destroy);
+    }
+    static inline const struct {
+        void (*data_offer)(void*, wl::proxy*, wl::proxy*);
+        void (*enter)(void*, wl::proxy*, std::uint32_t, wl::proxy*, wl::fixed_t, wl::fixed_t, wl::proxy*);
+        void (*leave)(void*, wl::proxy*);
+        void (*motion)(void*, wl::proxy*, std::uint32_t, wl::fixed_t, wl::fixed_t);
+        void (*drop)(void*, wl::proxy*);
+        void (*selection)(void*, wl::proxy*, wl::proxy*);
+    } data_device_listener{&on_dd_data_offer, &on_dd_enter, &on_dd_leave, &on_dd_motion, &on_dd_drop, &on_dd_selection};
 
     // ── pointer ─────────────────────────────────────────────────────────
 
@@ -2483,6 +2594,10 @@ class WaylandWindow {
         wl::destroy(surface_);
         wl::destroy(pointer_);
         wl::destroy(keyboard_);
+        if (drag_offer_ != nullptr) wl::request_destroy(drag_offer_, wl::data_offer_destroy);
+        if (data_device_ != nullptr) wl::request_destroy(data_device_, wl::data_device_release);
+        wl::destroy(ddm_);
+        drag_offer_ = data_device_ = ddm_ = nullptr;
 
         // The globals bound off the registry are proxies too, and leak if they
         // are not destroyed. wl_display_disconnect frees the connection but
@@ -2523,6 +2638,11 @@ class WaylandWindow {
     wl::proxy* seat_           = nullptr;
     wl::proxy* pointer_        = nullptr;
     wl::proxy* keyboard_       = nullptr;
+    wl::proxy* ddm_            = nullptr;   ///< wl_data_device_manager (drag and drop in)
+    wl::proxy* data_device_    = nullptr;
+    wl::proxy* drag_offer_     = nullptr;   ///< the offer a drag over us carries
+    wl::proxy* uri_offer_      = nullptr;   ///< the last offer that said it has text/uri-list
+    Vec2       drag_pos_{};
     wl::proxy* output_         = nullptr;
     wl::proxy* surface_        = nullptr;
     wl::proxy* xdg_surface_    = nullptr;

@@ -855,14 +855,14 @@ class EditorState {
         apply_and_transform(std::move(ch), "");
     }
 
-    /// Before a save: drop trailing spaces and tabs on `lines`, and make the
+    /// Before a save: drop trailing spaces and tabs on `rows`, and make the
     /// file end with exactly one newline. One undo step; nothing at all when
     /// the text is already tidy. A line with a caret in its trailing blanks is
     /// left alone (you are typing there). Returns whether the text changed.
-    bool tidy(const std::vector<int>& lines, bool trim, bool final_newline) {
+    bool tidy(const std::vector<int>& rows, bool trim, bool final_newline) {
         std::vector<Change> ch;
         if (trim)
-            for (const int l : lines) {
+            for (const int l : rows) {
                 if (l < 0 || l >= line_count()) continue;
                 const std::string& s = line(l);
                 std::size_t e = s.size();

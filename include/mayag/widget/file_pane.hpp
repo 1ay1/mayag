@@ -627,7 +627,8 @@ namespace file_pane_detail {
         if (r->e->dir) add("Open", "\u23CE", emit(A::Kind::list, path));
         else add(remote ? "Open in an editor tab" : "Open", "\u23CE", emit(A::Kind::open, path));
         if (!remote) add(r->e->dir ? "Open in the file manager" : "Open with its app", "O", emit(A::Kind::open_external, path));
-        if (r->e->dir && !remote) add("New terminal here", "t", emit(A::Kind::new_tab, path));
+        else if (!r->e->dir) add("Open with its app (fetched)", "O", emit(A::Kind::open_external, path));
+        if (r->e->dir) add(remote ? "New terminal here (on " + p.where + ")" : std::string{"New terminal here"}, "t", emit(A::Kind::new_tab, path));
         if (r->e->dir) add("cd here in the shell", "tab", emit(A::Kind::cd, path));
         add("Paste path in the shell", "\u2325\u23CE", emit(A::Kind::drop_shell, {}, targets));
         rule();
@@ -651,7 +652,7 @@ namespace file_pane_detail {
         else { rule(); add("Reveal in the file manager", "o", emit(A::Kind::reveal, path)); }
     } else {
         add("Copy path", "Y", emit(A::Kind::copy_path, p.path));
-        if (!remote) add("New terminal here", "t", emit(A::Kind::new_tab, p.path));
+        add(remote ? "New terminal here (on " + p.where + ")" : std::string{"New terminal here"}, "t", emit(A::Kind::new_tab, p.path));
         if (remote) add("Upload here\u2026", "u", emit(A::Kind::upload, p.path));
         else add("Reveal in the file manager", "o", emit(A::Kind::reveal, p.path));
         rule();
@@ -916,7 +917,7 @@ namespace file_pane_detail {
         case Key::o:
             if (md.shift) return emit(A::Kind::open_external, sel_path);
             return emit(A::Kind::reveal, sel_path);
-        case Key::t: if (p.where.empty()) return emit(A::Kind::new_tab, e && e->dir ? sel_path : into); return FilePaneOp{[](FilePaneState&) {}};
+        case Key::t: return emit(A::Kind::new_tab, e && e->dir ? sel_path : into);   // remote: a shell on the host, there
         case Key::m: return menu_at_selection();
         case Key::f10: if (md.shift) return menu_at_selection(); return std::nullopt;
         default: break;

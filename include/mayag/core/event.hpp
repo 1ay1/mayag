@@ -16,6 +16,7 @@
 #include <string>
 #include <optional>
 #include <variant>
+#include <vector>
 
 namespace mayag {
 
@@ -202,6 +203,14 @@ struct CloseRequest {
     friend constexpr bool operator==(CloseRequest, CloseRequest) = default;
 };
 
+/// Files dragged in from the OS (Finder, Explorer, a Linux file manager)
+/// and dropped at `position`: their absolute local paths.
+struct DropEvent {
+    std::vector<std::string> paths;
+    Vec2 position{};
+    friend bool operator==(const DropEvent&, const DropEvent&) = default;
+};
+
 /// Emitted once per display refresh when an animation is running.
 struct FrameEvent {
     double time    = 0.0;   ///< seconds since app start
@@ -214,7 +223,7 @@ struct FrameEvent {
 using Event = std::variant<
     KeyEvent, TextEvent, ComposeEvent, ComposeEndEvent,
     MouseMove, MouseDown, MouseUp, ScrollEvent,
-    ResizeEvent, FocusEvent, CloseRequest, FrameEvent>;
+    ResizeEvent, FocusEvent, CloseRequest, FrameEvent, DropEvent>;
 
 // ── helpers ─────────────────────────────────────────────────────────────
 

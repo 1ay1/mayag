@@ -157,6 +157,8 @@ enum : std::uint32_t {
     data_offer_accept       = 0,
     data_offer_receive      = 1,
     data_offer_destroy      = 2,
+    data_offer_finish       = 3,   // v3
+    data_offer_set_actions  = 4,   // v3
 
     // xdg-decoration / fractional-scale / viewporter
     deco_manager_destroy        = 0,

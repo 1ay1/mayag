@@ -239,6 +239,12 @@ class MacWindow {
                               entered_exited | moved | active_always | in_visible_rect | cursor_update, own,
                               static_cast<id>(nullptr));
             if (area != nullptr) { msg<void>(own, sel("addTrackingArea:"), area); msg<void>(area, sel("release")); }
+            // files may be dropped on it (performDragOperation: -> DropEvent)
+            {
+                id type = nsstring("public.file-url");
+                id types = msg_cls<id>(objc_getClass("NSArray"), sel("arrayWithObject:"), type);
+                msg<void>(own, sel("registerForDraggedTypes:"), types);
+            }
         }
         if (!cfg.child) install_app_menu(cfg.title);
         id view = msg<id>(win, sel("contentView"));
@@ -1487,6 +1493,34 @@ class MacWindow {
                 else msg<void>(msg_cls<id>(objc_getClass("NSCursor"), sel("arrowCursor")), sel("set"));
             };
             class_addMethod(c, sel("cursorUpdate:"), reinterpret_cast<IMP>(+cursor_update), "v@:@");
+            // Files dragged in from Finder: a copy drop; their paths become a
+            // DropEvent at the point they landed (top-left logical px).
+            const auto drag_enter = +[](id, SEL, id) -> unsigned long { return 1ul; };   // NSDragOperationCopy
+            const auto perform_drop = +[](id self, SEL, id info) -> BOOL {
+                Ime* m = ime_of(self);
+                if (m == nullptr) return NO;
+                id pb = msg<id>(info, sel("draggingPasteboard"));
+                id cls = reinterpret_cast<id>(objc_getClass("NSURL"));
+                id classes = msg_cls<id>(objc_getClass("NSArray"), sel("arrayWithObject:"), cls);
+                id urls = msg<id>(pb, sel("readObjectsForClasses:options:"), classes, static_cast<id>(nullptr));
+                DropEvent d;
+                const unsigned long n = urls ? msg<unsigned long>(urls, sel("count")) : 0;
+                for (unsigned long k = 0; k < n; ++k) {
+                    id u = msg<id>(urls, sel("objectAtIndex:"), k);
+                    if (msg<BOOL>(u, sel("isFileURL")) == 0) continue;
+                    if (id p = msg<id>(u, sel("path"))) d.paths.push_back(text_of(p));
+                }
+                if (d.paths.empty()) return NO;
+                const CGPoint w = msg<CGPoint>(info, sel("draggingLocation"));
+                const CGPoint v = msg<CGPoint>(self, sel("convertPoint:fromView:"), w, static_cast<id>(nullptr));
+                const CGRect b = msg<CGRect>(self, sel("bounds"));
+                d.position = {static_cast<float>(v.x), static_cast<float>(b.size.height - v.y)};
+                m->out.push_back(std::move(d));
+                return YES;
+            };
+            class_addMethod(c, sel("draggingEntered:"), reinterpret_cast<IMP>(+drag_enter), "Q@:@");
+            class_addMethod(c, sel("draggingUpdated:"), reinterpret_cast<IMP>(+drag_enter), "Q@:@");
+            class_addMethod(c, sel("performDragOperation:"), reinterpret_cast<IMP>(+perform_drop), "c@:@");
             class_addMethod(c, sel("keyDown:"), reinterpret_cast<IMP>(+key_down), "v@:@");
             class_addMethod(c, sel("keyUp:"), reinterpret_cast<IMP>(+swallow), "v@:@");
             class_addMethod(c, sel("doCommandBySelector:"), reinterpret_cast<IMP>(+do_command), "v@::");
