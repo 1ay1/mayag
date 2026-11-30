@@ -33,6 +33,7 @@
 #include <climits>
 #include <compare>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <regex>
 #include <set>
@@ -75,6 +76,7 @@ struct ViewMetrics {
     int   minimap_top = 0;       ///< the visual row at the minimap's top edge
     float minimap_line_px = 0;   ///< px per row in the minimap; 0: none drawn
     int   sticky_rows = 0;       ///< scope headers pinned at the top (sticky scroll)
+    int   wrap_cols = 80;        ///< soft wrap's row width in display columns (the view sets it from its width)
     /// The minimap's blocks, per visual row, as last drawn (code_view owns
     /// it; shared so copying the state costs a pointer). Only rows whose
     /// lines an edit touched are re-highlighted.
@@ -136,6 +138,9 @@ class EditorState {
     std::vector<Selection>   sels{Selection{}};
     int                      primary = 0;      ///< index into sels: the newest cursor
     int                      tab_width = 4;
+    /// Soft wrap: long lines continue on the next screen rows instead of
+    /// scrolling sideways. The width is the view's (metrics.wrap_cols).
+    bool                     soft_wrap = false;
     bool                     soft_tabs = true;
     bool                     auto_pairs = true;
     std::string              line_comment = "//";
@@ -475,6 +480,7 @@ class EditorState {
     void move_doc_start(bool extend) { move_each([](Selection&) { return Pos{0, 0}; }, extend); }
     void move_doc_end(bool extend) { const Pos e = doc_end(); move_each([e](Selection&) { return e; }, extend); }
     void move_vertical(int lines_, bool extend) {
+        if (wrap_now() > 0) { move_rows(lines_, extend); return; }
         for (auto& s : sels) {
             if (!extend && !s.empty() && lines_ != 0) {   // collapse toward the motion first
                 const Pos edge = lines_ < 0 ? s.start() : s.end();
@@ -493,6 +499,38 @@ class EditorState {
             }
             Pos p{l, byte_at_display_col(l, static_cast<float>(s.goal))};
             if (hit_edge && l == s.head.line) p = dir < 0 ? Pos{l, 0} : Pos{l, line_len(l)};
+            s.head = p;
+            if (!extend) s.anchor = p;
+        }
+        normalize();
+    }
+    /// Up / down by screen ROWS (soft wrap on): a long line is walked row by
+    /// row; the goal is the column within the row, kept across rows.
+    void move_rows(int rows_, bool extend) {
+        const auto& v = visual_lines();
+        const int n = static_cast<int>(v.size());
+        for (auto& s : sels) {
+            if (!extend && !s.empty() && rows_ != 0) {
+                const Pos edge = rows_ < 0 ? s.start() : s.end();
+                s.head = s.anchor = edge;
+            }
+            const int r0 = row_of(s.head);
+            if (s.goal < 0) s.goal = display_col(s.head.line, s.head.col) - row_dcol0(r0);
+            const int r = r0 + rows_;
+            Pos p;
+            if (r < 0) p = {v.empty() ? 0 : v.front(), 0};
+            else if (r >= n) { const int l = v.empty() ? 0 : v.back(); p = {l, line_len(l)}; }
+            else {
+                const int l = v[static_cast<std::size_t>(r)];
+                const int d0 = row_dcol0(r), d1 = row_dcol1(r);
+                int b = byte_at_display_col(l, static_cast<float>(d0 + s.goal));
+                // a goal past this row's end lands at its end, not on the next row
+                if (d1 != std::numeric_limits<int>::max() && display_col(l, b) >= d1) {
+                    b = byte_at_display_col(l, static_cast<float>(d1) - 0.6f);
+                    while (b > 0 && display_col(l, b) >= d1) --b;
+                }
+                p = {l, b};
+            }
             s.head = p;
             if (!extend) s.anchor = p;
         }
@@ -1074,35 +1112,95 @@ class EditorState {
         }
         if (changed) ++fold_version_;
     }
-    /// Buffer lines in display order (folded blocks skipped). Cached.
+    /// Buffer lines in display order (folded blocks skipped), one entry per
+    /// screen ROW: with soft wrap on, a long line repeats once per row it
+    /// wraps onto (row_dcol0 says where each row starts). Cached.
     [[nodiscard]] const std::vector<int>& visual_lines() const {
-        // With no folds it is 0..n-1 whatever the text says: a keystroke in a
-        // 100k-line file must not rebuild it (it did, every frame after an
-        // edit). Only the line count, or the folds, can change it.
-        if (folds.empty() && visual_fold_version_ == fold_version_ && visual_identity_) {
+        // With no folds and no wrap it is 0..n-1 whatever the text says: a
+        // keystroke in a 100k-line file must not rebuild it (it did, every
+        // frame after an edit). Only the line count, or the folds, can change it.
+        if (wrap_now() <= 0 && folds.empty() && visual_fold_version_ == fold_version_ && visual_identity_ && visual_wrap_ == 0) {
             const std::size_t n = lines.size(), had = visual_.size();
             if (had > n) visual_.resize(n);
             else for (std::size_t l = had; l < n; ++l) visual_.push_back(static_cast<int>(l));
             return visual_;
         }
-        if (visual_version_ != version_ || visual_fold_version_ != fold_version_ || visual_.empty()) {
+        const int wrap = std::max(wrap_now(), 0);
+        if (visual_version_ != version_ || visual_fold_version_ != fold_version_ || visual_.empty() || visual_wrap_ != wrap) {
             visual_.clear();
+            row_dcol_.clear();
             visual_.reserve(lines.size());
             for (int l = 0; l < line_count(); ++l) {
                 visual_.push_back(l);
+                if (wrap > 0) {
+                    row_dcol_.push_back(0);
+                    for (const int d : wrap_points(l, wrap)) { visual_.push_back(l); row_dcol_.push_back(d); }
+                }
                 if (folds.contains(l)) if (const auto e = fold_end(l)) l = *e;
             }
             visual_version_ = version_;
             visual_fold_version_ = fold_version_;
-            visual_identity_ = folds.empty();
+            visual_identity_ = folds.empty() && wrap == 0;
+            visual_wrap_ = wrap;
         }
         return visual_;
     }
+    /// The row width soft wrap uses now (0: off).
+    [[nodiscard]] int wrap_now() const noexcept { return soft_wrap ? std::max(metrics.wrap_cols, 8) : 0; }
+    /// Where line `l` wraps at `width` columns: the display column each row
+    /// after the first starts at. A row breaks after the last blank that
+    /// fits (words stay whole), else at the edge; a continuation never starts
+    /// with the blank it broke at.
+    [[nodiscard]] std::vector<int> wrap_points(int l, int width) const {
+        std::vector<int> out;
+        const std::string& s = line(l);
+        if (static_cast<int>(s.size()) <= width && s.find('\t') == std::string::npos) return out;   // fits (bytes >= columns)
+        int col = 0, row0 = 0, brk = -1;   // brk: the column just after the last blank in this row
+        for (std::size_t i = 0; i < s.size(); ++i) {
+            const auto c = static_cast<unsigned char>(s[i]);
+            if (detail::is_cont(c)) continue;
+            const int next = c == '\t' ? (col / tab_width + 1) * tab_width : col + 1;
+            if (next - row0 > width && col > row0) {   // this character does not fit: break
+                const int at = brk > row0 ? brk : col;
+                out.push_back(at);
+                row0 = at;
+                brk = -1;
+            }
+            col = next;
+            if (c == ' ' || c == '\t') brk = col;
+        }
+        return out;
+    }
+    /// The display column screen row `r` starts at (0 without wrap), and the
+    /// one the next row of the same line starts at (INT_MAX: the line ends).
+    [[nodiscard]] int row_dcol0(int r) const {
+        (void)visual_lines();
+        return r >= 0 && r < static_cast<int>(row_dcol_.size()) ? row_dcol_[static_cast<std::size_t>(r)] : 0;
+    }
+    [[nodiscard]] int row_dcol1(int r) const {
+        const auto& v = visual_lines();
+        if (r + 1 < static_cast<int>(v.size()) && v[static_cast<std::size_t>(r + 1)] == v[static_cast<std::size_t>(r)]) return row_dcol0(r + 1);
+        return std::numeric_limits<int>::max();
+    }
+    /// The first screen row of line `l` (a folded-away line: its fold's header).
     [[nodiscard]] int visual_row_of(int l) const {
         const auto& v = visual_lines();
-        const auto it = std::upper_bound(v.begin(), v.end(), l);
-        return static_cast<int>(it - v.begin()) - 1;
+        const auto it = std::lower_bound(v.begin(), v.end(), l);
+        if (it != v.end() && *it == l) return static_cast<int>(it - v.begin());
+        return std::max(0, static_cast<int>(it - v.begin()) - 1);
     }
+    /// The screen row position `p` is drawn on.
+    [[nodiscard]] int row_of(Pos p) const {
+        int r = visual_row_of(p.line);
+        if (wrap_now() <= 0) return r;
+        const auto& v = visual_lines();
+        if (r >= static_cast<int>(v.size()) || v[static_cast<std::size_t>(r)] != p.line) return r;
+        const int d = display_col(p.line, p.col);
+        while (r + 1 < static_cast<int>(v.size()) && v[static_cast<std::size_t>(r + 1)] == p.line && row_dcol0(r + 1) <= d) ++r;
+        return r;
+    }
+    /// The display column of `p` within its screen row.
+    [[nodiscard]] int col_in_row(Pos p) const { return display_col(p.line, p.col) - row_dcol0(row_of(p)); }
 
     // ── brackets ────────────────────────────────────────────────────────
 
@@ -1303,10 +1401,11 @@ class EditorState {
         const float vp_h = scroll.viewport.y, vp_w = scroll.viewport.x;
         if (vp_h <= 0.0f) return;
         const Pos h = cursor();
-        const float y = static_cast<float>(visual_row_of(h.line)) * mt.line_h;
+        const float y = static_cast<float>(row_of(h)) * mt.line_h;
         const float margin = std::min(3.0f * mt.line_h, std::max(0.0f, (vp_h - mt.line_h) * 0.5f));
         if (y - margin < scroll.offset.y) scroll.offset.y = std::max(0.0f, y - margin);
         else if (y + mt.line_h + margin > scroll.offset.y + vp_h) scroll.offset.y = y + mt.line_h + margin - vp_h;
+        if (wrap_now() > 0) { scroll.offset.x = 0.0f; return; }   // wrapped: nothing is off to the side
         const float text_w = vp_w - mt.gutter_w;
         if (text_w > mt.cell_w * 4.0f) {
             const float x = static_cast<float>(display_col(h.line, h.col)) * mt.cell_w;
@@ -1352,6 +1451,8 @@ class EditorState {
     mutable std::uint64_t    max_cols_version_ = 0;
     mutable bool             max_cols_rescan_ = true;
     mutable std::vector<int> visual_;
+    mutable std::vector<int> row_dcol_;   ///< with wrap: each visual row's first display column
+    mutable int              visual_wrap_ = 0;
     std::vector<std::vector<Selection>> grow_stack_;   ///< expand_selection's steps, for shrink
     mutable std::uint64_t    visual_version_ = 0, visual_fold_version_ = 0;
     mutable bool             visual_identity_ = false;

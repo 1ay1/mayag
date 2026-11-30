@@ -546,6 +546,12 @@ inline void key(TextEditorState& s, Key k, Mods md) {
     }
     if (s.disk_changed && k == Key::r && cmd && sh) { s.out.push_back({TextEditorAction::Kind::reload, {}}); return; }
     if (cmd && sh && !alt && k == Key::o) { open_symbols(s); return; }
+    if (alt && !cmd && !md.ctrl && !sh && k == Key::z) {   // ⌥Z: soft wrap on / off for this file (VS Code's)
+        s.ed.soft_wrap = !s.ed.soft_wrap;
+        s.caret_row = -1.0f;   // rows moved: the caret lands, it does not glide
+        s.ed.reveal();
+        return;
+    }
     if (md.ctrl && !md.super && !alt && k == Key::space) { complete(s, true); return; }   // ask for completions
 
     if (s.goto_open) {
@@ -658,7 +664,7 @@ inline void go_to_scope(TextEditorState& s, int line) {
     if (s.scroll_goal_y >= 0.0f || s.center_line >= 0) return true;
     if (s.caret_row < 0.0f) return false;
     const editor::Pos c = s.ed.cursor();
-    const float row = static_cast<float>(s.ed.visual_row_of(c.line)), col = static_cast<float>(s.ed.display_col(c.line, c.col));
+    const float row = static_cast<float>(s.ed.row_of(c)), col = static_cast<float>(s.ed.col_in_row(c));
     return std::abs(row - s.caret_row) > 0.01f || std::abs(col - s.caret_col) > 0.01f;
 }
 
@@ -676,7 +682,7 @@ inline bool step(TextEditorState& s, double dt, bool motion = true) {
         s.center_line = -1;
     }
     const editor::Pos c = s.ed.cursor();
-    const float row = static_cast<float>(s.ed.visual_row_of(c.line)), col = static_cast<float>(s.ed.display_col(c.line, c.col));
+    const float row = static_cast<float>(s.ed.row_of(c)), col = static_cast<float>(s.ed.col_in_row(c));
     const float k = motion ? 1.0f - std::exp(-static_cast<float>(dt) * 28.0f) : 1.0f;
     if (s.caret_row < 0.0f || !motion) { s.caret_row = row; s.caret_col = col; }
     else {
@@ -946,6 +952,7 @@ template <ControlContext C, class On>
     }
     if (!p.error.empty()) left.push_back({"not saved: " + p.error, "", T::error, false, false, p.error});
     right.push_back({std::string{ed.language->name}, "", T::dim, false, false, "language, from the file name"});
+    if (ed.soft_wrap) right.push_back({"Wrap", "", T::dim, false, false, "long lines wrap (\u2325Z)"});
     right.push_back({ed.soft_tabs ? "Spaces: " + std::to_string(ed.tab_width) : std::string{"Tabs"}, "", T::dim, false, false, "indentation, read from the file"});
     right.push_back({st.crlf ? "CRLF" : "LF", "", T::dim, false, false, "line endings, kept as the file had them"});
     right.push_back({"UTF-8", "", T::dim, false, false, ""});

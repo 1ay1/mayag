@@ -270,6 +270,7 @@ template <class Th>
         auto& slot = cache->rows[static_cast<std::size_t>(r)];
         if (top + r >= static_cast<int>(vis.size())) { slot = nullptr; continue; }
         const int l = vis[static_cast<std::size_t>(top + r)];
+        if (ed.row_dcol0(top + r) > 0) { slot = nullptr; continue; }   // a wrapped line's later row: drawn once, on its first
         // untouched, and lexed from the same carried state (an edit above
         // that opens a comment recolours lines it never touched)
         const editor::LineState st0 = ed.syntax.state_at(*ed.language, ed.lines, l);
@@ -365,9 +366,15 @@ template <class Th>
     const auto& vis = ed.visual_lines();
     const int row = std::clamp(static_cast<int>(std::floor(y / mt.line_h)), 0, static_cast<int>(vis.size()) - 1);
     const int line = vis[static_cast<std::size_t>(row)];
-    const float x = local.x - mt.gutter_w + ed.scroll.offset.x;
-    const float dcol = x / mt.cell_w;
-    return {line, ed.byte_at_display_col(line, dcol)};
+    const bool wrapped = ed.wrap_now() > 0;
+    const float x = local.x - mt.gutter_w + (wrapped ? 0.0f : ed.scroll.offset.x);
+    const float dcol = x / mt.cell_w + static_cast<float>(ed.row_dcol0(row));
+    int b = ed.byte_at_display_col(line, dcol);
+    if (wrapped) {   // a click past a wrapped row's end stays on that row
+        const int d1 = ed.row_dcol1(row);
+        while (d1 != std::numeric_limits<int>::max() && b > 0 && ed.display_col(line, b) >= d1) --b;
+    }
+    return {line, b};
 }
 
 template <ControlContext C>
@@ -380,6 +387,13 @@ template <ControlContext C>
     const float cw = detail::cell_width(c, fs, o.family);
     const int digits = std::max(3, static_cast<int>(std::to_string(ed.line_count()).size()));
     const float gutter = o.line_numbers ? static_cast<float>(digits) * cw + 44.0f : 28.0f;
+    // soft wrap: the row width is what fits beside the gutter (less the
+    // minimap and scrollbar), measured last frame -- set before the rows are built
+    if (ed.soft_wrap && ed.scroll.viewport.x > 0.0f) {
+        const int fit = std::max(20, static_cast<int>((ed.scroll.viewport.x - gutter - cw * 2.0f) / cw));
+        ed.metrics.wrap_cols = fit;
+    }
+    const bool wrapped = ed.wrap_now() > 0;
     const auto& vis = ed.visual_lines();
     const int rows = static_cast<int>(vis.size());
 
@@ -394,15 +408,18 @@ template <ControlContext C>
     const float vp_w = std::max(ed.scroll.viewport.x, 400.0f);
     const int first = std::clamp(static_cast<int>(ed.scroll.offset.y / lh) - 1, 0, std::max(rows - 1, 0));
     const int last = std::clamp(static_cast<int>((ed.scroll.offset.y + vp_h) / lh) + 2, 0, rows);
-    const float sx = ed.scroll.offset.x;
+    const float sx = wrapped ? 0.0f : ed.scroll.offset.x;
     const float sy = ed.scroll.offset.y;
     const float text_x = gutter - sx;            // x of display column 0
-    const float content_w = std::max(vp_w, gutter + static_cast<float>(ed.max_display_cols() + 8) * cw);
+    const float content_w = wrapped ? vp_w : std::max(vp_w, gutter + static_cast<float>(ed.max_display_cols() + 8) * cw);
     const float content_h = static_cast<float>(rows) * lh + std::max(vp_h - lh * 3.0f, 0.0f);   // scroll past end
 
     const Pos cur = ed.cursor();
     const auto row_y = [&](int r) { return static_cast<float>(r) * lh - sy; };
-    const auto col_x = [&](int line, int byte) { return text_x + static_cast<float>(ed.display_col(line, byte)) * cw; };
+    // a position's screen row and x (wrapped: on its row, from the row's start)
+    const auto prow = [&](Pos p) { return wrapped ? ed.row_of(p) : ed.visual_row_of(p.line); };
+    const auto pos_x = [&](Pos p, int row) { return text_x + static_cast<float>(ed.display_col(p.line, p.col) - ed.row_dcol0(row)) * cw; };
+    const auto col_x = [&](int line, int byte) { const Pos p{line, byte}; return pos_x(p, prow(p)); };
     const auto vrow = [&](int line) { return ed.visual_row_of(line); };
 
     std::vector<Node> layers;   // all absolute, painted in order
@@ -412,7 +429,7 @@ template <ControlContext C>
 
     // ── backgrounds under the text ──────────────────────────────────────
     if (o.current_line && ed.sels.size() == 1 && ed.sels[0].empty() && o.focused)
-        rect(0, row_y(vrow(cur.line)), content_w + sx, lh, th.current_line);
+        rect(0, row_y(prow(cur)), content_w + sx, lh, th.current_line);
 
     if (o.rulers.size() > 0)
         for (int col : o.rulers) rect(text_x + static_cast<float>(col) * cw, 0, 1, vp_h + lh, th.ruler);
@@ -420,10 +437,11 @@ template <ControlContext C>
     // Find matches and occurrences of the word under the caret.
     const auto mark_range = [&](const Range& r, Color<Srgb> col, float rad) {
         if (r.start.line != r.end.line) return;
-        const int vr = vrow(r.start.line);
+        const int vr = prow(r.start);
         if (vr < first || vr >= last || ed.hidden(r.start.line)) return;
-        const float x0 = col_x(r.start.line, r.start.col), x1 = col_x(r.end.line, r.end.col);
-        rect(x0, row_y(vr) + 1, x1 - x0, lh - 2, col, rad);
+        const int vr1 = prow(r.end);
+        const float x0 = pos_x(r.start, vr), x1 = vr1 == vr ? pos_x(r.end, vr) : text_x + static_cast<float>(ed.row_dcol1(vr) - ed.row_dcol0(vr)) * cw;
+        rect(x0, row_y(vr) + 1, x1 - x0, lh - 2, col, rad);   // a match split by the wrap: its first part
     };
     if (o.find_matches != nullptr)
         for (std::size_t i = 0; i < o.find_matches->size(); ++i)
@@ -450,20 +468,26 @@ template <ControlContext C>
         }
     }
 
-    // Selections: one box per covered row segment, rounded like Zed's.
+    // Selections: one box per covered screen row, rounded like Zed's.
     for (const auto& s : ed.sels) {
         if (s.empty()) continue;
         const Pos a = s.start(), b = s.end();
-        for (int l = a.line; l <= b.line; ++l) {
-            if (ed.hidden(l)) continue;
-            const int vr = vrow(l);
-            if (vr < first || vr >= last) continue;
-            const int c0 = l == a.line ? a.col : 0;
-            const int c1 = l == b.line ? b.col : ed.line_len(l);
-            const float x0 = col_x(l, c0);
-            float x1 = col_x(l, c1);
-            if (l != b.line) x1 += cw * 0.6f;   // the newline is selected too
-            rect(x0, row_y(vr), x1 - x0, lh, o.focused ? th.selection : th.selection_inactive, 3);
+        const int r0 = std::max(prow(a), first), r1 = std::min(prow(b), last - 1);
+        for (int r = r0; r <= r1; ++r) {
+            const int l = vis[static_cast<std::size_t>(r)];
+            if (l < a.line || l > b.line || ed.hidden(l)) continue;
+            const int d0 = ed.row_dcol0(r), d1 = ed.row_dcol1(r);
+            const int len_d = ed.display_col(l, ed.line_len(l));
+            const int row_end = std::min(d1, len_d);
+            const int sa = l == a.line ? std::max(ed.display_col(l, a.col), d0) : d0;
+            const int sb = l == b.line ? std::min(ed.display_col(l, b.col), row_end) : row_end;
+            if (l == a.line && ed.display_col(l, a.col) > row_end && d1 != std::numeric_limits<int>::max()) continue;   // starts on a later row
+            if (sb < sa) continue;
+            const float x0 = text_x + static_cast<float>(sa - d0) * cw;
+            float x1 = text_x + static_cast<float>(sb - d0) * cw;
+            const bool last_row_of_line = d1 == std::numeric_limits<int>::max();
+            if (l != b.line && last_row_of_line) x1 += cw * 0.6f;   // the newline is selected too
+            rect(x0, row_y(r), x1 - x0, lh, o.focused ? th.selection : th.selection_inactive, 3);
         }
     }
 
@@ -493,6 +517,7 @@ template <ControlContext C>
         const int active = ed.blank(cur.line) ? level_of(cur.line) : ed.display_col(cur.line, ed.indent_of(cur.line)) / tw;
         for (int r = first; r < last; ++r) {
             const int l = vis[static_cast<std::size_t>(r)];
+            if (wrapped && ed.row_dcol0(r) > 0) continue;   // a continuation row: the guides are its line's first row's
             const int lv = level_of(l);
             for (int k = 0; k < lv; ++k) {
                 const bool act = k == active - 1 && std::abs(l - cur.line) < 200;
@@ -509,14 +534,29 @@ template <ControlContext C>
         const std::string& s = ed.line(l);
         if (s.empty() && !ed.folds.contains(l)) continue;
         const auto spans = ed.syntax.spans(lang, ed.lines, l);
+        // wrapped: this row shows bytes [rb0, rb1) of the line, starting at display column d0
+        std::uint32_t rb0 = 0, rb1 = static_cast<std::uint32_t>(s.size());
+        int d0 = 0;
+        const bool last_row = !wrapped || ed.row_dcol1(r) == std::numeric_limits<int>::max();
+        if (wrapped) {
+            d0 = ed.row_dcol0(r);
+            const int d1 = ed.row_dcol1(r);
+            const auto byte_of = [&](int d) { std::uint32_t b = 0; while (b < s.size() && ed.display_col(l, static_cast<int>(b)) < d) ++b; return b; };
+            rb0 = d0 > 0 ? byte_of(d0) : 0;
+            rb1 = d1 == std::numeric_limits<int>::max() ? static_cast<std::uint32_t>(s.size()) : byte_of(d1);
+        }
         std::vector<Node> runs;
         int col = 0;
         std::uint32_t at = 0;
         std::uint32_t col_at = 0;   // the byte `col` is the display column of
         const auto push_run = [&](std::uint32_t a, std::uint32_t b, Color<Srgb> col_, bool italic_ = false) {
+            a = std::max(a, rb0);   // only this row's slice of the line
+            b = std::min(b, rb1);
             if (b <= a) return;
             if (a != col_at) col = ed.display_col(l, static_cast<int>(a));   // runs tile the line; this never fires, but stays right if not
-            const std::string seg = detail::expand_tabs(std::string_view{s}.substr(a, b - a), col, ed.tab_width, o.show_whitespace, &col);
+            const int start_col = col;
+            std::string seg = detail::expand_tabs(std::string_view{s}.substr(a, b - a), col, ed.tab_width, o.show_whitespace, &col);
+            if (runs.empty() && start_col > d0) seg.insert(0, static_cast<std::size_t>(start_col - d0), ' ');   // the row's first run, offset into it
             col_at = b;
             Node n = (text_owned(seg) | font(fs) | family(o.family) | fg(col_) | ligatures(o.ligatures) | clip_text).build();
             if (italic_) n.style().text.italic = true;
@@ -547,7 +587,7 @@ template <ControlContext C>
             at = sp.end;
         }
         if (at < s.size()) emit(at, static_cast<std::uint32_t>(s.size()), th.of(Tok::text), false);
-        if (ed.folds.contains(l)) {
+        if (ed.folds.contains(l) && last_row) {
             const int hidden_n = ed.fold_end(l).value_or(l) - l;
             runs.push_back((h(text_owned(" \u22EF " + std::to_string(hidden_n) + " lines ") | font(t.type_at(o.font_size, Tier::small)) | family(o.family) | fg(th.fold_marker))
                             | bg(th.folded_bg) | radius(t.rounded(3)) | pad(0, t.spaced(2)) | margin(0, 0, 0, 6)
@@ -560,7 +600,7 @@ template <ControlContext C>
 
     // Ghost text (inline completion) after the primary caret.
     if (!o.ghost_text.empty() && ed.sels.size() == 1 && ed.sels[0].empty()) {
-        const int vr = vrow(cur.line);
+        const int vr = prow(cur);
         if (vr >= first && vr < last)
             layers.push_back((h(text_owned(o.ghost_text) | font(fs) | family(o.family) | italic | fg(th.of(Tok::comment)) | no_ligatures)
                               | height(lh) | align(Align::center)
@@ -576,7 +616,7 @@ template <ControlContext C>
                                   : d.severity == editor::Diagnostic::Severity::info ? th.info : th.hint;
             const int l = d.range.start.line;
             if (ed.hidden(l)) continue;
-            const int vr = vrow(l);
+            const int vr = prow(d.range.start);
             if (vr < first || vr >= last) continue;
             const int c1 = d.range.end.line == l ? d.range.end.col : ed.line_len(l);
             const float x0 = col_x(l, d.range.start.col);
@@ -600,22 +640,22 @@ template <ControlContext C>
     {   // where popups at the caret attach (completion), blink or not; at the
         // true caret, so a popup never chases the glide
         const Pos p = cur;
-        const int vr = vrow(p.line);
+        const int vr = prow(p);
         if (!ed.hidden(p.line) && vr >= first && vr < last)
             layers.push_back((box() | size(1, lh) | absolute(col_x(p.line, p.col), row_y(vr)) | id_of(id, part_caret)).build());
     }
     for (std::size_t i = 0; i < ed.sels.size(); ++i) {
         const auto& s = ed.sels[i];
         const bool prim = static_cast<int>(i) == ed.primary;
-        if (!o.focused || (!o.cursor_on && !(prim && o.caret_row >= 0.0f && std::abs(o.caret_row - static_cast<float>(vrow(s.head.line))) > 0.02f))) {
+        if (!o.focused || (!o.cursor_on && !(prim && o.caret_row >= 0.0f && std::abs(o.caret_row - static_cast<float>(prow(s.head))) > 0.02f))) {
             if (!o.focused) break;
             continue;
         }
         const Pos p = s.head;
         if (ed.hidden(p.line)) continue;
-        const int vr = vrow(p.line);
+        const int vr = prow(p);
         if (vr < first || vr >= last) continue;
-        float x = col_x(p.line, p.col);
+        float x = pos_x(p, vr);
         float y = row_y(vr);
         if (prim && o.caret_row >= 0.0f) {   // the glide
             x = text_x + o.caret_col * cw;
@@ -638,6 +678,12 @@ template <ControlContext C>
     for (int r = first; r < last; ++r) {
         const int l = vis[static_cast<std::size_t>(r)];
         const float y = row_y(r);
+        if (wrapped && ed.row_dcol0(r) > 0) {   // a continuation row: a quiet hook where the number would be
+            if (o.line_numbers)
+                gut.push_back((h(text_owned("\u21AA") | font(fs * 0.8f) | fg(th.line_no.fade(0.5f)) | text_align(TextAlign::right) | width(static_cast<float>(digits) * cw))
+                               | height(lh) | align(Align::center) | absolute(12, y)).build());
+            continue;
+        }
         const bool active = l == cur.line;
         if (o.line_numbers) {
             const int shown_no = o.relative_numbers && !active ? std::abs(l - cur.line) : l + 1;
@@ -685,8 +731,11 @@ template <ControlContext C>
                                   : g.kind == editor::GitMark::Kind::deleted ? th.git_deleted : th.git_modified;
             if (g.kind == editor::GitMark::Kind::deleted)
                 layers.push_back((box() | size(8, 3) | bg(col) | radius(t.rounded(1)) | absolute(gutter - 10, row_y(vr) - 1)).build());
-            else
-                layers.push_back((box() | size(3, lh) | bg(col) | radius(t.rounded(1)) | absolute(gutter - 8, row_y(vr))).build());
+            else {
+                int span = 1;   // a wrapped line: the bar runs down all its rows
+                while (wrapped && vr + span < rows && vis[static_cast<std::size_t>(vr + span)] == g.line) ++span;
+                layers.push_back((box() | size(3, lh * static_cast<float>(span)) | bg(col) | radius(t.rounded(1)) | absolute(gutter - 8, row_y(vr))).build());
+            }
         }
     }
 

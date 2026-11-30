@@ -522,6 +522,28 @@ static void test_expand_selection() {
     check(sel() == "\"hi there\", b", "shrink walks back the same steps");
 }
 
+// Soft wrap: rows of a long line, words kept whole, the caret walks rows.
+static void test_soft_wrap() {
+    section("soft wrap");
+    auto e = ed("short\nthe quick brown fox jumps over the lazy dog\nend", "Plain text");
+    e.soft_wrap = true;
+    e.metrics.wrap_cols = 16;
+    const auto wp = e.wrap_points(1, 16);
+    check(wp.size() == 2 && wp[0] == 16 && wp[1] == 31, "a 43-column line at 16 wraps at word starts (16 'fox', 31 'the'): got " + [&] { std::string s; for (int x : wp) s += std::to_string(x) + " "; return s; }());
+    const auto& v = e.visual_lines();
+    check(v.size() == 5 && v[1] == 1 && v[2] == 1 && v[3] == 1 && v[4] == 2, "each wrapped row is a visual row of its line");
+    check(e.row_of({1, 20}) == 2 && e.col_in_row({1, 20}) == 4, "a position knows its row and its column in it");
+    e.set_cursor({1, 4}, false);   // on "quick"
+    e.move_vertical(1, false);
+    check(e.cursor().line == 1 && e.row_of(e.cursor()) == 2 && e.col_in_row(e.cursor()) == 4, "down walks to the next ROW of the same line, same column");
+    e.move_vertical(1, false);
+    e.move_vertical(1, false);
+    check(e.cursor().line == 2, "...and on to the next line after its last row");
+    auto plain = ed("x\ny", "Plain text");
+    check(plain.visual_lines().size() == 2 && plain.wrap_now() == 0, "wrap off: one row per line, as before");
+    check(e.wrap_points(0, 16).empty(), "a short line never wraps");
+}
+
 int main() {
     test_basic_editing();
     test_words_and_lines();
@@ -535,6 +557,7 @@ int main() {
     test_change_marks();
     test_tidy();
     test_expand_selection();
+    test_soft_wrap();
     std::printf("%s  %d checks, %d failures\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }
