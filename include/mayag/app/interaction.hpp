@@ -84,6 +84,8 @@ class Interaction {
         std::vector<Gesture> out;
         if (pressed_ != 0) return out;
         const std::uint64_t now_over = pointer_inside ? identify(root, cursor_) : 0;
+        hover_chain_.clear();
+        if (pointer_inside) chain_recurse(root, cursor_, hover_chain_);   // a rebuilt tree: the same node may sit in new parents
         if (now_over == hovered_) return out;
         if (hovered_ != 0) out.push_back(Gesture{Gesture::Kind::leave, hovered_, cursor_});
         hovered_ = now_over;
@@ -91,8 +93,15 @@ class Interaction {
         return out;
     }
 
+    /// The pointer is over `id` or over anything inside it -- CSS's :hover.
+    /// A row stays hovered while the pointer is on the buttons it shows on
+    /// hover; with innermost-only hover those buttons un-hovered the row,
+    /// vanished, re-hovered it and came back, a flicker every frame.
     [[nodiscard]] bool is_hovered(std::uint64_t id) const noexcept {
-        return id != 0 && hovered_ == id;
+        if (id == 0) return false;
+        if (hovered_ == id) return true;
+        for (const std::uint64_t a : hover_chain_) if (a == id) return true;
+        return false;
     }
     [[nodiscard]] bool is_pressed(std::uint64_t id) const noexcept {
         return id != 0 && pressed_ == id;
@@ -155,6 +164,8 @@ class Interaction {
                 }
 
                 const std::uint64_t now_over = identify(root, e.position);
+                hover_chain_.clear();
+                chain_recurse(root, e.position, hover_chain_);
                 if (now_over != hovered_) {
                     if (hovered_ != 0) {
                         out.push_back(Gesture{Gesture::Kind::leave, hovered_, e.position});
@@ -257,7 +268,9 @@ class Interaction {
 
                 pressed_ = 0;
                 dragged_ = false;
-                hovered_ = hit;
+                hovered_ = identify(root, e.position);
+                hover_chain_.clear();
+                chain_recurse(root, e.position, hover_chain_);
             }
 
             else if constexpr (std::is_same_v<T, ScrollEvent>) {
@@ -287,6 +300,7 @@ class Interaction {
                 // left with a stuck highlight when you alt-tab away.
                 if (!e.focused) {
                     hovered_ = 0;
+                    hover_chain_.clear();
                     pressed_ = 0;
                     dragged_ = false;
                 }
@@ -395,6 +409,19 @@ class Interaction {
         return continues ? last_press_count_ + 1 : 1;
     }
 
+    /// Every named node on the path to the topmost one under `p` (the same
+    /// path identify() takes: children back to front, the first that hits).
+    static bool chain_recurse(const Node& n, Vec2 p, std::vector<std::uint64_t>& out) {
+        if (!n.frame().contains(p)) return false;
+        for (auto it = n.children().rbegin(); it != n.children().rend(); ++it)
+            if (chain_recurse(*it, p, out)) {
+                if (n.style().id != 0) out.push_back(n.style().id);
+                return true;
+            }
+        if (n.style().id != 0) { out.push_back(n.style().id); return true; }
+        return false;
+    }
+
     static void hit_recurse(const Node& n, Vec2 p, std::uint64_t& found, bool controls_only) {
         if (found != 0) return;                  // already settled, higher up
         if (!n.frame().contains(p)) return;
@@ -425,6 +452,7 @@ class Interaction {
     }
 
     std::uint64_t hovered_ = 0;
+    std::vector<std::uint64_t> hover_chain_;   ///< hovered_ and every named node around it
     std::uint64_t pressed_ = 0;
     std::uint64_t focused_ = 0;
     bool          focus_by_key_ = false;

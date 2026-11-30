@@ -316,6 +316,26 @@ void test_click_counts() {
     check(clicks == 1, "a double click emits ONE click gesture, not two");
 }
 
+/// Hover is CSS's :hover: the node under the pointer AND every named node
+/// around it. A list row that shows buttons while hovered must stay hovered
+/// with the pointer on one of them -- innermost-only hover un-hovered the
+/// row, the buttons vanished, the row was hovered again: a flicker a frame.
+void test_hover_within() {
+    section("hover within");
+    Node root = (v(h(box() | size(20, 20) | dsl::id<"btn">) | size(200, 30) | dsl::id<"row">) | dsl::id<"list">).build();
+    layout::layout_tree(root, {300, 100}, layout::default_measurer());
+    const Vec2 on_btn = root.children()[0].children()[0].frame().center();
+    const Vec2 on_row = root.children()[0].frame().origin + Vec2{150, 15};
+    Interaction in;
+    (void)in.handle(MouseMove{on_btn, {}, {}}, root, 0.0);
+    check(in.hovered() == node_id("btn") && in.is_hovered(node_id("btn")), "the button under the pointer is hovered");
+    check(in.is_hovered(node_id("row")) && in.is_hovered(node_id("list")), "...and so is the row it is in, and the list");
+    (void)in.handle(MouseMove{on_row, {}, {}}, root, 0.0);
+    check(in.is_hovered(node_id("row")) && !in.is_hovered(node_id("btn")), "on the row beside it: the row, not the button");
+    (void)in.handle(MouseMove{Vec2{290, 90}, {}, {}}, root, 0.0);
+    check(!in.is_hovered(node_id("row")), "off the row: nothing of it");
+}
+
 /// A drag keeps targeting the node it started on.
 void test_drag_capture() {
     section("drag capture");
@@ -871,6 +891,7 @@ int main() {
     test_functor_laws();
     test_interaction();
     test_click_counts();
+    test_hover_within();
     test_drag_capture();
     test_effects();
     test_subscriptions();

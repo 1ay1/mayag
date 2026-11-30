@@ -426,7 +426,12 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
     for (int q = vr.first; q < vr.last; ++q) {
         const HostRow& r = rows[static_cast<std::size_t>(q)];
         const auto rid = part_id(base + ".row", static_cast<std::size_t>(q));
-        const bool sel = q == st.sel, hov = c.hovered(rid), lit = sel && st.focused;
+        // the row's own buttons are part of it: hovering one is hovering the row
+        // (else they vanish under the pointer, the row is hovered again, they
+        // come back -- a flicker every frame)
+        const auto act_id = [&](std::size_t k) { return part_id(base + ".act", static_cast<std::size_t>(q) * 4 + k); };
+        const bool on_act = !r.header && (c.hovered(act_id(0)) || c.hovered(act_id(1)) || c.hovered(act_id(2)));
+        const bool sel = q == st.sel, hov = c.hovered(rid) || on_act, lit = sel && st.focused;
         if (r.header) {   // a section: small caps, its count, a chevron that folds it
             list_rows.push_back((h(node(icon_node(r.open ? Icon::chevron_down : Icon::chevron_right, 9.0f, hov || lit ? ink : faint)),
                                    text_owned(r.section) | font(ui3) | semibold | tracking(0.7f) | fg(hov || lit ? t.text_secondary : faint)
@@ -472,19 +477,24 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
             cells.push_back((text_owned(env_name(h0.env)) | font(ui3) | bold | tracking(0.5f) | fg(env_tone(t, h0.env))
                              | pad(0, 4.0f) | radius(t.rounded(3.0f)) | bg(env_tone(t, h0.env).fade(0.12f))).build());
         // hovered: connect / files / edit, in place of the meta
+        // the right edge is ONE slot of one width: the meta at rest, connect /
+        // files / edit while hovered -- the name and address never re-squeeze
+        constexpr float kSlotW = 3.0f * 20.0f + 2.0f * 2.0f;
         if (hov) {
             const auto act = [&](std::size_t k, Icon ic, std::string tip, A::Kind kind) {
-                const auto aid = part_id(base + ".act", static_cast<std::size_t>(q) * 4 + k);
+                const auto aid = act_id(k);
                 const bool ah = c.hovered(aid);
                 return (h(node(icon_node(ic, 12.0f, ah ? ink : muted))) | size(20.0f, 20.0f) | center | radius(t.rounded(4.0f))
                         | bg(ah ? mix(paper, ink, 0.12f) : paper.fade(0.0f)) | pointer_cursor | tooltip(std::move(tip)) | id_of_raw(aid)
                         | on_click([op, kind, a = h0.alias] { return op([kind, a](HostListState& s) { s.out.push_back({kind, a}); }); })).build();
             };
-            cells.push_back(act(0, Icon::terminal, h0.connected ? "Go to its tab (\u23CE) \u00B7 \u2325 for another" : "Connect (\u23CE)", A::Kind::connect));
-            cells.push_back(act(1, Icon::folder, "Browse files (b)", A::Kind::browse));
-            cells.push_back(act(2, Icon::pencil, "Edit (e)", A::Kind::edit));
-        } else if (!meta.empty()) {
-            cells.push_back((text_owned(meta) | font(nf2) | monospace | fg(meta_col)).build());
+            cells.push_back((h(act(0, Icon::terminal, h0.connected ? "Go to its tab (\u23CE) \u00B7 \u2325 for another" : "Connect (\u23CE)", A::Kind::connect),
+                               act(1, Icon::folder, "Browse files (b)", A::Kind::browse),
+                               act(2, Icon::pencil, "Edit (e)", A::Kind::edit))
+                             | gap(2.0f) | align(Align::center) | justify(Justify::end) | width(kSlotW) | shrink(0.0f)).build());
+        } else {
+            cells.push_back((h(text_owned(meta) | font(nf2) | monospace | fg(meta_col) | ellipsis | min_size(0, 0))
+                             | align(Align::center) | justify(Justify::end) | width(kSlotW) | shrink(0.0f)).build());
         }
         const std::string tip = h0.link == SshHost::Link::down && !h0.link_error.empty() ? h0.alias + ": " + h0.link_error
                               : h0.jump.empty() ? h0.alias : h0.alias + " \u00B7 via " + h0.jump;
