@@ -546,9 +546,13 @@ template <ControlContext C>
         if (can_close || tb.running || !glyph.empty())
             bits.push_back(tab_close_slot(c, id, i, std::move(mark), can_close, show_x,
                                           0.0f, fs, mix(on ? cell : bar, ink, 0.14f), std::round(hgt * 0.62f)));
+        // what a one-line cell has no room for, on hover: the address (and its
+        // round trip) for a remote tab, else where the shell is
+        const std::string more = !tb.host.empty() ? tb.host : tb.cwd;
         cells.push_back((h_list(std::move(bits), fs * 0.5f) | align(Align::center) | height(hgt) | pad(0, fs * 0.75f)
                          | bg(on ? cell : hov ? mix(bar, ink, 0.08f) : bar.fade(0.0f))
                          | when(on, inner_shadow(0.0f, tone, {0.0f, o.bottom ? -2.0f : 2.0f}))
+                         | when(!more.empty(), tooltip(more))
                          | pointer_cursor | role(a11y::Role::tab) | selected(on) | label(tb.title) | id_of(id, i)).build());
         // a 1px rule between two resting cells
         if (i + 1 < tabs.size() && !on && static_cast<int>(i + 1) != active)

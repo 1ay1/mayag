@@ -3,6 +3,7 @@
 //
 //   TermBox                         where the cells are (a terminal_view's geometry)
 //   copy_flash(c, box, spans, a)    the copied text lights up and fades
+//   link_underline(c, box, r, a, b) a ⌘-clickable span (a file the output names)
 //   copy_cursor(c, box, props)      copy mode: its own cursor and a mode line
 //   selection_chip(c, id, box, p)   SEL 1L 21ch  copy  find  open  ×  beside a selection
 //   hint_bar(c, id, props)          HINT 12 targets  a-z copy/open  A-Z type  esc
@@ -61,6 +62,16 @@ template <ControlContext C>
                        | bg(c.theme.accent.fade(0.55f * a * a))
                        | absolute(b.col_x(static_cast<float>(sp.col)), b.row_y(static_cast<float>(sp.row)))).build());
     return out;
+}
+
+/// A clickable span under the pointer while the accelerator is held -- a
+/// file the output names (`src/x.cpp:42`): underlined in the accent, the
+/// way a hovered hyperlink is, so ⌘-click reads as "opens this".
+template <ControlContext C>
+[[nodiscard]] inline Node link_underline(const C& c, const TermBox& b, int row, int c0, int c1) {
+    const float th = std::max(1.0f, std::round(b.cell_h * 0.07f));
+    return (box() | size(static_cast<float>(std::max(c1 - c0, 1)) * b.cell_w, th) | bg(c.theme.accent)
+            | absolute(b.col_x(static_cast<float>(c0)), b.row_y(static_cast<float>(row)) + b.cell_h - th - std::round(b.cell_h * 0.06f))).build();
 }
 
 /// Copy mode, vim-style: the mode's cursor and its mode line.
