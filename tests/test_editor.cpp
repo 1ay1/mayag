@@ -472,6 +472,56 @@ static void test_change_marks() {
     check(m.size() == 1 && m[0].line == 25000 && m[0].kind == K::modified, "a 50k-line file with one edit: one mark");
 }
 
+// Saving: trailing blanks off the given lines, one final newline, one undo step.
+static void test_tidy() {
+    section("tidy on save");
+    {
+        auto e = ed("a  \nb\t\nc   ", "Plain text");
+        e.set_cursor({0, 0}, false);
+        check(e.tidy({0, 2}, true, true) && e.text() == "a\nb\t\nc\n", "only the given lines are trimmed, and a final newline is added");
+        e.undo();
+        check(e.text() == "a  \nb\t\nc   ", "...in one undo step");
+    }
+    {
+        auto e = ed("x\n\n\n\n", "Plain text");
+        e.tidy({}, true, true);
+        check(e.text() == "x\n", "extra blank lines at the end collapse to one final newline");
+    }
+    {
+        auto e = ed("done\n", "Plain text");
+        check(!e.tidy({0}, true, true) && e.text() == "done\n", "a tidy file is left alone (no undo step, no change)");
+    }
+    {
+        auto e = ed("type here   ", "Plain text");
+        e.set_cursor({0, 12}, false);   // the caret in the trailing blanks: you are typing there
+        e.tidy({0}, true, false);
+        check(e.text() == "type here   ", "a line with the caret in its trailing blanks keeps them");
+    }
+}
+
+// Smart selection: one structure out at a time, and back.
+static void test_expand_selection() {
+    section("expand selection");
+    auto e = ed("int f(int a) {\n    call(\"hi there\", b);\n}\n");
+    e.set_cursor({1, 13}, false);   // inside "hi there", on "there"
+    const auto sel = [&] { return e.text_in(e.sels[0].range()); };
+    e.expand_selection();
+    check(sel() == "there", ("1: the word (" + sel() + ")").c_str());
+    e.expand_selection();
+    check(sel() == "hi there", ("2: the string's contents (" + sel() + ")").c_str());
+    e.expand_selection();
+    check(sel() == "\"hi there\"", ("3: the string (" + sel() + ")").c_str());
+    e.expand_selection();
+    check(sel() == "\"hi there\", b", ("4: inside the call's parentheses (" + sel() + ")").c_str());
+    e.expand_selection();
+    check(sel() == "(\"hi there\", b)", ("5: with them (" + sel() + ")").c_str());
+    e.expand_selection();
+    check(sel().find("call(") != std::string::npos && sel().front() == '\n', ("6: inside the braces (" + sel() + ")").c_str());
+    e.shrink_selection();
+    e.shrink_selection();
+    check(sel() == "\"hi there\", b", "shrink walks back the same steps");
+}
+
 int main() {
     test_basic_editing();
     test_words_and_lines();
@@ -483,6 +533,8 @@ int main() {
     test_syntax();
     test_fuzzy_and_diff();
     test_change_marks();
+    test_tidy();
+    test_expand_selection();
     std::printf("%s  %d checks, %d failures\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }

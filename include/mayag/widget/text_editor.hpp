@@ -164,6 +164,7 @@ struct TextEditorProps {
     std::string host;                     ///< the machine the file is on ("" = this one): a chip before the path
     bool        host_danger = false;      ///< ...a production machine: the chip is red
     bool        minimap = true;           ///< the file at a glance, beside the code
+    bool        gutter_marks = true;      ///< the change marks (against TextEditorState::base) beside the line numbers
     bool        sticky = true;            ///< enclosing scopes pinned at the top
     bool        motion = true;            ///< the caret glides, jumps slide (off: everything snaps)
 };
@@ -205,6 +206,19 @@ inline void detect_indent(editor::EditorState& ed) {
     s.ed = editor::EditorState::from_text(text, &editor::language_for(path));
     detect_indent(s.ed);
     return s;
+}
+
+/// Before a save: trailing blanks off the lines this text CHANGED against its
+/// base (git's HEAD, or the file as opened) -- never anyone else's lines, so a
+/// save never turns into a whitespace diff -- and exactly one final newline.
+inline bool tidy_for_save(TextEditorState& s, bool trim, bool final_newline) {
+    std::vector<int> lines;
+    if (trim) {
+        if (s.base)
+            for (const auto& g : editor::change_marks(*s.base, s.ed.lines))
+                if (g.kind != editor::GitMark::Kind::deleted) lines.push_back(g.line);
+    }
+    return s.ed.tidy(lines, trim, final_newline);
 }
 
 /// The bytes to write: the buffer, in the file's own line endings.
@@ -876,7 +890,7 @@ template <ControlContext C, class On>
     o.rulers = {};
     o.minimap = p.minimap;
     o.sticky = p.sticky;
-    if (st.base) {   // the change marks, recomputed only when the text or its base moved
+    if (st.base && p.gutter_marks) {   // the change marks, recomputed only when the text or its base moved
         if (st.marks_version != ed.version() || st.marks_base != st.base.get()) {
             st.marks = editor::change_marks(*st.base, ed.lines);
             st.marks_version = ed.version();

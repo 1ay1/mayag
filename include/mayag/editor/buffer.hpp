@@ -817,6 +817,36 @@ class EditorState {
         apply_and_transform(std::move(ch), "");
     }
 
+    /// Before a save: drop trailing spaces and tabs on `lines`, and make the
+    /// file end with exactly one newline. One undo step; nothing at all when
+    /// the text is already tidy. A line with a caret in its trailing blanks is
+    /// left alone (you are typing there). Returns whether the text changed.
+    bool tidy(const std::vector<int>& lines, bool trim, bool final_newline) {
+        std::vector<Change> ch;
+        if (trim)
+            for (const int l : lines) {
+                if (l < 0 || l >= line_count()) continue;
+                const std::string& s = line(l);
+                std::size_t e = s.size();
+                while (e > 0 && (s[e - 1] == ' ' || s[e - 1] == '\t')) --e;
+                // the caret's own line keeps what it is typing into
+                bool caret_here = false;
+                for (const auto& sl : sels) caret_here = caret_here || (sl.head.line == l && sl.head.col > static_cast<int>(e));
+                if (e < s.size() && !caret_here) ch.push_back(Change{{{l, static_cast<int>(e)}, {l, static_cast<int>(s.size())}}, {}, 0});
+            }
+        if (final_newline && line_count() > 0) {
+            int last = line_count() - 1;
+            // extra empty lines at the end go, leaving the one empty line a final newline makes
+            int keep = last;
+            while (keep > 0 && line(keep).empty() && line(keep - 1).empty()) --keep;
+            if (keep < last) ch.push_back(Change{{{keep, 0}, {last, 0}}, {}, 0});
+            else if (!line(last).empty()) ch.push_back(Change{{{last, line_len(last)}, {last, line_len(last)}}, "\n", 0});
+        }
+        if (ch.empty()) return false;
+        apply_and_transform(std::move(ch), "");   // one undo step; the cursors follow the text
+        return true;
+    }
+
     // ── clipboard ───────────────────────────────────────────────────────
 
     /// The selected text; with no selection, the whole line (and paste then
@@ -1142,6 +1172,13 @@ class EditorState {
         const bool word = m.mac() ? (m.alt && !m.super && !m.ctrl) : (m.ctrl && !m.alt);
         const bool linewise = m.mac() && m.super;
         const bool cmd = m.primary();
+        // expand / shrink the selection by structure: ctrl+shift+up/down on the
+        // Mac (ctrl+shift+left/right is the window's tab switch), alt+shift+
+        // right/left on the PC (VS Code's)
+        const bool grow = m.mac() ? (m.ctrl && sh && !m.alt && !m.super && k == Key::up) : (m.alt && sh && !m.ctrl && !m.super && k == Key::right);
+        const bool shrink = m.mac() ? (m.ctrl && sh && !m.alt && !m.super && k == Key::down) : (m.alt && sh && !m.ctrl && !m.super && k == Key::left);
+        if (grow) { expand_selection(); return true; }
+        if (shrink) { shrink_selection(); return true; }
         switch (k) {
             case Key::left:
                 if (linewise) move_home(sh); else if (word) move_word_left(sh); else if (m.none() || m == Mods{.shift = true}) move_left(sh); else return false;
@@ -1205,6 +1242,61 @@ class EditorState {
         return true;
     }
 
+    /// The next larger structure around `r`: the word, a string's contents,
+    /// the string, the inside of the enclosing brackets, the brackets
+    /// themselves, the line(s), the whole text. Brackets in strings and
+    /// comments do not count.
+    [[nodiscard]] Range grow_range(Range r) const {
+        const auto bigger = [&](Range c) { return c.start <= r.start && r.end <= c.end && !(c == r); };
+        if (r.empty()) { const Range w = word_at(r.start); if (!w.empty() && bigger(w)) return w; }
+        if (r.start.line == r.end.line && language != nullptr) {   // a string's contents, then the string
+            const int l = r.start.line;
+            for (const auto& sp : syntax.spans(*language, lines, l)) {
+                if (sp.kind != Tok::string || sp.end <= sp.start + 1) continue;
+                const int a = static_cast<int>(sp.start), b = static_cast<int>(sp.end);
+                const Range inner{{l, a + 1}, {l, b - 1}}, whole{{l, a}, {l, b}};
+                if (bigger(inner)) return inner;
+                if (bigger(whole)) return whole;
+            }
+        }
+        if (language != nullptr) {   // the innermost code brackets around r: walk left to an unmatched opener
+            int depth = 0;
+            for (int l = r.start.line; l >= 0 && l > r.start.line - 5000; --l) {
+                const auto br = code_brackets(l);
+                for (auto it = br.rbegin(); it != br.rend(); ++it) {
+                    const Pos at{l, it->first};
+                    if (!(at < r.start)) continue;
+                    if (!it->second) { ++depth; continue; }
+                    if (depth > 0) { --depth; continue; }
+                    if (const auto m = match_bracket(at); m && m->first == at && !(m->second < r.end)) {
+                        const Range inner{next_pos(at), m->second}, outer{at, next_pos(m->second)};
+                        if (bigger(inner)) return inner;
+                        if (bigger(outer)) return outer;
+                    }
+                }
+            }
+        }
+        const int last = r.end.col == 0 && r.end.line > r.start.line ? r.end.line - 1 : r.end.line;
+        const Range lines_r{{r.start.line, 0}, last + 1 < line_count() ? Pos{last + 1, 0} : Pos{last, line_len(last)}};
+        if (bigger(lines_r)) return lines_r;
+        return {{0, 0}, doc_end()};
+    }
+    /// Grow every selection one structure out; shrink_selection walks back.
+    void expand_selection() {
+        grow_stack_.push_back(sels);
+        if (grow_stack_.size() > 64) grow_stack_.erase(grow_stack_.begin());
+        for (auto& s : sels) { const Range g = grow_range(s.range()); s.anchor = g.start; s.head = g.end; s.goal = -1; }
+        normalize();
+        reveal();
+    }
+    void shrink_selection() {
+        if (grow_stack_.empty()) return;
+        sels = std::move(grow_stack_.back());
+        grow_stack_.pop_back();
+        normalize();
+        reveal();
+    }
+
     /// Scroll so the primary caret is on screen with a 3-line margin.
     void reveal() {
         const ViewMetrics& mt = metrics;
@@ -1260,6 +1352,7 @@ class EditorState {
     mutable std::uint64_t    max_cols_version_ = 0;
     mutable bool             max_cols_rescan_ = true;
     mutable std::vector<int> visual_;
+    std::vector<std::vector<Selection>> grow_stack_;   ///< expand_selection's steps, for shrink
     mutable std::uint64_t    visual_version_ = 0, visual_fold_version_ = 0;
     mutable bool             visual_identity_ = false;
     mutable std::vector<Symbol> symbols_;
