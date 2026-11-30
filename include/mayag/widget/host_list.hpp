@@ -47,7 +47,7 @@ struct HostListAction {
         connect,      ///< the host's tab (or a new connection when it has none)
         connect_new,  ///< another connection, even with one open
         connect_here, ///< typed at this tab's prompt
-        browse,       ///< its files, in the sidebar
+        browse,       ///< its files: a terminal on it (switched to, or opened) with the panel showing
         edit, add, import, pin, copy_command, remove, reload, close,
         view,         ///< the sidebar shows view `alias` (an index)
     };
@@ -184,7 +184,7 @@ struct HostListMenuEntry { MenuItem item; HostListOp run; };
         add(h.connected ? "Go to its tab" : "Connect", "\u23CE", emit(A::Kind::connect, h.alias));
         add("Connect in a new tab", "\u2325\u23CE", emit(A::Kind::connect_new, h.alias));
         add("Connect in this tab", "", emit(A::Kind::connect_here, h.alias));
-        add("Browse files", "b", emit(A::Kind::browse, h.alias));
+        add("Files (a terminal there)", "b", emit(A::Kind::browse, h.alias));
         rule();
         add("Copy ssh command", "y", emit(A::Kind::copy_command, h.alias));
         add(h.pinned ? "Unpin" : "Pin", "p", emit(A::Kind::pin, h.alias));
@@ -512,7 +512,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
                         | on_click([op, kind, a = h0.alias] { return op([kind, a](HostListState& s) { s.out.push_back({kind, a}); }); })).build();
             };
             cells.push_back((h(act(0, Icon::terminal, h0.connected ? "Go to its tab (\u23CE) \u00B7 \u2325 for another" : "Connect (\u23CE)", A::Kind::connect),
-                               act(1, Icon::folder, "Browse files (b)", A::Kind::browse),
+                               act(1, Icon::folder, "Its files, in a terminal there (b)", A::Kind::browse),
                                act(2, Icon::pencil, "Edit (e)", A::Kind::edit))
                              | gap(2.0f) | align(Align::center) | justify(Justify::end) | width(kSlotW) | shrink(0.0f)).build());
         } else {

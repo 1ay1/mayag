@@ -1179,7 +1179,7 @@ template <ControlContext C, class On>
                           })).build();
             };
             tabs.push_back(tab(0, Icon::info, "Overview", ""));
-            tabs.push_back(tab(1, Icon::folder, "Files", "f"));
+            tabs.push_back(tab(1, Icon::terminal, "Files in a terminal", "f"));
             pane.push_back((h_list(std::move(tabs), 20.0f) | width(pct(100)) | inner_shadow(0.0f, line, {0.0f, -1.0f})).build());
         }
         if (st.tab == 1) {

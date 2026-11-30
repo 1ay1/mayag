@@ -1253,7 +1253,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         const auto sid = node_id(base + ".search");
         const bool hov = c.hovered(sid);
         rows.push_back((h(node(icon_node(Icon::search, 12.0f, t.accent)),
-                          text_owned("Search the project for \u201C" + st.filter + "\u201D") | font(ui2) | fg(hov ? ink : t.accent) | ellipsis | grow() | min_size(0, 0),
+                          text_owned("Search below here for \u201C" + st.filter + "\u201D") | font(ui2) | fg(hov ? ink : t.accent) | ellipsis | grow() | min_size(0, 0),
                           mono("\u23CE", ui2, faint))
                         | gap(7.0f) | align(Align::center) | height(28.0f) | pad(0, 10.0f) | margin(0, 6.0f) | radius(t.rounded(6.0f))
                         | bg(t.accent.fade(hov ? 0.14f : 0.08f)) | pointer_cursor | id_of_raw(sid)
@@ -1622,7 +1622,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         keys.push_back(key("esc", "cancel"));
         if (st.naming->kind == FileNaming::Kind::create) keys.push_back(key("/", "ends a folder"));
     } else if (st.filtering) {
-        keys.push_back(key("\u23CE", vis.empty() ? "search the project" : "open"));
+        keys.push_back(key("\u23CE", vis.empty() ? "search below here" : "open"));
         keys.push_back(key("\u2191\u2193", "move"));
         keys.push_back(key("esc", "clear"));
     } else if (st.drag && st.drag->on) {
