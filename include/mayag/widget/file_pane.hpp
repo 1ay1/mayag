@@ -192,8 +192,9 @@ struct FilePaneProps {
     /// Tree (Zed): a folder opens and closes in place. Off (list): opening a
     /// folder goes into it.
     bool        tree = true;
-    /// The list (files.view list): it shows the shell's folder and moves with
-    /// its cd until you browse elsewhere; the chip says which, and brings it back.
+    /// It shows the shell's place and moves with its cd until you browse
+    /// elsewhere (the list goes to its folder, the tree opens down to it); the
+    /// chip says which, and brings it back.
     bool        following = true;
     /// The shell's folder: its row (wherever it is in the tree) carries a >_
     /// mark, so you always see where the terminal is. "" = unknown.
@@ -1189,7 +1190,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         // the way it runs: name A→Z, newest, biggest first; S (or a second click) turns it
         const char* arrow = st.reverse ? "\u2191" : "\u2193";
         const float sort_full = 6.0f * 2.0f + 11.0f + 4.0f + detail::text_advance(c, sort_word, ui2);
-        const float icons = (st.expanded.empty() ? 4.0f : 5.0f) * 26.0f + 54.0f + (p.tree ? 0.0f : 28.0f), room = p.width - 14.0f - 8.0f;   // pads, the switch, the follow chip, the spacer's gap
+        const float icons = (st.expanded.empty() ? 4.0f : 5.0f) * 26.0f + 54.0f + 28.0f, room = p.width - 14.0f - 8.0f;   // pads, the switch, the follow chip, the spacer's gap
         const bool sort_words = icons + 26.0f + sort_full <= room;
         {   // tree | list: how the folder is shown (v), right here in the panel
             std::vector<Node> seg;
@@ -1209,7 +1210,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
             tools.push_back((h_list(std::move(seg), 2.0f) | align(Align::center) | pad(2.0f) | radius(t.rounded(5.0f))
                              | bg(mix(paper, ink, 0.05f)) | border(1.0f, mix(paper, ink, 0.08f))).build());
         }
-        if (!p.tree) {   // the list: does it move with the shell's cd? (click / f: follow it again)
+        {   // does it move with the shell's cd? the list goes there, the tree reveals it (click / f: follow again)
             const auto fid = node_id(base + ".follow");
             const bool hov = c.hovered(fid);
             const bool words = room - icons - 26.0f - sort_full >= 80.0f;
@@ -1222,8 +1223,10 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
                              | bg(p.following ? t.accent.fade(0.12f) : hov ? mix(paper, ink, 0.08f) : paper.fade(0.0f))
                              | when(!p.following, border(1.0f, mix(paper, ink, 0.12f)))
                              | pointer_cursor
-                             | tooltip(p.following ? "Follows the shell: the list moves with its cd (browse away to stop)"
-                                                   : "Follow the shell again: back to its folder, and move with its cd (f)")
+                             | tooltip(p.following ? (p.tree ? "Follows the shell: each cd opens the tree down to its folder (move around to stop)"
+                                                             : "Follows the shell: the list moves with its cd (browse away to stop)")
+                                                   : (p.tree ? "Follow the shell again: open the tree down to its folder, and keep doing it (f)"
+                                                             : "Follow the shell again: back to its folder, and move with its cd (f)"))
                              | id_of_raw(fid) | on_click([op, f = emit(A::Kind::follow, {})] { return op(f); })).build());
         }
         tools.push_back(spacer().build());
