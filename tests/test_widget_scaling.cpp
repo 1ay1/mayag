@@ -43,8 +43,8 @@ std::size_t nodes(const Node& n) {
 Node pane_at(std::size_t n, Ctx& c) {
     FilePaneState st;
     st.scroll.viewport = Vec2{300.0f, 600.0f};
-    st.scroll.offset.y = 26.0f * static_cast<float>(n / 2);   // the middle of the folder
     FilePaneProps p;
+    st.scroll.offset.y = file_pane_detail::row_h(file_pane_detail::name_px(p), p.compact) * static_cast<float>(n / 2);   // the middle of the folder
     p.path = "/tmp/x";
     for (std::size_t i = 0; i < n; ++i) p.entries.push_back({"file_" + std::to_string(i) + ".cpp", false, false, i, "", "", 0, 0, 0.0f});
     return file_pane(c, "files", st, p, [](FilePaneOp) { return 0; });

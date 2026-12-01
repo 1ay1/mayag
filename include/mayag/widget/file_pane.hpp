@@ -205,6 +205,9 @@ struct FilePaneProps {
     std::int64_t now = 0;           ///< unix seconds, for the age column
     bool        dirs_first = true, git = true, size_bars = true, age = true, type_colors = true;
     std::optional<FilePreview> preview;
+    /// Density: compact (Zed's: tight rows, a slim toolbar, no key-hint
+    /// footer) or comfortable (taller rows with room for size bars, hints).
+    bool        compact = true;
     int         preview_lines = 12;
     /// The size of a file name, px (0: 10.5). Everything in the list --
     /// names, sizes, ages, icons, row height, the preview -- scales with it;
@@ -256,9 +259,12 @@ inline constexpr float kRow = 26.0f;   ///< a row, at kRefName names
 inline constexpr float kRefName = 10.5f;   ///< names when the app gives no text_size
 /// The size file names are set in, px.
 [[nodiscard]] inline float name_px(const FilePaneProps& p) { return p.text_size > 0.0f ? p.text_size : kRefName; }
-/// A row's height for names of `name` px: a name and a size bar with air
-/// around them; kRow at the reference size.
-[[nodiscard]] inline float row_h(float name) { return std::max(22.0f, std::round(name * 1.9f + 6.0f)); }
+/// A row's height for names of `name` px. Comfortable: a name and a size bar
+/// with air around them (kRow at the reference size). Compact (Zed's
+/// density): the name and a little air -- ~22 px at 13 px names.
+[[nodiscard]] inline float row_h(float name, bool compact = false) {
+    return compact ? std::max(18.0f, std::round(name * 1.5f + 2.0f)) : std::max(22.0f, std::round(name * 1.9f + 6.0f));
+}
 [[nodiscard]] inline std::string human(std::uint64_t n) {
     const char* u[] = {"B", "KB", "MB", "GB", "TB"};
     double v = static_cast<double>(n);
@@ -702,7 +708,7 @@ namespace file_pane_detail {
     const FileEntry* e = r ? r->e : nullptr;
     const std::string sel_path = r ? file_row_path(*r, p.sep) : p.path;
     const bool primary = md.primary();
-    const float rh = d::row_h(d::name_px(p));
+    const float rh = d::row_h(d::name_px(p), p.compact);
     const auto emit = [](A::Kind kind, std::string path, std::vector<std::string> paths = {}, bool copy = false) {
         return FilePaneOp{[kind, path, paths, copy](FilePaneState& s) { s.out.push_back({kind, path, paths, copy}); }};
     };
@@ -993,7 +999,9 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
     // A size that is none of these is a bug: it reads as a size nobody chose.
     const float ui = t.type(Tier::body), ui2 = t.type(Tier::small), ui3 = t.type(Tier::fine);
     const float nf = t.type_at(d::name_px(p), Tier::body), nf2 = t.type_at(d::name_px(p), Tier::small);
-    const float rh = d::row_h(nf), ri = std::round(nf * 1.38f);
+    const float rh = d::row_h(nf, p.compact), ri = std::round(nf * (p.compact ? 1.1f : 1.38f));
+    const float bar_h = p.compact ? 24.0f : 32.0f;   // the toolbar / filter field
+    const float cgap = p.compact ? 4.0f : 7.0f;       // between a row's icon, name and marks
     const std::string base{id};
     const auto paper = t.background, ink = t.text_primary;
     const auto muted = mix(ink, paper, 0.45f), faint = mix(ink, paper, 0.62f), line = mix(paper, ink, 0.09f);
@@ -1168,7 +1176,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
                             | on_click([op] { return op([](FilePaneState& s) { s.filter.clear(); s.filtering = false; s.sel = 0; }); }))
                       | gap(6.0f) | align(Align::center) | height(24.0f) | width(pct(100)) | pad(0, 4.0f, 0, 8.0f) | radius(t.rounded(6.0f))
                       | bg(t.accent.fade(0.07f)) | border(1.0f, t.accent.fade(st.filtering ? 0.45f : 0.2f))))
-                   | align(Align::center) | height(32.0f) | width(pct(100)) | pad(0, 8.0f) | inner_shadow(0.0f, line, {0.0f, -1.0f})).build();
+                   | align(Align::center) | height(bar_h) | width(pct(100)) | pad(0, 8.0f) | inner_shadow(0.0f, line, {0.0f, -1.0f})).build();
     } else {
         std::vector<Node> tools;
         // What fits decides what shows: the five actions are icons (26 px
@@ -1231,7 +1239,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
                                  [](FilePaneState& s) { s.show_hidden = !s.show_hidden; s.sel = 0; }, st.show_hidden));
         if (remote) tools.push_back(icon_btn("upload", Icon::git_push, "Upload here (u)", emit(A::Kind::upload, p.path)));
         else tools.push_back(icon_btn("reveal", Icon::external, "Show in the file manager (o)", emit(A::Kind::reveal, p.path)));
-        toolbar = (h_list(std::move(tools), 2.0f) | align(Align::center) | height(32.0f) | width(pct(100)) | pad(0, 6.0f, 0, 8.0f) | clip
+        toolbar = (h_list(std::move(tools), 2.0f) | align(Align::center) | height(bar_h) | width(pct(100)) | pad(0, 6.0f, 0, 8.0f) | clip
                    | inner_shadow(0.0f, line, {0.0f, -1.0f})).build();
     }
 
@@ -1313,7 +1321,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
     auto row_paths = std::make_shared<std::vector<std::string>>();
     row_paths->reserve(all_rows.size());
     for (const auto& rr : all_rows) row_paths->push_back(rr.e ? file_row_path(rr, p.sep) : std::string{});
-    const float indent = std::round(nf * 1.25f);   // a tree level
+    const float indent = std::round(nf * (p.compact ? 0.85f : 1.25f));   // a tree level
     // tree mode shows itself from the first frame: every folder has its chevron,
     // and everything sits one level in, under the workspace's root row
     const bool tree_mode = p.tree && st.filter.empty() && p.children;
@@ -1379,7 +1387,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         const float size_w = size_full.empty() ? 0.0f : detail::text_advance(c, size_full, nf2, p.family) + 7.0f;
         // the tree's chevron: a lane every row keeps, so names line up and folders read as openable
         const bool tree = tree_mode;
-        const float chev_w = tree ? 12.0f : 0.0f;
+        const float chev_w = tree ? (p.compact ? 10.0f : 12.0f) : 0.0f;
         // the row's inner width: the pane, less the list's and the row's padding and the scrollbar's lane
         const float inner = p.width - 12.0f - 16.0f - 10.0f - ri - 7.0f - lead - chev_w - dot_w;
         const float name_w = detail::text_advance(c, e.name, nf, p.family);
@@ -1409,7 +1417,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
                 if (e.dir) {   // the chevron opens it in place (the row's click still selects)
                     const auto cid = part_id(base + ".chev", q);
                     const bool ch_hov = c.hovered(cid);
-                    cells.push_back((h(node(icon_node(r.open ? Icon::chevron_down : Icon::chevron_right, 10.0f,
+                    cells.push_back((h(node(icon_node(r.open ? Icon::chevron_down : Icon::chevron_right, p.compact ? 8.0f : 10.0f,
                                                       r.waiting ? t.accent : ch_hov ? ink : faint)))
                                      | size(chev_w, rh) | center | pointer_cursor | id_of_raw(cid)
                                      | on_click([op, full, open = r.open] {
@@ -1452,8 +1460,8 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         // letters keep the plain end-ellipsis, so they stay where they match)
         std::vector<Node> cells = row_cells(cut && r.hits.empty() ? detail::fit_middle(c, e.name, name_room, nf, p.family) : e.name,
                                             !r.hits.empty());
-        const bool bar = p.size_bars && !e.dir && biggest > 0 && e.size > 0 && r.depth == 0;
-        auto row_line = h_list(std::move(cells), 7.0f) | align(Align::center) | width(pct(100)) | height(bar ? rh - 3.0f : rh);
+        const bool bar = p.size_bars && !p.compact && !e.dir && biggest > 0 && e.size > 0 && r.depth == 0;
+        auto row_line = h_list(std::move(cells), cgap) | align(Align::center) | width(pct(100)) | height(bar ? rh - 3.0f : rh);
         Node content;
         if (bar) {
             const float f = std::sqrt(static_cast<float>(static_cast<double>(e.size) / static_cast<double>(biggest)));
@@ -1495,13 +1503,16 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         std::vector<std::string> carry;
         if (marked) carry = file_pane_targets(all_rows, st, p.sep);
         else carry = {full};
-        rows.push_back((v(std::move(content)) | height(rh) | width(pct(100)) | pad(0, 8.0f) | radius(t.rounded(5.0f))
+        rows.push_back((v(std::move(content)) | height(rh) | width(pct(100)) | pad(0, p.compact ? 6.0f : 8.0f)
+                        | radius(p.compact ? 0.0f : t.rounded(5.0f))
                         | bg(row_bg) | when(cut_out, opacity(0.45f))
                         | when(drop_here, border(1.0f, t.accent.fade(0.7f)))
-                        | when(lit, inner_shadow(0.0f, t.accent, {2.0f, 0.0f}))
-                        | when(!lit && front, inner_shadow(0.0f, t.accent.fade(0.55f), {2.0f, 0.0f}))
-                        | when(!lit && e.fresh > 0.0f, inner_shadow(0.0f, t.accent.fade(e.fresh), {2.0f, 0.0f}))
-                        | pointer_cursor | when(!dragging, tooltip(e.link && !e.target.empty() ? e.name + " \u2192 " + e.target : e.when)) | id_of_raw(rid)
+                        | when(p.compact && lit, border(1.0f, t.accent.fade(0.65f)))                       // compact: a flat ring
+                        | when(!p.compact && lit, inner_shadow(0.0f, t.accent, {2.0f, 0.0f}))
+                        | when(!lit && front, inner_shadow(0.0f, t.accent.fade(0.55f), {p.compact ? 1.0f : 2.0f, 0.0f}))
+                        | when(!lit && e.fresh > 0.0f, inner_shadow(0.0f, t.accent.fade(e.fresh), {p.compact ? 1.0f : 2.0f, 0.0f}))
+                        | pointer_cursor
+                        | when(!dragging && (!p.compact || (e.link && !e.target.empty())), tooltip(e.link && !e.target.empty() ? e.name + " \u2192 " + e.target : e.when)) | id_of_raw(rid)
                         // a press may begin a drag: remember what it would carry
                         | on_press([op, q, carry, row_w = p.width - 12.0f](const Pressed& pr) {
                               return op([q, carry, row_w, alt = pr.mods.alt, left = pr.button == MouseButton::left, y = pr.local.y](FilePaneState& s) {
@@ -1583,7 +1594,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
                               else { s.menu.reset(); s.marked.clear(); }
                           });
                       })).build());
-    Node list = scroll_view(c, base + ".list", st.scroll, v(std::move(rows)) | width(pct(100)) | pad(4.0f, 6.0f),
+    Node list = scroll_view(c, base + ".list", st.scroll, v(std::move(rows)) | width(pct(100)) | pad(p.compact ? 2.0f : 4.0f, p.compact ? 0.0f : 6.0f),
                             [op](ScrollOp so) { return op([so](FilePaneState& s) { so(s.scroll); }); });
     // the tree's root: the workspace itself, open, everything nested under it.
     // Fixed above the scroll (it is what the rows belong to); a click folds the tree.
@@ -1600,7 +1611,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         if (shell_top) cells.push_back((h(node(icon_node(Icon::terminal, 12.0f, t.accent))) | size(14.0f, rh) | center | tooltip("The terminal is here")).build());
         if (!st.expanded.empty())
             cells.push_back((text_owned(std::to_string(st.expanded.size()) + " open") | font(nf2) | fg(faint)).build());
-        root_row = (h_list(std::move(cells), 7.0f) | align(Align::center) | height(rh) | width(pct(100)) | pad(0, 6.0f, 0, 12.0f)
+        root_row = (h_list(std::move(cells), cgap) | align(Align::center) | height(rh) | width(pct(100)) | pad(0, 6.0f, 0, p.compact ? 8.0f : 12.0f)
                     | bg(hov ? mix(paper, ink, 0.05f) : paper) | inner_shadow(0.0f, line, {0.0f, -1.0f})
                     | pointer_cursor | tooltip(p.path + (st.expanded.empty() ? std::string{} : " \u2014 click to close every open folder"))
                     | id_of_raw(rid)
@@ -1708,8 +1719,12 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         keys.push_back(key("right-click", "actions"));
         keys.push_back(key("drag", "move"));
     }
-    foot.push_back((h_list(std::move(keys), 12.0f) | align(Align::center) | width(pct(100)) | pad(7.0f, 10.0f)
-                    | inner_shadow(0.0f, line, {0.0f, 1.0f})).build());
+    // compact: no key-hint footer (Zed's) -- the menu and tooltips still say every key;
+    // a drag, marks, a name being typed or a filter still get their line: they are modes
+    const bool hint_mode = st.naming || st.filtering || (st.drag && st.drag->on) || !st.marked.empty();
+    if (!p.compact || hint_mode)
+        foot.push_back((h_list(std::move(keys), 12.0f) | align(Align::center) | width(pct(100)) | pad(p.compact ? 5.0f : 7.0f, 10.0f)
+                        | inner_shadow(0.0f, line, {0.0f, 1.0f})).build());
 
     std::vector<Node> parts;
     parts.push_back(std::move(head).build());
