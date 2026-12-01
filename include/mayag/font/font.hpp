@@ -2758,10 +2758,62 @@ class StackGlyphRenderer final : public render::GlyphRenderer {
     explicit StackGlyphRenderer(FontStack& stack, std::uint32_t atlas_slot = 1)
         : stack_{&stack}, slot_{atlas_slot} {}
 
+    /// Draw `s` in `box`. A run drawn before with the same text, style, box
+    /// size and sub-pixel phase of its origin, under the same glyph atlas
+    /// layout, comes back as the quads it made then, moved by the whole
+    /// pixels the box moved: no shaping lookup, no line breaking, no glyph
+    /// lookups. Labels, tabs and status text that are merely re-laid out
+    /// (a divider dragged, a list scrolled) cost a copy each.
     void draw_text(DrawList& dl, std::string_view s, const Rect& box,
                    const TextStyle& st) const override {
         if (s.empty()) return;
+        static const bool runs_on = [] { const char* e = std::getenv("MAYAG_TEXT_RUNS"); return e == nullptr || *e != '0'; }();
+        if (!runs_on) { draw_uncached(dl, s, box, st); return; }
+        Atlas& atlas = stack_->atlas();
+        const std::uint64_t now = atlas.frame();
+        if (now != runs_frame_) {
+            runs_frame_ = now;
+            if (now % 120 == 0)
+                std::erase_if(runs_, [now](const auto& kv) { return kv.second.frame + kRunTtl < now; });
+            if (runs_.size() > kMaxRuns)   // churning (a fast fling): keep what is on screen
+                std::erase_if(runs_, [now](const auto& kv) { return kv.second.frame + 1 < now; });
+        }
+        const std::uint64_t epoch = atlas.layout_epoch(), gen = stack_->generation();
+        const Vec2 whole{std::floor(box.origin.x), std::floor(box.origin.y)};
+        const Vec2 frac{box.origin.x - whole.x, box.origin.y - whole.y};
+        std::uint64_t h = 0xcbf29ce484222325ull ^ s.size();
+        for (unsigned char c : s) h = (h ^ c) * 0x100000001b3ull;
+        const auto mixf = [&h](float f) { std::uint32_t u; std::memcpy(&u, &f, 4); h = (h ^ u) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; };
+        mixf(box.size.x); mixf(box.size.y); mixf(frac.x); mixf(frac.y);
+        mixf(st.size); mixf(st.color.c0); mixf(st.color.c1); mixf(st.color.c2); mixf(st.color.a);
+        if (auto it = runs_.find(h); it != runs_.end()) {
+            Run& r = it->second;
+            if (r.epoch == epoch && r.gen == gen && r.size == box.size && r.frac == frac &&
+                r.text == s && r.style == st) {
+                r.frame = now;
+                for (const CachedGlyph* g : r.glyphs) atlas.touch(*g);
+                dl.push_text_run(r.quads.data(), r.quads.size(), whole - r.origin);
+                return;
+            }
+        }
+        std::vector<const CachedGlyph*> used;
+        rec_ = &used;
+        const std::size_t first = dl.size();
+        draw_uncached(dl, s, box, st);
+        rec_ = nullptr;
+        // A run that moved the atlas mid-draw holds stale uvs (the host
+        // redraws such a frame): not worth keeping.
+        if (atlas.layout_epoch() != epoch) return;
+        Run& r = runs_[h];
+        r.text.assign(s); r.style = st; r.size = box.size; r.frac = frac; r.origin = whole;
+        r.epoch = epoch; r.gen = gen; r.frame = now;
+        r.quads.assign(dl.instances().begin() + static_cast<std::ptrdiff_t>(first), dl.instances().end());
+        r.glyphs = std::move(used);
+    }
 
+  private:
+    void draw_uncached(DrawList& dl, std::string_view s, const Rect& box,
+                       const TextStyle& st) const {
         const FaceMetrics fm = stack_->metrics(st.size, st.family);
         const float line_h = st.line_height > 0.0f ? st.size * st.line_height : fm.line_height;
 
@@ -2987,6 +3039,7 @@ class StackGlyphRenderer final : public render::GlyphRenderer {
     }
 
     void emit(DrawList& dl, const CachedGlyph& g, Vec2 pen, const TextStyle& st) const {
+        if (rec_ != nullptr) rec_->push_back(&g);
         // An SDF entry was rasterised at one size and is reused at every
         // other, so its bearing and extent scale by the ratio between them.
         // A bitmap entry was made for this exact size, so the ratio is 1.
@@ -3068,6 +3121,22 @@ class StackGlyphRenderer final : public render::GlyphRenderer {
   private:
     FontStack*    stack_;
     std::uint32_t slot_;
+
+    /// A drawn run: its quads at `origin` (whole pixels) and the atlas
+    /// glyphs they sample, kept alive in the atlas while it is replayed.
+    struct Run {
+        std::string text;
+        TextStyle style;
+        Vec2 size{}, frac{}, origin{};
+        std::uint64_t epoch = 0, gen = 0, frame = 0;
+        std::vector<Instance> quads;
+        std::vector<const CachedGlyph*> glyphs;
+    };
+    static constexpr std::size_t kMaxRuns = 4096;
+    static constexpr std::uint64_t kRunTtl = 120;
+    mutable std::unordered_map<std::uint64_t, Run> runs_;
+    mutable std::uint64_t runs_frame_ = ~0ull;
+    mutable std::vector<const CachedGlyph*>* rec_ = nullptr;
 };
 
 /// The `backend::CoverageSampler` implementation, so the software rasteriser

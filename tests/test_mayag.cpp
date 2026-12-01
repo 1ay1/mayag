@@ -692,6 +692,48 @@ void test_batching() {
           std::to_string(dl.batches().size()) + ")");
 }
 
+/// A text run drawn again with nothing changed but where it is comes back
+/// from the renderer's run cache. Replayed quads must be exactly what a
+/// fresh renderer draws there, and any change to what the quads depend on
+/// (text, colour, sub-pixel phase, box size) must draw afresh.
+void test_text_run_replay() {
+    section("text run replay");
+    auto stack = last_resort_stack();
+    typo::StackGlyphRenderer warm{*stack};
+    TextStyle st; st.size = 15; st.color = colors::white;
+    const auto quads = [&](const typo::StackGlyphRenderer& r, std::string_view s, Rect box, const TextStyle& ts) {
+        DrawList dl; r.draw_text(dl, s, box, ts);
+        return dl.instances();
+    };
+    const auto same = [](const std::vector<Instance>& a, const std::vector<Instance>& b) {
+        return a.size() == b.size() && !a.empty() && std::memcmp(a.data(), b.data(), a.size() * sizeof(Instance)) == 0;
+    };
+    stack->begin_frame(1);
+    (void)quads(warm, "Replay me, ok", Rect{10.25f, 5.5f, 180, 22}, st);
+    // Moves by whole pixels, across frames: replayed, identical to fresh.
+    bool all = true;
+    for (int f = 0; f < 4; ++f) {
+        stack->begin_frame(2 + static_cast<std::uint64_t>(f));
+        const Rect at{10.25f + 13.0f * f, 5.5f - 3.0f * f, 180, 22};
+        typo::StackGlyphRenderer fresh{*stack};
+        all = all && same(quads(warm, "Replay me, ok", at, st), quads(fresh, "Replay me, ok", at, st));
+    }
+    check(all, "a run moved by whole pixels replays exactly what a fresh draw makes");
+    // Anything the quads depend on differs: never the old quads.
+    const Rect at{40.25f, 9.5f, 180, 22};
+    const auto base = quads(warm, "Replay me, ok", at, st);
+    TextStyle red = st; red.color = colors::red;
+    check(!same(quads(warm, "Replay me, ok", at, red), base), "a colour change draws afresh");
+    check(!same(quads(warm, "Replay me, OK", at, st), base), "a text change draws afresh");
+    const Rect phase{40.75f, 9.5f, 180, 22};
+    typo::StackGlyphRenderer fresh{*stack};
+    check(same(quads(warm, "Replay me, ok", phase, st), quads(fresh, "Replay me, ok", phase, st)),
+          "a sub-pixel move draws what a fresh renderer draws");
+    const Rect narrow{40.25f, 9.5f, 40, 22};   // ellipsis
+    check(same(quads(warm, "Replay me, ok", narrow, st), quads(fresh, "Replay me, ok", narrow, st)),
+          "a narrower box draws what a fresh renderer draws");
+}
+
 }  // namespace
 
 /// The tiled parallel renderer must be BIT-IDENTICAL to the reference.
@@ -1378,6 +1420,7 @@ int main() {
     test_determinism();
     test_png();
     test_batching();
+    test_text_run_replay();
     test_tiled_equivalence();
     test_layout_guarantees();
     test_gpu_layout();

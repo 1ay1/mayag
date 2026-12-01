@@ -212,6 +212,23 @@ class DrawList {
         current_clip_ = saved;
     }
 
+    /// Push the instances a text renderer emitted for a run earlier, moved
+    /// by `d` (whole device pixels), as push() would have taken them then.
+    /// A glyph's backdrop is looked up again: it depends on what this frame
+    /// drew under it before, not on the run.
+    void push_text_run(const Instance* run, std::size_t n, Vec2 d) {
+        for (std::size_t k = 0; k < n; ++k) {
+            Instance i = run[k];
+            i.rect.x += d.x; i.rect.y += d.y;
+            if (i.kind == static_cast<std::uint32_t>(ShapeKind::line)) {
+                i.axis.x += d.x; i.axis.y += d.y; i.axis.z += d.x; i.axis.w += d.y;
+            } else if (i.kind == static_cast<std::uint32_t>(ShapeKind::glyph)) {
+                i.color2 = backdrop_for(Rect{i.rect.x, i.rect.y, i.rect.z, i.rect.w});
+            }
+            push(i, 0);
+        }
+    }
+
     // ── clipping ────────────────────────────────────────────────────────
 
     /// Push an intersected clip rect. Intersecting (rather than replacing) is

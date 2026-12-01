@@ -324,6 +324,12 @@ class Atlas {
     void clear_color_dirty() noexcept { color_dirty_ = Rect{}; }
 
     void set_frame(std::uint64_t frame) noexcept { frame_ = frame; }
+    [[nodiscard]] std::uint64_t frame() const noexcept { return frame_; }
+    /// Mark a resident glyph as drawn this frame without looking it up: a
+    /// text run replayed from its recording still uses its glyphs, and they
+    /// must not age out (or be left behind by a repack) while on screen.
+    /// `g` must come from this atlas under the current layout_epoch().
+    void touch(const CachedGlyph& g) noexcept { const_cast<CachedGlyph&>(g).last_used = frame_; }
 
     /// Look up a glyph. Returns nullptr when it is not resident.
     [[nodiscard]] const CachedGlyph* find(const GlyphKey& key) {
