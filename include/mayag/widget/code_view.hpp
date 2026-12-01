@@ -680,7 +680,7 @@ template <ControlContext C>
         const float y = row_y(r);
         if (wrapped && ed.row_dcol0(r) > 0) {   // a continuation row: a quiet hook where the number would be
             if (o.line_numbers)
-                gut.push_back((h(text_owned("\u21AA") | font(fs * 0.8f) | fg(th.line_no.fade(0.5f)) | text_align(TextAlign::right) | width(static_cast<float>(digits) * cw))
+                gut.push_back((h(text_owned("\u21AA") | glyph_size(fs * 0.8f) | fg(th.line_no.fade(0.5f)) | text_align(TextAlign::right) | width(static_cast<float>(digits) * cw))
                                | height(lh) | align(Align::center) | absolute(12, y)).build());
             continue;
         }

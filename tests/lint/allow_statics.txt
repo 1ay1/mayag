@@ -14,6 +14,8 @@ font/ot_shape.hpp: static ShaperSelector sel = nullptr;
 # The render pool: a magic static (initialisation is thread-safe), and the
 # pool itself is jaal's, safe to call from any thread.
 backend/thread_pool.hpp: static ThreadPool pool{[] {
+# diag's one writer: a magic static too, and a jaal pool (any thread may post).
+core/diag.hpp: static ::jaal::kernel::pool p{1};
 # Not built on Linux (Windows / macOS platform code).
 font/dwrite_raster.hpp: static Runtime r = [] {
 platform/macos_loop.hpp: static Class cls = [] {
