@@ -1103,6 +1103,8 @@ class window_host {
     void set_memo(bool on) noexcept { memo_on_ = on; dirty_ = true; }
     /// memo() hits and misses since startup (or the last report).
     [[nodiscard]] const MemoCache::Stats& memo_stats() const noexcept { return memos_.stats; }
+    /// Paint-cache replays and recordings since startup (or the last report).
+    [[nodiscard]] const render::PaintCache::Stats& paint_cache_stats() const noexcept { return paint_cache_.stats; }
     [[nodiscard]] bool busy_loop_detected() const noexcept { return busy_warned_; }
     /// A scroll view's measurement never settled and its redraws were stopped.
     [[nodiscard]] bool layout_oscillation_detected() const noexcept { return geometry_warned_; }
