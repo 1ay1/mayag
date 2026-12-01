@@ -80,6 +80,7 @@ struct FilePaneAction {
         paste,       ///< type the path at the prompt
         download, upload, reveal, copy_path,
         follow,      ///< show where the shell is: reveal its folder in the tree
+        layout,      ///< files.view: `path` is "tree" or "list"
         close,
         // where you have been
         back, forward,
@@ -188,6 +189,9 @@ struct FilePaneProps {
     std::string home;            ///< shown as ~ in the crumbs ("" = none)
     std::vector<FileEntry> entries;
     bool        loading = false;
+    /// Tree (Zed): a folder opens and closes in place. Off (list): opening a
+    /// folder goes into it.
+    bool        tree = true;
     /// The shell's folder: its row (wherever it is in the tree) carries a >_
     /// mark, so you always see where the terminal is. "" = unknown.
     std::string shell_dir;
@@ -469,7 +473,7 @@ enum class Kind : std::uint8_t { dir, code, config, doc, image, archive, exec, o
     std::vector<FileRow> rows;
     const auto top = file_pane_view(p.entries, st, p.dirs_first);
     rows.reserve(top.size() + 1);
-    const bool tree = st.filter.empty() && p.children && !st.expanded.empty();
+    const bool tree = p.tree && st.filter.empty() && p.children && !st.expanded.empty();
     const bool creating = st.naming && st.naming->kind == FileNaming::Kind::create;
     const auto phantom = [&](std::string_view dir, int depth) {
         if (creating && st.naming->dir == dir) {
@@ -630,7 +634,13 @@ namespace file_pane_detail {
     const std::string_view into_dir = into;
     const int sel = st.sel;
     if (r) {
-        if (r->e->dir) add("Open", "\u23CE", emit(A::Kind::list, path));
+        if (r->e->dir && p.tree && p.children)
+            add(r->open ? "Collapse" : "Expand", "\u23CE", FilePaneOp{[path, open = r->open](FilePaneState& s) {
+                s.menu.reset();
+                if (open) s.expanded.erase(path);
+                else { s.expanded.insert(path); s.out.push_back({A::Kind::expand, path}); }
+            }});
+        else if (r->e->dir) add("Open", "\u23CE", emit(A::Kind::list, path));
         else add(remote ? "Open in an editor tab" : "Open", "\u23CE", emit(A::Kind::open, path));
         if (!remote) add(r->e->dir ? "Open in the file manager" : "Open with its app", "O", emit(A::Kind::open_external, path));
         else if (!r->e->dir) add("Open with its app (fetched)", "O", emit(A::Kind::open_external, path));
@@ -721,6 +731,11 @@ namespace file_pane_detail {
     const std::vector<std::string> targets = file_pane_targets(rows, st, p.sep);
     const auto open_sel = [&]() -> std::optional<FilePaneOp> {
         if (!e) return std::nullopt;
+        if (e->dir && p.tree && p.children && st.filter.empty())   // the tree: a folder opens and closes in place
+            return FilePaneOp{[sel_path, open = r && r->open](FilePaneState& s) {
+                if (open) s.expanded.erase(sel_path);
+                else { s.expanded.insert(sel_path); s.out.push_back({A::Kind::expand, sel_path}); }
+            }};
         const auto kind = e->dir || e->link ? A::Kind::list : A::Kind::open;
         return FilePaneOp{[kind, sel_path](FilePaneState& s) {
             s.out.push_back({kind, sel_path});
@@ -878,7 +893,7 @@ namespace file_pane_detail {
             if (md.alt && !targets.empty()) return emit(A::Kind::drop_shell, {}, targets);
             return open_sel();
         case Key::right: case Key::l:
-            if (e && e->dir && p.children && st.filter.empty()) {   // the tree: open it in place, then step in
+            if (e && e->dir && p.tree && p.children && st.filter.empty()) {   // the tree: open it in place, then step in
                 if (!r->open) return FilePaneOp{[sel_path](FilePaneState& s) {
                     s.expanded.insert(sel_path);
                     s.out.push_back({A::Kind::expand, sel_path});
@@ -889,8 +904,8 @@ namespace file_pane_detail {
             if (e && (e->dir || e->link)) return emit(A::Kind::list, sel_path);
             return FilePaneOp{[](FilePaneState&) {}};
         case Key::left: case Key::h:
-            if (r && r->open) return FilePaneOp{[sel_path](FilePaneState& s) { s.expanded.erase(sel_path); }};
-            if (r && r->depth > 0) {   // to the folder it is in
+            if (p.tree && r && r->open) return FilePaneOp{[sel_path](FilePaneState& s) { s.expanded.erase(sel_path); }};
+            if (p.tree && r && r->depth > 0) {   // to the folder it is in
                 for (int i = cur - 1; i >= 0; --i)
                     if (rows[static_cast<std::size_t>(i)].depth < r->depth) return go_to(i, false);
             }
@@ -918,6 +933,7 @@ namespace file_pane_detail {
         case Key::x: return emit(A::Kind::cut, {}, targets);
         case Key::p: return emit(A::Kind::paste_into, into);
         case Key::f: return emit(A::Kind::follow, {});
+        case Key::v: return emit(A::Kind::layout, p.tree ? "list" : "tree");
         case Key::g: if (e && !p.where.empty()) return emit(A::Kind::download, sel_path, targets); return FilePaneOp{[](FilePaneState&) {}};
         case Key::u: if (!p.where.empty()) return emit(A::Kind::upload, p.path); return FilePaneOp{[](FilePaneState&) {}};
         case Key::o:
@@ -1162,14 +1178,32 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         // the way it runs: name A→Z, newest, biggest first; S (or a second click) turns it
         const char* arrow = st.reverse ? "\u2191" : "\u2193";
         const float sort_full = 6.0f * 2.0f + 11.0f + 4.0f + detail::text_advance(c, sort_word, ui2);
-        const float icons = (st.expanded.empty() ? 4.0f : 5.0f) * 26.0f, room = p.width - 14.0f - 8.0f;   // pads, the spacer's gap
+        const float icons = (st.expanded.empty() ? 4.0f : 5.0f) * 26.0f + 54.0f, room = p.width - 14.0f - 8.0f;   // pads, the switch, the spacer's gap
         const bool sort_words = icons + 26.0f + sort_full <= room;
+        {   // tree | list: how the folder is shown (v), right here in the panel
+            std::vector<Node> seg;
+            for (int k = 0; k < 2; ++k) {
+                const bool is_tree = k == 0, on = p.tree == is_tree;
+                const auto lid = part_id(base + ".layout", static_cast<std::size_t>(k));
+                const bool hov = c.hovered(lid);
+                seg.push_back((h(node(icon_node(is_tree ? Icon::list_tree : Icon::menu, 12.0f, on ? t.accent : hov ? ink : muted)))
+                               | size(24.0f, 20.0f) | center | radius(t.rounded(4.0f))
+                               | bg(on ? mix(paper, t.accent, 0.16f) : hov ? mix(paper, ink, 0.08f) : paper.fade(0.0f))
+                               | pointer_cursor
+                               | tooltip(is_tree ? "Tree: folders open in place, cd reveals the shell's (v)"
+                                                 : "List: one folder at a time, moving with the shell's cd (v)")
+                               | id_of_raw(lid)
+                               | on_click([op, f = emit(A::Kind::layout, is_tree ? "tree" : "list")] { return op(f); })).build());
+            }
+            tools.push_back((h_list(std::move(seg), 2.0f) | align(Align::center) | pad(2.0f) | radius(t.rounded(5.0f))
+                             | bg(mix(paper, ink, 0.05f)) | border(1.0f, mix(paper, ink, 0.08f))).build());
+        }
         tools.push_back(spacer().build());
         {
             const auto sid = node_id(base + ".sort");
             const bool hov = c.hovered(sid);
             std::vector<Node> bits;
-            bits.push_back(node(icon_node(Icon::list_tree, sort_words ? 11.0f : 13.0f, hov ? ink : muted)).build());
+            bits.push_back(node(icon_node(Icon::filter, sort_words ? 11.0f : 13.0f, hov ? ink : muted)).build());
             if (sort_words) bits.push_back((text_owned(sort_word) | font(ui2) | fg(hov ? ink : muted)).build());
             bits.push_back(mono(arrow, ui2, st.reverse ? t.accent : hov ? ink : faint).build());
             tools.push_back((h_list(std::move(bits), 4.0f) | align(Align::center) | height(24.0f)
@@ -1189,7 +1223,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         tools.push_back(icon_btn("find", Icon::search, "Filter as you type (/)",
                                  [](FilePaneState& s) { s.filtering = true; s.focused = true; s.sel = 0; }));
         // the crumbs and back already go up; what the tree needs is a way to fold it all
-        if (!st.expanded.empty())
+        if (p.tree && !st.expanded.empty())
             tools.push_back(icon_btn("collapse", Icon::minus_square, "Close every open folder",
                                      [](FilePaneState& s) { s.expanded.clear(); s.sel = 0; s.scroll.offset.y = 0.0f; }));
         tools.push_back(icon_btn("cd", Icon::terminal, "cd here in the shell (tab)", emit(A::Kind::cd, p.path)));
@@ -1280,12 +1314,16 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
     row_paths->reserve(all_rows.size());
     for (const auto& rr : all_rows) row_paths->push_back(rr.e ? file_row_path(rr, p.sep) : std::string{});
     const float indent = std::round(nf * 1.25f);   // a tree level
+    // tree mode shows itself from the first frame: every folder has its chevron,
+    // and everything sits one level in, under the workspace's root row
+    const bool tree_mode = p.tree && st.filter.empty() && p.children;
+    const int base_level = tree_mode ? 1 : 0;
     const bool dragging = st.drag && st.drag->on;
     if (vr.pad_before > 0.0f) rows.push_back(skipped_rows(vr.pad_before));
     for (std::size_t q = first_row; q < last_row; ++q) {
         const FileRow& r = all_rows[q];
         const auto rid = part_id(base + ".row", q);
-        const float lead = static_cast<float>(r.depth) * indent;
+        const float lead = static_cast<float>(r.depth + base_level) * indent;
         // ── the row a name is typed into (a new entry, or a rename) ──
         const bool renaming = r.e && st.naming && st.naming->kind == FileNaming::Kind::rename &&
                               st.naming->from == file_row_path(r, p.sep);
@@ -1336,11 +1374,11 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         const std::string size_full = e.dir ? std::string{} : d::human(e.size);
         const std::string git_s = p.git && e.git && !e.dir ? std::string(1, e.git == '?' ? 'U' : e.git == 'U' ? '!' : e.git) : std::string{};
         const float git_w = p.git && e.git ? (e.dir ? 5.0f : detail::text_advance(c, git_s, nf2, p.family)) + 7.0f : 0.0f;
-        const float dot_w = (in_editor ? 6.0f + 7.0f : 0.0f) + (shell_here ? 14.0f + 7.0f : 0.0f);
+        const float dot_w = (in_editor ? 6.0f + 7.0f : 0.0f) + (shell_here ? 14.0f + 7.0f : 0.0f) + (!tree_mode && e.dir ? 10.0f + 7.0f : 0.0f);
         const float age_w = age_full.empty() ? 0.0f : detail::text_advance(c, age_full, nf2, p.family) + 7.0f;
         const float size_w = size_full.empty() ? 0.0f : detail::text_advance(c, size_full, nf2, p.family) + 7.0f;
-        // the tree's chevron: a lane every row keeps once any folder is open, so names line up
-        const bool tree = !st.expanded.empty() && st.filter.empty() && p.children;
+        // the tree's chevron: a lane every row keeps, so names line up and folders read as openable
+        const bool tree = tree_mode;
         const float chev_w = tree ? 12.0f : 0.0f;
         // the row's inner width: the pane, less the list's and the row's padding and the scrollbar's lane
         const float inner = p.width - 12.0f - 16.0f - 10.0f - ri - 7.0f - lead - chev_w - dot_w;
@@ -1363,7 +1401,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
             std::vector<Node> cells;
             if (lead > 0.0f) {   // indent guides: one hairline per level
                 std::vector<Node> guides;
-                for (int k = 0; k < r.depth; ++k)
+                for (int k = 0; k < r.depth + base_level; ++k)
                     guides.push_back((box() | width(indent) | height(rh) | inner_shadow(0.0f, line, {1.0f, 0.0f})).build());
                 cells.push_back((h_list(std::move(guides), 0.0f) | height(rh)).build());
             }
@@ -1395,6 +1433,8 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
             if (shell_here)   // the terminal's folder: you are here
                 cells.push_back((h(node(icon_node(Icon::terminal, 12.0f, t.accent))) | size(14.0f, rh) | center
                                  | tooltip("The terminal is here")).build());
+            if (!tree_mode && e.dir)   // the list: a folder is a place to go into
+                cells.push_back((h(node(icon_node(Icon::chevron_right, 10.0f, faint))) | size(10.0f, rh) | center).build());
             if (p.git && e.git) {
                 const auto gc = git_col(e.git);
                 if (e.dir) cells.push_back((box() | size(5.0f, 5.0f) | radius(2.5f) | bg(gc)).build());
@@ -1485,11 +1525,12 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
                               });
                           })
                         | on_release([op](const Released&) { return op([](FilePaneState& s) { if (s.drag) s.drag->release = true; }); })
-                        | on_click([op, q, full, dir = e.dir || e.link, span = row_paths](const Clicked& ck) {
+                        | on_click([op, q, full, dir = e.dir || e.link, folder = e.dir && p.tree && p.children != nullptr && st.filter.empty(),
+                                    open = r.open, span = row_paths](const Clicked& ck) {
                               // click selects and takes the keyboard; double opens;
                               // ⌘click marks one more, ⇧click a run; alt-click or
                               // middle-click hands the path to the shell; right-click the menu
-                              return op([q, full, dir, span = ck.mods.shift ? span : std::shared_ptr<const std::vector<std::string>>{},
+                              return op([q, full, dir, folder, open, span = ck.mods.shift ? span : std::shared_ptr<const std::vector<std::string>>{},
                                          twice = ck.count >= 2, alt = ck.mods.alt, toggle = ck.mods.primary(),
                                          shift = ck.mods.shift, mid = ck.button == MouseButton::middle,
                                          right = ck.button == MouseButton::right](FilePaneState& s) {
@@ -1519,6 +1560,12 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
                                   }
                                   s.marked.clear();
                                   s.sel = i; s.anchor = i;
+                                  if (folder) {   // the tree: one click opens or closes it in place (a double's second click is the same gesture)
+                                      if (twice) return;
+                                      if (open) s.expanded.erase(full);
+                                      else { s.expanded.insert(full); s.out.push_back({FilePaneAction::Kind::expand, full}); }
+                                      return;
+                                  }
                                   if (twice) {
                                       s.out.push_back({dir ? FilePaneAction::Kind::list : FilePaneAction::Kind::open, full});
                                       if (dir) { s.filter.clear(); s.filtering = false; }
@@ -1538,6 +1585,27 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
                       })).build());
     Node list = scroll_view(c, base + ".list", st.scroll, v(std::move(rows)) | width(pct(100)) | pad(4.0f, 6.0f),
                             [op](ScrollOp so) { return op([so](FilePaneState& s) { so(s.scroll); }); });
+    // the tree's root: the workspace itself, open, everything nested under it.
+    // Fixed above the scroll (it is what the rows belong to); a click folds the tree.
+    Node root_row;
+    if (tree_mode && !p.path.empty()) {
+        const auto rid = node_id(base + ".root");
+        const bool hov = c.hovered(rid);
+        const std::string name{d::leaf_of(p.path).empty() ? std::string_view{p.path} : d::leaf_of(p.path)};
+        const bool shell_top = !p.shell_dir.empty() && p.shell_dir == p.path;
+        std::vector<Node> cells;
+        cells.push_back((h(node(icon_node(Icon::chevron_down, 10.0f, hov ? ink : muted))) | size(12.0f, rh) | center).build());
+        cells.push_back(node(icon_node(Icon::folder_open, std::round(nf * 1.38f), t.accent)).build());
+        cells.push_back((text_owned(name) | font(nf) | family(p.family) | semibold | fg(ink) | ellipsis | min_size(0, 0) | grow()).build());
+        if (shell_top) cells.push_back((h(node(icon_node(Icon::terminal, 12.0f, t.accent))) | size(14.0f, rh) | center | tooltip("The terminal is here")).build());
+        if (!st.expanded.empty())
+            cells.push_back((text_owned(std::to_string(st.expanded.size()) + " open") | font(nf2) | fg(faint)).build());
+        root_row = (h_list(std::move(cells), 7.0f) | align(Align::center) | height(rh) | width(pct(100)) | pad(0, 6.0f, 0, 12.0f)
+                    | bg(hov ? mix(paper, ink, 0.05f) : paper) | inner_shadow(0.0f, line, {0.0f, -1.0f})
+                    | pointer_cursor | tooltip(p.path + (st.expanded.empty() ? std::string{} : " \u2014 click to close every open folder"))
+                    | id_of_raw(rid)
+                    | on_click([op] { return op([](FilePaneState& s) { s.expanded.clear(); s.sel = 0; s.scroll.offset.y = 0.0f; }); })).build();
+    }
 
     // ── the menu (right-click, m, shift+F10) ──
     if (st.menu) {
@@ -1629,14 +1697,14 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         keys.push_back(key("d", remote ? "delete" : "trash"));
         keys.push_back(key("esc", "unmark"));
     } else if (st.focused) {
-        keys.push_back(key("\u23CE", "open"));
+        if (tree_mode) { keys.push_back(key("\u2190\u2192", "fold")); keys.push_back(key("\u23CE", "open")); }
+        else { keys.push_back(key("\u23CE", "open")); keys.push_back(key("\u232B", "up")); }
         keys.push_back(key("a", "new"));
-        keys.push_back(key("r", "rename"));
         keys.push_back(key("m", "menu"));
         if (!p.clip.empty()) keys.push_back(key("p", "paste " + std::to_string(p.clip.size())));
-        else keys.push_back(key("/", "filter"));
+        else keys.push_back(key("v", p.tree ? "list" : "tree"));
     } else {
-        keys.push_back(key("click", "select"));
+        keys.push_back(key("click", tree_mode ? "open / fold" : "select"));
         keys.push_back(key("right-click", "actions"));
         keys.push_back(key("drag", "move"));
     }
@@ -1646,6 +1714,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
     std::vector<Node> parts;
     parts.push_back(std::move(head).build());
     parts.push_back(std::move(toolbar));
+    if (tree_mode && !p.path.empty()) parts.push_back(std::move(root_row));
     parts.push_back((node(std::move(list)) | grow() | min_size(0, 0) | width(pct(100))).build());
     if (p.preview) parts.push_back(std::move(preview));
     parts.push_back((v(std::move(foot)) | width(pct(100))).build());
