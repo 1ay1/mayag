@@ -673,7 +673,7 @@ namespace file_pane_detail {
         rule();
         add("Copy path", "Y", emit(A::Kind::copy_path, path));
         add("Rename\u2026", "r", d::begin_naming(NK::rename, std::string{r->dir}, path, r->e->name, r->e->dir, sel), false, n <= 1);
-        add(remote ? "Delete" + many + "\u2026" : "Move" + many + " to the Trash", remote ? "d" : "d", emit(A::Kind::trash, {}, targets), true);
+        add(remote ? "Delete" + many + "\u2026" : "Move" + many + " to the Trash\u2026", "\u2318\u232B", emit(A::Kind::trash, {}, targets), true);
         if (remote) { rule(); add("Download" + many, "g", emit(A::Kind::download, path, targets)); }
         else { rule(); add("Reveal in the file manager", "o", emit(A::Kind::reveal, path)); }
     } else {
@@ -861,7 +861,7 @@ namespace file_pane_detail {
             case Key::v: return emit(A::Kind::paste_into, into);
             case Key::d: if (!targets.empty()) return emit(A::Kind::duplicate, {}, targets); return FilePaneOp{[](FilePaneState&) {}};
             case Key::z: return emit(A::Kind::undo, {});
-            case Key::backspace: case Key::del: if (!targets.empty()) return emit(A::Kind::trash, {}, targets); return FilePaneOp{[](FilePaneState&) {}};
+            case Key::backspace: case Key::del: if (!targets.empty()) return emit(A::Kind::trash, {}, targets); return FilePaneOp{[](FilePaneState&) {}};   // the app asks first, every time
             case Key::up: return emit(A::Kind::list, d::parent(p.path));
             case Key::down: return open_sel();
             case Key::enter: return emit(A::Kind::open_external, sel_path);
@@ -934,9 +934,7 @@ namespace file_pane_detail {
             if (!e || targets.size() > 1) return FilePaneOp{[](FilePaneState&) {}};
             return skipping(d::begin_naming(NK::rename, std::string{r->dir}, sel_path, e->name, e->dir, cur), k == Key::r ? "r" : "");
         case Key::a: return skipping(d::begin_naming(NK::create, into, {}, {}, md.shift, cur), md.shift ? "A" : "a");
-        case Key::d: case Key::del:
-            if (targets.empty()) return FilePaneOp{[](FilePaneState&) {}};
-            return emit(A::Kind::trash, {}, targets);
+        // no single key deletes: only the menu or the primary+backspace chord, and the app asks first
         case Key::y:
             if (md.shift) return emit(A::Kind::copy_path, sel_path);
             return emit(A::Kind::copy, {}, targets);
@@ -1730,7 +1728,6 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
     } else if (!st.marked.empty()) {
         keys.push_back(key(std::to_string(st.marked.size()), "marked"));
         keys.push_back(key("y x", "copy cut"));
-        keys.push_back(key("d", remote ? "delete" : "trash"));
         keys.push_back(key("esc", "unmark"));
     } else if (st.focused) {
         if (tree_mode) { keys.push_back(key("\u2190\u2192", "fold")); keys.push_back(key("\u23CE", "open")); }
