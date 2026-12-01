@@ -50,7 +50,10 @@ endif()
 # the platform is. Everything below -- the backend table, the linker, the
 # sanitizer and test choices -- reads MAYAG_SYSTEM; nothing re-derives it
 # from APPLE / WIN32 / CMAKE_SYSTEM_NAME.
-include(${CMAKE_CURRENT_SOURCE_DIR}/third_party/jaal/cmake/JaalTarget.cmake)
+# The jaal tree mayag builds on: its own submodule, unless a project above
+# shares one (an app on both mayag and another jaal library builds jaal once).
+set(MAYAG_JAAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/jaal" CACHE PATH "The jaal source tree mayag builds on")
+include(${MAYAG_JAAL_DIR}/cmake/JaalTarget.cmake)
 jaal_target_is(JAAL_OS_APPLE _mayag_apple)
 jaal_target_is(JAAL_OS_WINDOWS _mayag_windows)
 jaal_target_is(JAAL_OS_FREEDESKTOP _mayag_freedesktop)
@@ -253,10 +256,12 @@ endif()
 
 # jaal (third_party/jaal) is the runtime: the loop, timers, tasks, streams
 # and the OS waiting. mayag is a jaal host that draws.
-if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/jaal/CMakeLists.txt")
-    message(FATAL_ERROR "mayag: third_party/jaal is missing. Run: git submodule update --init")
+if(NOT EXISTS "${MAYAG_JAAL_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR "mayag: ${MAYAG_JAAL_DIR} is missing. Run: git submodule update --init (or set MAYAG_JAAL_DIR)")
 endif()
-add_subdirectory(third_party/jaal EXCLUDE_FROM_ALL)
+if(NOT TARGET jaal::jaal)   # a project above may have added the shared jaal already
+    add_subdirectory(${MAYAG_JAAL_DIR} ${CMAKE_CURRENT_BINARY_DIR}/jaal EXCLUDE_FROM_ALL)
+endif()
 target_link_libraries(mayag INTERFACE jaal::jaal)
 
 # ── backend feature macros ───────────────────────────────────────────────
@@ -747,8 +752,8 @@ if(MAYAG_BUILD_TESTS)
     # are allowed only where tests/lint/allow_include.txt says, with a reason
     # a human signed; apps (examples/) get an EMPTY allowlist. The second
     # half fails when a grant is no longer used, so the list cannot rot.
-    set(_MAYAG_BANLIST ${CMAKE_CURRENT_SOURCE_DIR}/third_party/jaal/tests/lint/banlist.cmake)
-    set(_MAYAG_PRUNE   ${CMAKE_CURRENT_SOURCE_DIR}/third_party/jaal/tests/lint/prune_allowlist.cmake)
+    set(_MAYAG_BANLIST ${MAYAG_JAAL_DIR}/tests/lint/banlist.cmake)
+    set(_MAYAG_PRUNE   ${MAYAG_JAAL_DIR}/tests/lint/prune_allowlist.cmake)
     if(EXISTS ${_MAYAG_BANLIST})
         # mayag's own layer order (core < style < scene < ... < app < widget).
         add_test(NAME mayag_layering
@@ -763,10 +768,10 @@ if(MAYAG_BUILD_TESTS)
         # The OS is read in ONE file for the whole stack (jaal/meta/target.hpp).
         add_test(NAME mayag_one_os
                  COMMAND ${CMAKE_COMMAND}
-                         "-DROOTS=${CMAKE_CURRENT_SOURCE_DIR}/include;${CMAKE_CURRENT_SOURCE_DIR}/tests;${CMAKE_CURRENT_SOURCE_DIR}/examples;${CMAKE_CURRENT_SOURCE_DIR}/third_party/jaal/include;${CMAKE_CURRENT_SOURCE_DIR}/third_party/jaal/src;${CMAKE_CURRENT_SOURCE_DIR}/third_party/jaal/tests"
-                         -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/third_party/jaal/include/jaal/meta/target.hpp
+                         "-DROOTS=${CMAKE_CURRENT_SOURCE_DIR}/include;${CMAKE_CURRENT_SOURCE_DIR}/tests;${CMAKE_CURRENT_SOURCE_DIR}/examples;${MAYAG_JAAL_DIR}/include;${MAYAG_JAAL_DIR}/src;${MAYAG_JAAL_DIR}/tests"
+                         -DSOURCE=${MAYAG_JAAL_DIR}/include/jaal/meta/target.hpp
                          -DBUILD_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/include/mayag/core/target.hpp
-                         -P ${CMAKE_CURRENT_SOURCE_DIR}/third_party/jaal/tests/lint/one_os.cmake)
+                         -P ${MAYAG_JAAL_DIR}/tests/lint/one_os.cmake)
         # The GPU knobs (MAYAG_BACKEND, ...) have one reader (backend/gpu_policy.hpp).
         add_test(NAME mayag_one_gpu_policy
                  COMMAND ${CMAKE_COMMAND} -DROOT=${CMAKE_CURRENT_SOURCE_DIR}/include/mayag
@@ -791,8 +796,8 @@ if(MAYAG_BUILD_TESTS)
         # ...and the build asks the headers, never if(WIN32 / APPLE / UNIX).
         add_test(NAME mayag_one_os_cmake
                  COMMAND ${CMAKE_COMMAND}
-                         "-DFILES=${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt;${CMAKE_CURRENT_SOURCE_DIR}/third_party/jaal/CMakeLists.txt;${CMAKE_CURRENT_SOURCE_DIR}/third_party/jaal/tests/CMakeLists.txt"
-                         -P ${CMAKE_CURRENT_SOURCE_DIR}/third_party/jaal/tests/lint/one_os_cmake.cmake)
+                         "-DFILES=${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt;${MAYAG_JAAL_DIR}/CMakeLists.txt;${MAYAG_JAAL_DIR}/tests/CMakeLists.txt"
+                         -P ${MAYAG_JAAL_DIR}/tests/lint/one_os_cmake.cmake)
         # Every text size is a tier of the type scale (style/type.hpp).
         add_test(NAME mayag_type_scale
                  COMMAND ${CMAKE_COMMAND} -DROOT=${CMAKE_CURRENT_SOURCE_DIR}
@@ -824,7 +829,7 @@ if(MAYAG_BUILD_TESTS)
             if(_refl_rc EQUAL 0)
                 add_test(NAME mayag_claims_audited
                          COMMAND ${MAYAG_REFLECT_CXX} -std=c++26 -freflection -fsyntax-only -DMAYAG_PLATFORM_HEADLESS
-                                 -I${CMAKE_CURRENT_SOURCE_DIR}/include -I${CMAKE_CURRENT_SOURCE_DIR}/third_party/jaal/include
+                                 -I${CMAKE_CURRENT_SOURCE_DIR}/include -I${MAYAG_JAAL_DIR}/include
                                  ${CMAKE_CURRENT_SOURCE_DIR}/tests/claims_audited.cpp)
                 set_tests_properties(mayag_claims_audited PROPERTIES LABELS "static")
             endif()
@@ -1087,6 +1092,8 @@ endif()
 # ─────────────────────────────────────────────────────────────────────────
 # Install
 # ─────────────────────────────────────────────────────────────────────────
+option(MAYAG_INSTALL "Install mayag (off when a project above vendors it)" ${PROJECT_IS_TOP_LEVEL})
+if(MAYAG_INSTALL)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
@@ -1114,6 +1121,7 @@ install(FILES
         "${CMAKE_CURRENT_BINARY_DIR}/mayagConfig.cmake"
         "${CMAKE_CURRENT_BINARY_DIR}/mayagConfigVersion.cmake"
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/mayag)
+endif()
 
 # ─────────────────────────────────────────────────────────────────────────
 set(MAYAG_ENABLED_BACKENDS "software")
