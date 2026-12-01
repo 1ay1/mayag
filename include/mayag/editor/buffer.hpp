@@ -143,6 +143,7 @@ class EditorState {
     bool                     soft_wrap = false;
     bool                     soft_tabs = true;
     bool                     auto_pairs = true;
+    bool                     auto_indent = true;   ///< Enter keeps the line's indent (and adds one after an opener)
     std::string              line_comment = "//";
     const Language*          language = &language_named("Plain Text");
     ScrollState              scroll{};
@@ -655,6 +656,7 @@ class EditorState {
     /// `{|}` onto three lines with the caret in the middle.
     void newline() {
         replace_each([&](const Selection& sel) -> Change {
+            if (!auto_indent) return Change{sel.range(), "\n", 1};   // a plain line break
             const int l = sel.start().line;
             const std::string ind = line(l).substr(0, static_cast<std::size_t>(std::min(indent_of(l), sel.start().col)));
             const char prev = char_before(sel.start());

@@ -102,6 +102,7 @@ struct TextEditorState {
     // completion: the words of the file and its language, ranked against the
     // word being typed; Tab / Enter takes one, Esc puts it away
     bool comp_open = false;
+    bool comp_auto = true;                        ///< opens as you type a word (off: only on demand)
     int  comp_sel = 0;
     std::vector<EditorCompletion> comp;           ///< ranked, best first
     std::vector<std::vector<std::uint16_t>> comp_hits;   ///< matched chars, per entry
@@ -124,6 +125,10 @@ struct TextEditorState {
     bool sym_open = false;
     TextEditState sym_q;
     int  sym_sel = 0;
+    // the command palette: every editor command by name, with its key
+    bool cmd_open = false;
+    TextEditState cmd_q;
+    int  cmd_sel = 0;
     // the file changed on disk while open
     bool disk_changed = false;
     /// The view clock of the first frame that drew a save in flight (< 0: none
@@ -167,6 +172,16 @@ struct TextEditorProps {
     bool        gutter_marks = true;      ///< the change marks (against TextEditorState::base) beside the line numbers
     bool        sticky = true;            ///< enclosing scopes pinned at the top
     bool        motion = true;            ///< the caret glides, jumps slide (off: everything snaps)
+    // what the code view draws (CodeViewOptions, passed through)
+    bool        line_numbers = true;
+    bool        relative_numbers = false; ///< distance from the caret's line (vim's)
+    bool        indent_guides = true;
+    bool        current_line = true;      ///< the caret's line, lit
+    bool        occurrences = true;       ///< the word at the caret, lit where else it appears
+    bool        show_whitespace = false;  ///< · for spaces, → for tabs
+    bool        rainbow = true;           ///< brackets coloured by depth
+    int         cursor_style = 0;         ///< 0 beam, 1 block, 2 underline
+    std::vector<int> rulers{};            ///< columns marked down the page (80, 120)
 };
 
 // ── the operations: pure functions of the state ─────────────────────────────
@@ -524,6 +539,89 @@ inline void disk_text(TextEditorState& s, std::string_view text) {
     refind(s);
 }
 
+// ── the command palette ──────────────────────────────────────────────────────
+// Every command the editor has, by name, with the key that does it: what you
+// can't remember you can still find (⌘⇧P / ctrl+shift+P, or F1).
+
+struct EditorCommand {
+    const char* name;
+    Key         key = Key::unknown;   ///< its chord (Key::unknown: none), shown beside it
+    Mods        mods{};
+    void (*run)(TextEditorState&);
+};
+
+/// The commands; `km` writes their chords the way that platform presses them.
+[[nodiscard]] inline const std::vector<EditorCommand>& editor_commands(Keymap km) {
+    const auto table = [](Keymap k) {
+        const Mods cmd = Mods::cmd(false, k), cmd_sh = Mods::cmd(true, k);
+        const Mods alt{.alt = true};
+        Mods cmd_alt = cmd; cmd_alt.alt = true;
+        return std::vector<EditorCommand>{
+            {"Save", Key::s, cmd, [](TextEditorState& s) { s.out.push_back({TextEditorAction::Kind::save, {}}); }},
+            {"Find", Key::f, cmd, [](TextEditorState& s) { open_find(s, false); }},
+            {"Find and replace", Key::h, Mods{.ctrl = true}, [](TextEditorState& s) { open_find(s, true); }},
+            {"Go to line", Key::g, Mods{.ctrl = true}, [](TextEditorState& s) { s.find_focused = false; s.goto_open = true; s.goto_q.set({}); }},
+            {"Go to symbol in file", Key::o, cmd_sh, [](TextEditorState& s) { open_symbols(s); }},
+            {"Undo", Key::z, cmd, [](TextEditorState& s) { s.ed.undo(); }},
+            {"Redo", Key::z, cmd_sh, [](TextEditorState& s) { s.ed.redo(); }},
+            {"Select all", Key::a, cmd, [](TextEditorState& s) { s.ed.select_all(); }},
+            {"Select line", Key::l, cmd, [](TextEditorState& s) { s.ed.select_line(); }},
+            {"Select next occurrence", Key::d, cmd, [](TextEditorState& s) { s.ed.select_next_occurrence(); }},
+            {"Select all occurrences", Key::l, cmd_sh, [](TextEditorState& s) { s.ed.select_all_occurrences(); }},
+            {"Expand selection", Key::unknown, {}, [](TextEditorState& s) { s.ed.expand_selection(); }},
+            {"Shrink selection", Key::unknown, {}, [](TextEditorState& s) { s.ed.shrink_selection(); }},
+            {"Add cursor above", Key::up, cmd_alt, [](TextEditorState& s) { s.ed.add_cursor_vertical(-1); }},
+            {"Add cursor below", Key::down, cmd_alt, [](TextEditorState& s) { s.ed.add_cursor_vertical(+1); }},
+            {"Toggle line comment", Key::slash, cmd, [](TextEditorState& s) { s.ed.toggle_comment(); }},
+            {"Duplicate lines", Key::d, cmd_sh, [](TextEditorState& s) { s.ed.duplicate_lines(); }},
+            {"Move lines up", Key::up, alt, [](TextEditorState& s) { s.ed.move_lines(-1); }},
+            {"Move lines down", Key::down, alt, [](TextEditorState& s) { s.ed.move_lines(+1); }},
+            {"Delete lines", Key::k, cmd_sh, [](TextEditorState& s) { s.ed.delete_lines(); }},
+            {"Join lines", Key::j, Mods{.ctrl = true}, [](TextEditorState& s) { s.ed.join_lines(); }},
+            {"Indent", Key::bracket_right, cmd, [](TextEditorState& s) { s.ed.indent(); }},
+            {"Outdent", Key::bracket_left, cmd, [](TextEditorState& s) { s.ed.outdent(); }},
+            {"Fold", Key::bracket_left, cmd_alt, [](TextEditorState& s) { s.ed.fold_at_cursor(); }},
+            {"Unfold", Key::bracket_right, cmd_alt, [](TextEditorState& s) { s.ed.unfold_at_cursor(); }},
+            {"Unfold all", Key::unknown, {}, [](TextEditorState& s) { s.ed.unfold_all(); }},
+            {"Toggle soft wrap", Key::z, alt, [](TextEditorState& s) { s.ed.soft_wrap = !s.ed.soft_wrap; s.caret_row = -1.0f; s.ed.reveal(); }},
+            {"Trigger completion", Key::space, Mods{.ctrl = true}, [](TextEditorState& s) { complete(s, true); }},
+            {"Indent with spaces", Key::unknown, {}, [](TextEditorState& s) { s.ed.soft_tabs = true; }},
+            {"Indent with tabs", Key::unknown, {}, [](TextEditorState& s) { s.ed.soft_tabs = false; }},
+            {"Tab size: 2", Key::unknown, {}, [](TextEditorState& s) { s.ed.tab_width = 2; }},
+            {"Tab size: 4", Key::unknown, {}, [](TextEditorState& s) { s.ed.tab_width = 4; }},
+            {"Tab size: 8", Key::unknown, {}, [](TextEditorState& s) { s.ed.tab_width = 8; }},
+            {"Detect indentation from content", Key::unknown, {}, [](TextEditorState& s) { detect_indent(s.ed); }},
+            {"Line endings: LF", Key::unknown, {}, [](TextEditorState& s) { s.crlf = false; }},
+            {"Line endings: CRLF", Key::unknown, {}, [](TextEditorState& s) { s.crlf = true; }},
+        };
+    };
+    static const std::vector<EditorCommand> mac = table(Keymap::mac), pc = table(Keymap::pc);
+    return km == Keymap::mac ? mac : pc;
+}
+
+/// The commands matching the query, ranked: (command index, hits).
+[[nodiscard]] inline std::vector<std::pair<int, FuzzyMatch>> commands_matching(const TextEditorState& s) {
+    std::vector<std::pair<int, FuzzyMatch>> out;
+    const auto& all = editor_commands(native_keymap());
+    for (std::size_t i = 0; i < all.size(); ++i)
+        if (auto m = fuzzy_match(s.cmd_q.text, all[i].name); m.ok) out.emplace_back(static_cast<int>(i), std::move(m));
+    if (!s.cmd_q.text.empty())
+        std::stable_sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.second.score > b.second.score; });
+    return out;
+}
+
+inline void open_commands(TextEditorState& s) {
+    s.cmd_open = true; s.cmd_q.set({}); s.cmd_sel = 0;
+    s.sym_open = s.find_focused = s.goto_open = s.comp_open = false;
+}
+
+inline void run_command(TextEditorState& s, int ranked_index) {
+    const auto r = commands_matching(s);
+    s.cmd_open = false;
+    if (ranked_index < 0 || ranked_index >= static_cast<int>(r.size())) return;
+    editor_commands(native_keymap())[static_cast<std::size_t>(r[static_cast<std::size_t>(ranked_index)].first)].run(s);
+}
+
 /// One key. Every key is the editor's: nothing it doesn't use reaches anyone.
 inline void key(TextEditorState& s, Key k, Mods md) {
     const bool cmd = md.primary(), sh = md.shift, alt = md.alt;
@@ -531,6 +629,14 @@ inline void key(TextEditorState& s, Key k, Mods md) {
     const bool paste_key = (cmd && !sh && !alt && k == Key::v) || (md.ctrl && sh && !alt && k == Key::v) || (sh && k == Key::insert);
     const bool goto_key  = md.ctrl && !md.super && !alt && !sh && k == Key::g;   // ctrl+G everywhere (⌘G is find next)
 
+    if (s.cmd_open) {   // the palette has the keyboard
+        const int n = static_cast<int>(commands_matching(s).size());
+        const auto in = picker_key(s.cmd_q, k, md, s.cmd_sel, n);
+        if (in.act == PickerIntent::Act::close) s.cmd_open = false;
+        else if (in.act == PickerIntent::Act::choose) run_command(s, in.index);
+        return;
+    }
+    if ((cmd && sh && !alt && k == Key::p) || (md.none() && k == Key::f1)) { open_commands(s); return; }
     if (s.sym_open) {   // go to symbol has the keyboard
         const int n = static_cast<int>(symbols_matching(s).size());
         const auto in = picker_key(s.sym_q, k, md, s.sym_sel, n);
@@ -614,6 +720,7 @@ inline void key(TextEditorState& s, Key k, Mods md) {
 
 /// Typed text (after the input method).
 inline void text(TextEditorState& s, std::string_view t) {
+    if (s.cmd_open) { s.cmd_q.insert(t); s.cmd_sel = 0; return; }
     if (s.sym_open) { s.sym_q.insert(t); s.sym_sel = 0; return; }
     if (s.goto_open) { for (char ch : t) if (ch >= '0' && ch <= '9') s.goto_q.insert(std::string(1, ch)); return; }
     if (s.find_open && s.find_focused) {
@@ -624,7 +731,7 @@ inline void text(TextEditorState& s, std::string_view t) {
     s.ed.insert_text(t);
     refind(s);
     // a word character keeps completing; anything else ends the word
-    if (!t.empty() && editor::detail::is_word(static_cast<unsigned char>(t.back()))) complete(s);
+    if (!t.empty() && editor::detail::is_word(static_cast<unsigned char>(t.back())) && s.comp_auto) complete(s);
     else s.comp_open = false;
 }
 
@@ -764,6 +871,15 @@ inline void jump_to(TextEditorState& s, editor::Range r) {
 /// its handlers can't see them): the symbol picker's rows, or a click outside
 /// it. Call from the app's on(Clicked) / on(Left) with the editor's id.
 [[nodiscard]] inline std::optional<TextEditorOp> text_editor_clicked(const TextEditorState& st, std::string_view id, std::uint64_t node) {
+    if (st.cmd_open) {
+        const std::string pid = std::string{id} + ".commands";
+        if (node == part_id(pid, part_menu)) return TextEditorOp{[](TextEditorState& s) { s.cmd_open = false; }};
+        const int n = static_cast<int>(text_editor_ops::commands_matching(st).size());
+        for (int k = 0; k < n; ++k)
+            if (node == part_id(pid, static_cast<std::size_t>(k)))
+                return TextEditorOp{[k](TextEditorState& s) { text_editor_ops::run_command(s, k); }};
+        return std::nullopt;
+    }
     if (!st.sym_open) return std::nullopt;
     const std::string sid = std::string{id} + ".symbols";
     if (node == part_id(sid, part_menu)) return TextEditorOp{[](TextEditorState& s) { s.sym_open = false; }};
@@ -893,7 +1009,15 @@ template <ControlContext C, class On>
     o.find_current = st.match_i;
     o.family = p.family;
     o.ligatures = p.ligatures;
-    o.rulers = {};
+    o.rulers = p.rulers;
+    o.line_numbers = p.line_numbers;
+    o.relative_numbers = p.relative_numbers;
+    o.indent_guides = p.indent_guides;
+    o.current_line = p.current_line;
+    o.occurrences = p.occurrences;
+    o.show_whitespace = p.show_whitespace;
+    o.rainbow = p.rainbow;
+    o.cursor_style = p.cursor_style;
     o.minimap = p.minimap;
     o.sticky = p.sticky;
     if (st.base && p.gutter_marks) {   // the change marks, recomputed only when the text or its base moved
@@ -1039,6 +1163,24 @@ template <ControlContext C, class On>
                            .empty_text = syms.empty() ? "No symbols found in this file" : "No matches",
                            .footer = {{"\u23CE", "go"}, {"\u2191\u2193", "choose"}, {"esc", "close"}},
                            .noun = "symbols"});
+    }
+
+    // ── the command palette: every command by name, its key beside it ─────
+    if (st.cmd_open) {
+        const auto ranked = text_editor_ops::commands_matching(st);
+        const auto& all = text_editor_ops::editor_commands(p.keymap);
+        std::vector<PickerItem> items;
+        Ranked rk;
+        for (const auto& [i, m] : ranked) {
+            const auto& ec = all[static_cast<std::size_t>(i)];
+            rk.order.push_back(static_cast<int>(items.size()));
+            items.push_back({.label = ec.name, .hint = ec.key == Key::unknown ? std::string{} : chord_text({ec.key, ec.mods})});
+            rk.matches.push_back(m);
+        }
+        picker(c, base + ".commands", st.cmd_q, items, rk, st.cmd_sel,
+               PickerStyle{.placeholder = "Run a command", .prefix = ">", .width = 560.0f, .empty_text = "No matching command",
+                           .footer = {{"\u23CE", "run"}, {"\u2191\u2193", "choose"}, {"esc", "close"}},
+                           .noun = "commands"});
     }
 
     // ── the file changed on disk ───────────────────────────────────────────
