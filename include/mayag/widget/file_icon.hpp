@@ -55,8 +55,14 @@ struct FileKind { const char* mark; std::uint32_t colour; const char* nerd = "\u
     const auto col = rgb8(static_cast<std::uint8_t>(k.colour >> 16), static_cast<std::uint8_t>(k.colour >> 8),
                           static_cast<std::uint8_t>(k.colour));
     const bool nerd = t.icons == IconSet::nerd;
-    // A devicon is a full-size glyph; a letter mark is set small and bold.
-    return h(text_owned(nerd ? k.nerd : k.mark) | glyph_size(nerd ? s * 1.05f : s * 0.78f)
+    // A devicon is a full-size glyph; a letter mark is set small and bold. A
+    // two-glyph mark ("C+", "M\u2193") is set smaller still: the box is
+    // 1.35 em, and a symbol from a fallback font can run 1.85 em wide at
+    // full mark size (DejaVu's arrow beside a bold M).
+    std::size_t glyphs = 0;
+    for (const char* p = k.mark; *p; ++p) glyphs += (static_cast<unsigned char>(*p) & 0xC0) != 0x80;
+    const float mark = glyphs > 1 ? 0.68f : 0.78f;
+    return h(text_owned(nerd ? k.nerd : k.mark) | glyph_size(nerd ? s * 1.05f : s * mark)
              | weight(nerd ? FontWeight::regular : FontWeight::bold) | fg(col))
          | size(s * 1.35f, s * 1.35f) | center;
 }
