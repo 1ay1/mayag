@@ -1366,6 +1366,35 @@ void test_tiled_damage() {
         }
         check(ok, "encoding only the damaged tiles gives the full encode");
     }
+    // The window itself resized (its edge dragged): the framebuffer resizes
+    // in place, tiles whose content and extent didn't change are kept, and
+    // every frame (pixels and the incrementally encoded copy) matches a
+    // fresh render at that size.
+    {
+        backend::Framebuffer fb{W - 40, H - 30};
+        std::vector<std::uint8_t> px;
+        bool same = true;
+        int kept_tiles = 0, frames = 0;
+        for (int f = 0; f < 8; ++f) {
+            const int w = W + (f % 4) * 37 - 40, h = H + (f % 3) * 23 - 30;
+            if (f > 0) {
+                backend::Framebuffer::resize_encoded(px, fb.width(), fb.height(), w, h);
+                fb.resize(w, h, backend::tile_size);
+            }
+            DrawList dl;
+            dl.fill_rect(Rect{Vec2{0.0f, 0.0f}, Vec2{static_cast<float>(w), static_cast<float>(h)}}, rgb<0x1E1E2E>);
+            dl.fill_rect(Rect{Vec2{8.0f, 8.0f}, Vec2{70.0f, 120.0f}}, rgb<0x313244>, Corners{6.0f});   // fixed to the top left
+            dl.fill_rect(Rect{Vec2{static_cast<float>(w) - 50.0f, static_cast<float>(h) - 30.0f}, Vec2{40.0f, 20.0f}}, rgb<0xF38BA8>);   // pinned to the corner
+            const auto st = backend::Tiled::render(dl, fb, nullptr, &backend::shared_pool(), rgb<0x000000>);
+            backend::Tiled::encode_damaged(fb, px, &backend::shared_pool());
+            if (f > 0) { kept_tiles += st.tiles_reused; ++frames; }
+            backend::Framebuffer fresh{w, h};
+            backend::Tiled::render(dl, fresh, nullptr, &backend::shared_pool(), rgb<0x000000>);
+            if (fb.to_rgba8() != fresh.to_rgba8() || px != fresh.to_rgba8()) { same = false; std::printf("    window resize frame %d differs\n", f); }
+        }
+        check(same, "a resized window: every frame matches a fresh render");
+        check(kept_tiles >= frames, "a resized window: tiles that didn't change are kept (was 0)");
+    }
 }
 
 /// DrawList::quad (the cursor trail's shape): a slanted 4-gon fills its

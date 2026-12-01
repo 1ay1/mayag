@@ -82,7 +82,7 @@ class Headless {
         const int w = static_cast<int>(size_.x * dpi_);
         const int h = static_cast<int>(size_.y * dpi_);
         if (fb_.width() != w || fb_.height() != h) {
-            fb_ = backend::Framebuffer{w, h};
+            fb_.resize(w, h, backend::tile_size);
         }
         const auto st = backend::Tiled::render(dl, fb_, sampler_, &backend::shared_pool(), clear);
         tiles_total_ += static_cast<std::uint64_t>(st.tiles);

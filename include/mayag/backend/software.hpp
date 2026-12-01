@@ -146,6 +146,51 @@ class Framebuffer {
         tiles_.valid = false;
     }
 
+    /// Change size in place, keeping what can still be reused: pixels stay
+    /// at their coordinates, and a tile of `tile` px that exists at both
+    /// sizes with the same extent keeps its damage key, so the next tiled
+    /// render re-shades only what moved or was exposed. A window dragged
+    /// larger or smaller then repaints its edges, not every pixel.
+    void resize(int w, int h, int tile) {
+        if (w == width_ && h == height_) return;
+        std::vector<Vec4> px(static_cast<std::size_t>(w) * h);
+        const int cw = std::min(w, width_), ch = std::min(h, height_);
+        for (int y = 0; y < ch; ++y)
+            std::copy_n(pixels_.begin() + static_cast<std::ptrdiff_t>(y) * width_, cw,
+                        px.begin() + static_cast<std::ptrdiff_t>(y) * w);
+        TileMemory& m = tiles_;
+        const int ntx = (w + tile - 1) / tile, nty = (h + tile - 1) / tile;
+        std::vector<std::uint64_t> keys(static_cast<std::size_t>(ntx) * nty, 0);
+        if (tile > 0 && m.keys.size() == static_cast<std::size_t>(m.tiles_x) * m.tiles_y) {
+            const auto extent = [tile](int i, int size) { return std::min(tile, size - i * tile); };
+            for (int ty = 0; ty < std::min(nty, m.tiles_y); ++ty)
+                for (int tx = 0; tx < std::min(ntx, m.tiles_x); ++tx)
+                    if (extent(tx, w) == extent(tx, width_) && extent(ty, h) == extent(ty, height_))
+                        keys[static_cast<std::size_t>(ty) * ntx + tx] = m.keys[static_cast<std::size_t>(ty) * m.tiles_x + tx];
+        }
+        m.keys = std::move(keys);
+        m.tiles_x = ntx;
+        m.tiles_y = nty;
+        m.dirty.assign(m.keys.size(), 1);
+        m.valid = false;
+        pixels_ = std::move(px);
+        width_ = w;
+        height_ = h;
+    }
+
+    /// The same move for an encoded RGBA8 copy of these pixels (a window's
+    /// upload buffer), so encode_damaged can stay incremental across it.
+    static void resize_encoded(std::vector<std::uint8_t>& px, int ow, int oh, int w, int h) {
+        std::vector<std::uint8_t> out(static_cast<std::size_t>(w) * h * 4, 0);
+        if (px.size() == static_cast<std::size_t>(ow) * oh * 4) {
+            const int cw = std::min(w, ow), ch = std::min(h, oh);
+            for (int y = 0; y < ch; ++y)
+                std::copy_n(px.begin() + static_cast<std::ptrdiff_t>(y) * ow * 4, cw * 4,
+                            out.begin() + static_cast<std::ptrdiff_t>(y) * w * 4);
+        }
+        px = std::move(out);
+    }
+
     [[nodiscard]] Vec4& at(int x, int y) noexcept {
         return pixels_[static_cast<std::size_t>(y) * width_ + x];
     }

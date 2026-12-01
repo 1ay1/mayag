@@ -232,7 +232,6 @@ class Tiled {
             const float cc[4] = {l.c0, l.c1, l.c2, l.a};
             tile_hash::bytes(frame_seed, cc, sizeof cc);
             frame_seed = tile_hash::mix(frame_seed, sver);
-            frame_seed = tile_hash::mix(frame_seed, static_cast<std::uint64_t>(fb.width()) << 32 | static_cast<std::uint32_t>(fb.height()));
         }
         std::vector<int> reused(static_cast<std::size_t>(n_tiles), 0);
 
@@ -266,13 +265,18 @@ class Tiled {
             // whatever its size. Without this, a pane's background whose
             // width changes every frame (a divider being dragged) dirtied
             // every tile it touched, though their pixels never changed.
-            std::uint64_t key = tile_hash::mix(frame_seed, index);
+            // Keyed by where the tile is and how big, not by its index or the
+            // framebuffer's size: a tile that is the same after a resize
+            // (Framebuffer::resize carries its key over) is reused.
+            std::uint64_t key = tile_hash::mix(frame_seed, static_cast<std::uint64_t>(tx) << 48 | static_cast<std::uint64_t>(ty) << 32 |
+                                                           static_cast<std::uint64_t>(tile.size.x) << 16 | static_cast<std::uint64_t>(tile.size.y));
             for (std::size_t k = start; k < list.size(); ++k) {
                 const std::uint32_t gi = list[k];
                 const Batch& batch = dl.batches()[owner[gi]];
                 const Rect scissor = clamp_scissor(batch.clip, fb).intersect(tile);
                 if (scissor.empty()) continue;
                 const Instance& inst = dl.instances()[gi];
+                if (empty_over(inst, scissor, batch)) continue;   // paints nothing here
                 if (flat_over(inst, scissor, batch)) {
                     const float c[5] = {inst.color.x, inst.color.y, inst.color.z, inst.color.w, -1.0f};
                     tile_hash::bytes(key, c, sizeof c);
@@ -469,6 +473,21 @@ class Tiled {
         const Rect shape{inst.rect.x, inst.rect.y, inst.rect.z, inst.rect.w};
         const float r = num::max(num::max(inst.radii.x, inst.radii.y), num::max(inst.radii.z, inst.radii.w));
         // past the corners, the border band and the edge's softness, it's the fill colour alone
+        const float edge = r + num::max(inst.params.x, 0.0f) + num::max(inst.params.y, 0.0f) + 1.0f;
+        return contains_rect(shape.inset(edge), area);
+    }
+
+    /// Does a plain stroke paint nothing at all over `area`? Deep inside its
+    /// ring (past the corners, the stroke width and the edge's softness) its
+    /// coverage is zero, so a tile there doesn't depend on it -- not on its
+    /// size, not on its colour. An outline around a pane being resized
+    /// would otherwise dirty every tile of the pane.
+    [[nodiscard]] static bool empty_over(const Instance& inst, const Rect& area, const Batch& batch) {
+        if (static_cast<ShapeKind>(inst.kind) != ShapeKind::rounded_box) return false;
+        if (batch.texture != 0) return false;
+        if (inst.flags != instance_flags::stroke_only) return false;   // dashed / gradient / inset: geometry
+        const Rect shape{inst.rect.x, inst.rect.y, inst.rect.z, inst.rect.w};
+        const float r = num::max(num::max(inst.radii.x, inst.radii.y), num::max(inst.radii.z, inst.radii.w));
         const float edge = r + num::max(inst.params.x, 0.0f) + num::max(inst.params.y, 0.0f) + 1.0f;
         return contains_rect(shape.inset(edge), area);
     }

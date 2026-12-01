@@ -582,8 +582,10 @@ class MacWindow {
 #endif
 
         if (fb_.width() != w || fb_.height() != h) {
-            fb_ = backend::Framebuffer{w, h};
-            pixels_.assign(static_cast<std::size_t>(w) * h * 4, 0);
+            // Pixels and damage keys survive the resize: a live window drag
+            // re-shades the edges that moved, not the whole window.
+            backend::Framebuffer::resize_encoded(pixels_, fb_.width(), fb_.height(), w, h);
+            fb_.resize(w, h, backend::tile_size);
             release_context();
             blitted_ = false;
         }
