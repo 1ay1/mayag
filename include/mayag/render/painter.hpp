@@ -286,8 +286,22 @@ inline void paint_node(const Node& node, DrawList& dl, const PaintOptions& opts,
     const bool clipping = st.clip && !node.children().empty();
     if (clipping) dl.push_clip(frame);
 
+    // A scroll viewport's content lands on whole device pixels. Trackpads
+    // scroll by fractional pixels; painting at the fractional offset would
+    // put every glyph at a new sub-pixel phase each frame, so nothing below
+    // a scroll view could replay from the paint cache (and text would
+    // shimmer as its antialiasing shifted). The content moves by the
+    // offset rounded to the device grid; the residue (< 1 device px) is
+    // carried in the offset itself, so motion stays exact over time.
+    Frame2 kid_xf = xf;
+    if (const ScrollState* sc = st.layout.scroll; sc != nullptr && opts.dpi_scale > 0.0f) {
+        const float dx = sc->offset.x * opts.dpi_scale * xf.sx, dy = sc->offset.y * opts.dpi_scale * xf.sy;
+        kid_xf.tx += dx - std::round(dx);
+        kid_xf.ty += dy - std::round(dy);
+    }
+
     for (const auto& kid : node.children()) {
-        paint_node(kid, dl, opts, alpha, xf);
+        paint_node(kid, dl, opts, alpha, kid_xf);
     }
 
     if (clipping) dl.pop_clip();
