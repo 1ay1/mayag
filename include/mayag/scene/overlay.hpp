@@ -39,6 +39,7 @@ enum class Placement : std::uint8_t {
     centered,      ///< modal: centred in the viewport, anchor ignored
     cursor,        ///< context menu: at the pointer
     over_start,    ///< ON the anchor, top-left aligned: a truncated row shown whole, in place
+    over_end,      ///< ON the anchor, top-right aligned: a find bar over an editor's corner
 };
 
 /// How an overlay interacts with input.
@@ -162,6 +163,7 @@ namespace overlay {
         case Placement::left_start:  pos = {anchor.left() - size.x - gap, anchor.top()}; break;
         case Placement::cursor:      pos = cursor; break;
         case Placement::over_start:  pos = anchor.origin; break;
+        case Placement::over_end:    pos = {anchor.right() - size.x - gap, anchor.top() + gap}; break;
         case Placement::centered:
             pos = {(viewport.x - size.x) * 0.5f, (viewport.y - size.y) * 0.5f};
             break;
