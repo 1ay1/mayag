@@ -4,9 +4,9 @@
 //   ┌────────────────────────────────── ⟳ × ┐
 //   │ ⌂ hand                                 │
 //   │   ~ / src / hand                       │   crumbs: click one to go there
-//   │ ⌖ follows the shell    ⇅ name ⌕ ⇡ >_ ◉ │
-//   │ ▸ build                                │
-//   │ ▸ src                           ●      │   git: something inside changed
+//   │                         ⇅ name ⌕ ⇡ >_ ◉ │
+//   │ ▾ src                           ●      │   git: something inside changed
+//   │   ▸ app                     >_        │   >_ : the terminal is in this folder
 //   │   CMakeLists.txt        M   2h  3.1 KB │
 //   │   ▔▔▔▔▔▔▔▔▔▔                           │   size: its share of the folder
 //   │   README.md                 5d  8.5 KB │
@@ -15,8 +15,9 @@
 //   │ ⏎ open  / filter  s sort  ⇥ cd         │
 //   └────────────────────────────────────────┘
 //
-// A terminal's directory as a list: it follows the shell's cwd (OSC 7) until
-// you browse elsewhere, opens folders in place, hands a path to the shell
+// A terminal's workspace as a tree: rooted where the shell began, it opens
+// folders in place and marks the one the shell is in now (OSC 7) -- a cd
+// reveals it, never re-roots. It hands a path to the shell
 // (cd there, or paste it at the prompt), and for a remote machine moves
 // files over SFTP. `/` narrows the list as you type (fuzzy, matches lit);
 // `s` cycles the order. Entries may carry git status, an age, and a `fresh`
@@ -78,7 +79,7 @@ struct FilePaneAction {
         cd,          ///< type `cd <path>` into the shell
         paste,       ///< type the path at the prompt
         download, upload, reveal, copy_path,
-        follow,      ///< back to the shell's directory, and stay with it
+        follow,      ///< show where the shell is: reveal its folder in the tree
         close,
         // where you have been
         back, forward,
@@ -187,8 +188,13 @@ struct FilePaneProps {
     std::string home;            ///< shown as ~ in the crumbs ("" = none)
     std::vector<FileEntry> entries;
     bool        loading = false;
-    bool        following = true;   ///< the folder is the shell's
+    /// The shell's folder: its row (wherever it is in the tree) carries a >_
+    /// mark, so you always see where the terminal is. "" = unknown.
+    std::string shell_dir;
     std::string error, busy, note;  ///< note: a hint when the shell's directory is unknown
+    /// Waiting on something the person does elsewhere (typing a password in the
+    /// terminal): its line. Shown calmly, not as an error, and it clears itself.
+    std::string waiting;
     char        sep = '/';
     float       width = 300.0f;
     bool        left = false;       ///< docked on the window's left: its edge and grip face right
@@ -1128,7 +1134,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
                 | pad(0, p.window_controls ? 0.0f : 6.0f, 0, 6.0f) | bg(band_bg)
                 | inner_shadow(0.0f, band_line, {0.0f, -1.0f}) | clip | id_of_raw(node_id(base + ".titlebar"));
 
-    // ── toolbar: follow, sort, filter, fold, cd, dotfiles, transfer ───────
+    // ── toolbar: sort, filter, fold, cd, dotfiles, transfer ───────
     // (the filter field takes its place at exactly its height: the list never jumps)
     Node toolbar;
     if (st.filtering || !st.filter.empty()) {
@@ -1150,33 +1156,14 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
     } else {
         std::vector<Node> tools;
         // What fits decides what shows: the five actions are icons (26 px
-        // each), and the follow and sort chips drop their words, follow's
-        // first, when the pane is too narrow for them -- measured, so nothing
-        // ever spills out over the terminal. Their tooltips still say it all.
-        const std::string follow_word = p.following ? "follows the shell" : "follow the shell";
+        // each), and the sort chip drops its word when the pane is too narrow
+        // for it -- measured, so nothing ever spills out over the terminal.
         const std::string sort_word = file_sort_names[static_cast<int>(st.sort) & 3];
         // the way it runs: name A→Z, newest, biggest first; S (or a second click) turns it
         const char* arrow = st.reverse ? "\u2191" : "\u2193";
-        const float chip_pad = 7.0f * 2.0f + 11.0f + 5.0f;   // padding, icon, gap
-        const float follow_full = chip_pad + detail::text_advance(c, follow_word, ui2);
         const float sort_full = 6.0f * 2.0f + 11.0f + 4.0f + detail::text_advance(c, sort_word, ui2);
         const float icons = (st.expanded.empty() ? 4.0f : 5.0f) * 26.0f, room = p.width - 14.0f - 8.0f;   // pads, the spacer's gap
-        const bool sort_words = icons + 26.0f + sort_full + 26.0f <= room;
-        const bool follow_words = sort_words && icons + follow_full + sort_full + 4.0f <= room;
-        {
-            const auto fid = node_id(base + ".follow");
-            const bool hov = c.hovered(fid);
-            std::vector<Node> bits;
-            bits.push_back(node(icon_node(Icon::link, follow_words ? 11.0f : 13.0f, p.following ? t.accent : hov ? ink : muted)).build());
-            if (follow_words)
-                bits.push_back((text_owned(follow_word) | font(ui2) | fg(p.following ? t.accent : hov ? ink : t.text_secondary)).build());
-            tools.push_back((h_list(std::move(bits), 5.0f) | align(Align::center) | height(follow_words ? 22.0f : 24.0f)
-                             | pad(0, follow_words ? 7.0f : 5.5f)
-                             | radius(t.rounded(5.0f))
-                             | bg(p.following ? t.accent.fade(0.1f) : hov ? mix(paper, ink, 0.07f) : paper.fade(0.0f))
-                             | pointer_cursor | tooltip(p.following ? "Follows the shell: the list moves with its cd" : "Follow the shell's directory again (f)")
-                             | id_of_raw(fid) | on_click([op, f = emit(A::Kind::follow, {})] { return op(f); })).build());
-        }
+        const bool sort_words = icons + 26.0f + sort_full <= room;
         tools.push_back(spacer().build());
         {
             const auto sid = node_id(base + ".sort");
@@ -1235,7 +1222,9 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
                   when(!btns.empty(), h_list(std::move(btns), 6.0f) | wrap | margin(4, 0, 0, 0)))
                 | gap(6.0f) | pad(14.0f, 12.0f) | width(pct(100))).build();
     };
-    if (!p.error.empty())
+    if (!p.waiting.empty())
+        rows.push_back(note_row(Icon::key, t.accent, "Waiting for the login", p.waiting));
+    else if (!p.error.empty())
         rows.push_back(note_row(Icon::circle_alert, t.danger, "Could not list this folder", p.error,
                                 {{"Try again", "F5", emit(A::Kind::list, p.path)},
                                  {"Up a folder", "\u232B", emit(A::Kind::list, d::parent(p.path))}}));
@@ -1337,6 +1326,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         const bool in_editor = !e.dir && std::find(p.open_files.begin(), p.open_files.end(), full) != p.open_files.end();
         const bool unsaved = in_editor && std::find(p.dirty_files.begin(), p.dirty_files.end(), full) != p.dirty_files.end();
         const bool front = !e.dir && !p.active_file.empty() && full == p.active_file;
+        const bool shell_here = e.dir && !p.shell_dir.empty() && full == p.shell_dir;   // the terminal is in this folder
         Color<Srgb> name_col = e.dir ? ink : t.text_secondary;
         if (p.git && e.git) name_col = mix(name_col, git_col(e.git), e.git == '?' ? 0.4f : 0.55f);
         const Icon ic = e.dir ? (r.open ? Icon::folder_open : Icon::folder) : e.link ? Icon::link : kind == d::Kind::code ? Icon::file_code : Icon::file;
@@ -1346,7 +1336,7 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         const std::string size_full = e.dir ? std::string{} : d::human(e.size);
         const std::string git_s = p.git && e.git && !e.dir ? std::string(1, e.git == '?' ? 'U' : e.git == 'U' ? '!' : e.git) : std::string{};
         const float git_w = p.git && e.git ? (e.dir ? 5.0f : detail::text_advance(c, git_s, nf2, p.family)) + 7.0f : 0.0f;
-        const float dot_w = in_editor ? 6.0f + 7.0f : 0.0f;
+        const float dot_w = (in_editor ? 6.0f + 7.0f : 0.0f) + (shell_here ? 14.0f + 7.0f : 0.0f);
         const float age_w = age_full.empty() ? 0.0f : detail::text_advance(c, age_full, nf2, p.family) + 7.0f;
         const float size_w = size_full.empty() ? 0.0f : detail::text_advance(c, size_full, nf2, p.family) + 7.0f;
         // the tree's chevron: a lane every row keeps once any folder is open, so names line up
@@ -1402,6 +1392,9 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
                 cells.push_back((box() | size(6.0f, 6.0f) | radius(3.0f) | bg(unsaved ? t.accent : paper.fade(0.0f))
                                  | border(1.2f, front || unsaved ? t.accent : mix(t.accent, faint, 0.35f))
                                  | tooltip(unsaved ? "open, unsaved" : "open in a tab")).build());
+            if (shell_here)   // the terminal's folder: you are here
+                cells.push_back((h(node(icon_node(Icon::terminal, 12.0f, t.accent))) | size(14.0f, rh) | center
+                                 | tooltip("The terminal is here")).build());
             if (p.git && e.git) {
                 const auto gc = git_col(e.git);
                 if (e.dir) cells.push_back((box() | size(5.0f, 5.0f) | radius(2.5f) | bg(gc)).build());
