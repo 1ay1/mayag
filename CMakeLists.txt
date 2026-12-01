@@ -1097,7 +1097,7 @@ if(MAYAG_INSTALL)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-install(TARGETS mayag jaal EXPORT mayagTargets FILE_SET HEADERS)
+install(TARGETS mayag jaal jaal_target EXPORT mayagTargets FILE_SET HEADERS)   # jaal ships with the mayag built on it
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(EXPORT mayagTargets
         FILE mayagTargets.cmake

@@ -1286,6 +1286,30 @@ void test_tiled_damage() {
     }
     check(all_same, "a reused framebuffer matches a fresh render, every frame");
     check(reused_total > 0, "unchanged tiles are actually reused");
+    // A pane being resized (a divider dragged): its background's width changes
+    // every frame, but tiles wholly inside it paint the same flat colour, so
+    // they're kept; and every frame still matches a fresh render, including
+    // a rounded, bordered and a translucent panel beside it.
+    {
+        backend::Framebuffer fb{W, H};
+        bool same = true;
+        int kept_tiles = 0, frames = 0;
+        for (int f = 0; f < 10; ++f) {
+            DrawList dl;
+            const float split = 120.0f + static_cast<float>(f) * 3.0f;
+            dl.fill_rect(Rect{Vec2{0.0f, 0.0f}, Vec2{split, 200.0f}}, rgb<0x1E1E2E>);
+            dl.fill_rect(Rect{Vec2{split + 2.0f, 0.0f}, Vec2{300.0f - split - 2.0f, 200.0f}}, rgb<0x181825>, Corners{6.0f});
+            dl.fill_rect(Rect{Vec2{split + 20.0f, 30.0f}, Vec2{60.0f, 40.0f}}, rgba<0xFFFFFF40>);
+            dl.stroke_rect(Rect{Vec2{10.0f, 10.0f}, Vec2{split - 20.0f, 60.0f}}, 2.0f, rgb<0x89B4FA>);
+            const auto st = backend::Tiled::render(dl, fb, nullptr, &backend::shared_pool(), rgb<0x000000>);
+            if (f > 0) { kept_tiles += st.tiles_reused; ++frames; }
+            backend::Framebuffer fresh{W, H};
+            backend::Tiled::render(dl, fresh, nullptr, &backend::shared_pool(), rgb<0x000000>);
+            if (fb.to_rgba8() != fresh.to_rgba8()) { same = false; std::printf("    resize frame %d differs\n", f); }
+        }
+        check(same, "a resizing pane: every frame matches a fresh render");
+        check(kept_tiles >= frames, "a resizing pane: tiles inside its background are kept (was 0)");
+    }
     // encode_damaged keeps an encoded buffer equal to a full encode
     {
         backend::Framebuffer fb{W, H};

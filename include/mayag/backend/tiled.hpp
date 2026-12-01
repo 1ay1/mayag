@@ -259,13 +259,26 @@ class Tiled {
             if (start > 0) culled[index] = static_cast<long>(start);
 
             // what decides this tile's pixels, and is it what it was?
+            //
+            // Each instance is keyed by what it paints INSIDE this tile, not
+            // by its whole geometry: a fill that covers the tile (past its
+            // corners and antialiased edge) paints one flat colour here,
+            // whatever its size. Without this, a pane's background whose
+            // width changes every frame (a divider being dragged) dirtied
+            // every tile it touched, though their pixels never changed.
             std::uint64_t key = tile_hash::mix(frame_seed, index);
             for (std::size_t k = start; k < list.size(); ++k) {
                 const std::uint32_t gi = list[k];
                 const Batch& batch = dl.batches()[owner[gi]];
                 const Rect scissor = clamp_scissor(batch.clip, fb).intersect(tile);
                 if (scissor.empty()) continue;
-                tile_hash::bytes(key, &dl.instances()[gi], sizeof(Instance));
+                const Instance& inst = dl.instances()[gi];
+                if (flat_over(inst, scissor, batch)) {
+                    const float c[5] = {inst.color.x, inst.color.y, inst.color.z, inst.color.w, -1.0f};
+                    tile_hash::bytes(key, c, sizeof c);
+                } else {
+                    tile_hash::bytes(key, &inst, sizeof(Instance));
+                }
                 const float sc[4] = {scissor.origin.x, scissor.origin.y, scissor.size.x, scissor.size.y};
                 tile_hash::bytes(key, sc, sizeof sc);
                 key = tile_hash::mix(key, (static_cast<std::uint64_t>(batch.texture) << 8) | static_cast<std::uint64_t>(batch.blend));
@@ -443,6 +456,21 @@ class Tiled {
     [[nodiscard]] static Rect instance_bounds(const Instance& inst) {
         const Rect shape{inst.rect.x, inst.rect.y, inst.rect.z, inst.rect.w};
         return shape.expand(kernel::quad_pad(inst.kind, inst.flags, inst.params.x));
+    }
+
+    /// Does `inst` paint one flat colour over all of `area` (a tile's part
+    /// under the scissor)? A plain filled box whose interior -- inside its
+    /// corner radii and its one-pixel antialiased edge -- contains `area`.
+    /// Its pixels there depend only on its colour and blend, not its size.
+    [[nodiscard]] static bool flat_over(const Instance& inst, const Rect& area, const Batch& batch) {
+        if (static_cast<ShapeKind>(inst.kind) != ShapeKind::rounded_box) return false;
+        if (batch.texture != 0) return false;
+        if (inst.flags != instance_flags::none) return false;   // anything but a plain fill: keyed by its geometry
+        const Rect shape{inst.rect.x, inst.rect.y, inst.rect.z, inst.rect.w};
+        const float r = num::max(num::max(inst.radii.x, inst.radii.y), num::max(inst.radii.z, inst.radii.w));
+        // past the corners, the border band and the edge's softness, it's the fill colour alone
+        const float edge = r + num::max(inst.params.x, 0.0f) + num::max(inst.params.y, 0.0f) + 1.0f;
+        return contains_rect(shape.inset(edge), area);
     }
 
     /// True when this instance paints the ENTIRE tile at full opacity, so
