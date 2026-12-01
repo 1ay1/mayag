@@ -1216,16 +1216,18 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
             const bool words = room - icons - 26.0f - sort_full >= 80.0f;
             const Color<Srgb> col = p.following ? t.accent : hov ? ink : muted;
             std::vector<Node> bits;
-            bits.push_back(node(icon_node(Icon::link, 11.0f, col)).build());
-            if (words) bits.push_back((text_owned(p.following ? "following" : "follow") | font(ui2) | fg(col)).build());
+            // the list follows the shell (it goes where the shell goes); the tree tracks it
+            // (its root stays: the shell's folder is kept in view inside it)
+            bits.push_back(node(icon_node(Icon::link, 11.0f, col)).build());   // linked to the shell: one icon, the word says how
+            if (words) bits.push_back((text_owned(p.tree ? (p.following ? "tracking" : "track") : (p.following ? "following" : "follow")) | font(ui2) | fg(col)).build());
             tools.push_back((h_list(std::move(bits), 4.0f) | align(Align::center) | height(20.0f) | pad(0, words ? 6.0f : 5.0f)
                              | radius(t.rounded(4.0f))
                              | bg(p.following ? t.accent.fade(0.12f) : hov ? mix(paper, ink, 0.08f) : paper.fade(0.0f))
                              | when(!p.following, border(1.0f, mix(paper, ink, 0.12f)))
                              | pointer_cursor
-                             | tooltip(p.following ? (p.tree ? "Follows the shell: each cd opens the tree down to its folder (move around to stop)"
+                             | tooltip(p.following ? (p.tree ? "Tracking the shell: each cd opens the tree down to its folder and keeps it in view (move around to stop)"
                                                              : "Follows the shell: the list moves with its cd (browse away to stop)")
-                                                   : (p.tree ? "Follow the shell again: open the tree down to its folder, and keep doing it (f)"
+                                                   : (p.tree ? "Track the shell again: open the tree down to its folder and keep it in view (f)"
                                                              : "Follow the shell again: back to its folder, and move with its cd (f)"))
                              | id_of_raw(fid) | on_click([op, f = emit(A::Kind::follow, {})] { return op(f); })).build());
         }
