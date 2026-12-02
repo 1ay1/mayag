@@ -265,8 +265,9 @@ class Rasterizer {
     }
 
     /// Resolve accumulated area into a coverage bitmap using the NON-ZERO
-    /// winding rule (what TrueType and CFF both specify).
-    [[nodiscard]] Bitmap resolve() const {
+    /// winding rule (what TrueType and CFF both specify), or with `even_odd`
+    /// the EVEN-ODD rule (SVG and PostScript's eofill): winding folded mod 2.
+    [[nodiscard]] Bitmap resolve(bool even_odd = false) const {
         Bitmap bmp{w_, h_};
         for (int y = 0; y < h_; ++y) {
             const float* row = &acc_[static_cast<std::size_t>(y) * (w_ + 1)];
@@ -275,7 +276,13 @@ class Rasterizer {
                 running += row[x];
                 // |winding| clamped to 1 is the non-zero rule; overlapping
                 // contours of the same direction do not double-darken.
-                const float cov = num::saturate(std::fabs(running));
+                float cov;
+                if (even_odd) {
+                    const float f = std::fmod(std::fabs(running), 2.0f);
+                    cov = f > 1.0f ? 2.0f - f : f;
+                } else {
+                    cov = num::saturate(std::fabs(running));
+                }
                 bmp.pixels[static_cast<std::size_t>(y) * w_ + x] =
                     static_cast<std::uint8_t>(cov * 255.0f + 0.5f);
             }

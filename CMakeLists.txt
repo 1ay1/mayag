@@ -678,6 +678,12 @@ if(MAYAG_BUILD_TESTS)
     target_compile_options(mayag_png_tests PRIVATE ${MAYAG_WARNINGS})
     add_test(NAME mayag_png_tests COMMAND mayag_png_tests)
 
+    # The SVG renderer: known pixels, every SVG Emacs ships, corrupted input.
+    add_executable(mayag_svg_tests tests/test_svg.cpp)
+    target_link_libraries(mayag_svg_tests PRIVATE mayag)
+    target_compile_options(mayag_svg_tests PRIVATE ${MAYAG_WARNINGS})
+    add_test(NAME mayag_svg_tests COMMAND mayag_svg_tests)
+
     # The same sweep under ASan+UBSan, where an out-of-bounds read in the
     # inflater actually fails instead of quietly returning wrong pixels.
     if(NOT MSVC)
