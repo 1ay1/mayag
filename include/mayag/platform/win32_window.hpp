@@ -1221,6 +1221,29 @@ class Win32Window {
             case CursorShape::resize_nesw: id = reinterpret_cast<const wchar_t*>(32643); break;  // IDC_SIZENESW
             case CursorShape::not_allowed: id = reinterpret_cast<const wchar_t*>(32648); break;  // IDC_NO
             case CursorShape::wait:        id = reinterpret_cast<const wchar_t*>(32514); break;  // IDC_WAIT
+            case CursorShape::help:
+            case CursorShape::progress:
+            case CursorShape::context_menu:
+            case CursorShape::cell:
+            case CursorShape::vertical_text:
+            case CursorShape::alias:
+            case CursorShape::copy:
+            case CursorShape::move:
+            case CursorShape::no_drop:
+            case CursorShape::all_scroll:
+            case CursorShape::zoom_in:
+            case CursorShape::zoom_out:
+            case CursorShape::col_resize:
+            case CursorShape::row_resize:
+            case CursorShape::resize_n:
+            case CursorShape::resize_e:
+            case CursorShape::resize_s:
+            case CursorShape::resize_w:
+            case CursorShape::resize_ne:
+            case CursorShape::resize_nw:
+            case CursorShape::resize_se:
+            case CursorShape::resize_sw:
+                id = reinterpret_cast<const wchar_t*>(32512); break; // IDC_ARROW
             case CursorShape::arrow:       break;
         }
         return ::LoadCursorW(nullptr, id);

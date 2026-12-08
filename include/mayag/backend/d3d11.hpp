@@ -251,8 +251,8 @@ class D3D11Device {
             release(atlas_srv_); release(atlas_tex_);
             release(color_srv_); release(color_tex_);
             atlas_w_ = a.width; atlas_h_ = a.height;
-            make_texture(atlas_w_, atlas_h_, DXGI_FORMAT_R8_UNORM, nullptr, 0, atlas_tex_, atlas_srv_);
-            make_texture(atlas_w_, atlas_h_, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, 0, color_tex_, color_srv_);
+            (void)make_texture(atlas_w_, atlas_h_, DXGI_FORMAT_R8_UNORM, nullptr, 0, atlas_tex_, atlas_srv_);
+            (void)make_texture(atlas_w_, atlas_h_, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, 0, color_tex_, color_srv_);
             ctx_->UpdateSubresource(atlas_tex_, 0, nullptr, a.coverage, static_cast<UINT>(a.width), 0);
             a.ack_coverage();
             if (a.has_color && a.color) { ctx_->UpdateSubresource(color_tex_, 0, nullptr, a.color, static_cast<UINT>(a.width) * 4, 0); a.ack_color(); }

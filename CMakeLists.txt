@@ -296,7 +296,7 @@ endif()
 # and the input method (imm32). All three ship with Windows itself, so there
 # is nothing to find_package and no redistributable.
 if(MAYAG_WITH_WIN32)
-    target_link_libraries(mayag INTERFACE user32 gdi32 imm32 shell32)   # shell32: files dropped from Explorer (DragAcceptFiles)
+    target_link_libraries(mayag INTERFACE user32 gdi32 imm32 shell32 d2d1 dwrite)   # shell32: files dropped from Explorer (DragAcceptFiles)
     # Keep <windows.h> from defining `min`/`max` and the legacy `near`/`far`
     # memory-model keywords, which collide with ordinary C++ identifiers.
     target_compile_definitions(mayag INTERFACE WIN32_LEAN_AND_MEAN NOMINMAX
