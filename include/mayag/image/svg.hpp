@@ -3,7 +3,7 @@
 //
 // No librsvg, no cairo: an SVG document is parsed here and its shapes go
 // through the same analytic coverage rasteriser that draws every glyph
-// (font/raster.hpp), so icons, svg.el drawings and splash images look as
+// (image/coverage.hpp), so icons, svg.el drawings and splash images look as
 // crisp as text and cost no dependency.
 //
 // Supported (what icons, Emacs's etc/images and svg.el produce):
@@ -24,7 +24,7 @@
 // Malformed input renders what it can; nothing throws.
 
 #include "../core/geometry.hpp"
-#include "../font/raster.hpp"
+#include "coverage.hpp"
 #include "png_decode.hpp"
 
 #include <algorithm>

@@ -132,8 +132,9 @@ struct CachedGlyph {
     /// it is composited with the OS's own alpha correction.
     bool  is_native = false;
 
-    /// Last frame this glyph was drawn — drives LRU eviction.
-    std::uint64_t last_used = 0;
+    /// Last frame this glyph was drawn — drives LRU eviction. Bookkeeping,
+    /// not what the glyph is: the atlas stamps it through a const handle.
+    mutable std::uint64_t last_used = 0;
 };
 
 // ════════════════════════════════════════════════════════════════════════
@@ -329,7 +330,7 @@ class Atlas {
     /// text run replayed from its recording still uses its glyphs, and they
     /// must not age out (or be left behind by a repack) while on screen.
     /// `g` must come from this atlas under the current layout_epoch().
-    void touch(const CachedGlyph& g) noexcept { const_cast<CachedGlyph&>(g).last_used = frame_; }
+    void touch(const CachedGlyph& g) noexcept { g.last_used = frame_; }
 
     /// Look up a glyph. Returns nullptr when it is not resident.
     [[nodiscard]] const CachedGlyph* find(const GlyphKey& key) {
