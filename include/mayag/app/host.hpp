@@ -1355,11 +1355,14 @@ class window_host {
         // main tree. The program reads it instead of remembering rects.
         Event stamped;
         const Event* evp = &ev_in;
-        if (const auto* md = std::get_if<MouseDown>(&ev_in); md && md->control == 0) {
+        if (const auto* md = std::get_if<MouseDown>(&ev_in); md && (md->control == 0 || md->click_count <= 0)) {
             MouseDown d = *md;
             const Node* layer = &tree_;
             if (const Overlay* over = overlays_.hit(d.position)) layer = &over->content;
-            d.control = Interaction::identify_control(*layer, d.position);
+            if (d.control == 0) d.control = Interaction::identify_control(*layer, d.position);
+            // the count the gestures will give this press, on the event too:
+            // on(MouseDown) reads it (a terminal's word / line select)
+            if (d.click_count <= 0) d.click_count = input_.count_for(d, *layer, window_.now());
             stamped = d;
             evp = &stamped;
         }

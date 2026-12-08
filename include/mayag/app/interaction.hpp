@@ -369,6 +369,15 @@ class Interaction {
         hit_recurse(root, p, found, true);
         return found;
     }
+    /// The click count a press gets -- the platform's when it reports one,
+    /// else this layer's (time and place against the last press). The host
+    /// stamps it on the MouseDown before any program sees it, so an app
+    /// reading the raw event agrees with the gestures (Wayland reports none:
+    /// without this every press reached on(MouseDown) as count 0).
+    [[nodiscard]] int count_for(const MouseDown& e, const Node& root, double now_seconds) const noexcept {
+        if (e.click_count > 0) return e.click_count;
+        return synthesise_count(identify_control(root, e.position), e.position, e.time >= 0.0 ? e.time : now_seconds, e.button);
+    }
 
   private:
     /// Innermost node under `p` that is BOTH named and a scroll viewport.
