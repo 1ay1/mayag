@@ -652,7 +652,18 @@ class window_host {
     /// later (well under a millisecond). Scripted windows read inline.
     template <class Msg>
     std::optional<Msg> handle(ReadClipboard<Msg> e) {
-        if constexpr (platform::has<W, platform::cap::reads_clipboard_anywhere> &&
+        if constexpr (platform::has<W, platform::cap::pipes_clipboard> &&
+                      !platform::has<W, platform::cap::scripted> && std::same_as<Msg, typename P::Msg>) {
+            // The window asks the owner for its text (a request, on this
+            // thread, as Wayland wants); the pipe is read on the clipboard
+            // lane. Ours already (fd -1): the local copy, now.
+            const int fd = window_.clipboard_read_fd();
+            if (fd < 0) return e.make(window_.get_clipboard());
+            if (!clip_lane_) clip_lane_.emplace(1u);
+            pastes_.push_back({std::move(e.make),
+                               clip_lane_->submit(+[](std::stop_token, int f) { return W::read_clipboard_fd(f); }, fd)});
+            return std::nullopt;
+        } else if constexpr (platform::has<W, platform::cap::reads_clipboard_anywhere> &&
                       !platform::has<W, platform::cap::scripted> && std::same_as<Msg, typename P::Msg>) {
             if (!clip_lane_) clip_lane_.emplace(1u);
             pastes_.push_back({std::move(e.make),
@@ -1656,6 +1667,15 @@ class window_host {
     /// pastes were asked for (a later paste never overtakes an earlier one).
     template <class K>
     void take_pastes(K& k) {
+        // Other clients pasting OUR text: the writes go to the clipboard lane
+        // (a reader that stalls holds a worker, never the frame)
+        if constexpr (platform::has<W, platform::cap::pipes_clipboard>) {
+            for (auto& s : window_.take_clipboard_sends()) {
+                if (!clip_lane_) clip_lane_.emplace(1u);
+                clip_lane_->post(+[](std::stop_token, int f, std::string t) { W::write_clipboard_fd(f, std::move(t)); }, s.fd,
+                                 std::move(s.text));
+            }
+        }
         while (!pastes_.empty() && pastes_.front().text.ready()) {
             Paste p = std::move(pastes_.front());
             pastes_.erase(pastes_.begin());

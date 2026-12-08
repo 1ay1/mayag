@@ -137,6 +137,20 @@ template <class W> concept PrestartsGpu = requires { W::gpu_prestart(); };
 /// hung owner (an app frozen with something copied) would freeze the caller.
 template <class W> concept ReadsClipboardAnywhere =
     requires { { W::read_clipboard_anywhere() } -> std::same_as<std::string>; };
+/// The clipboard moves through pipes the window opens on the UI thread
+/// (Wayland: wl_data_offer.receive, wl_data_source.send) while the reads and
+/// writes through them run anywhere -- the host runs them on its clipboard
+/// lane, so a client that stalls mid-copy never stalls a frame.
+///   clipboard_read_fd()      a pipe the selection's owner fills, or -1: the
+///                            text is ours (get_clipboard() has it)
+///   take_clipboard_sends()   other clients' requests for our text
+///   read_/write_clipboard_fd the bounded I/O, from any thread
+template <class W> concept PipesClipboard = requires(W& w, int fd, std::string text) {
+    { w.clipboard_read_fd() } -> std::same_as<int>;
+    { w.take_clipboard_sends() } -> std::same_as<std::vector<ClipboardSend>>;
+    { W::read_clipboard_fd(fd) } -> std::same_as<std::string>;
+    W::write_clipboard_fd(fd, std::move(text));
+};
 /// Driven by a script, not a person (the headless window): the host may run
 /// world effects inline there, so a scripted run is deterministic. Every
 /// window a person uses runs them on the world lane, off the UI thread.
@@ -197,6 +211,7 @@ MAYAG_CAPABILITY(takes_text_input, TakesTextInput);
 MAYAG_CAPABILITY(measures_photons, MeasuresPhotons);
 MAYAG_CAPABILITY(prestarts_gpu, PrestartsGpu);
 MAYAG_CAPABILITY(reads_clipboard_anywhere, ReadsClipboardAnywhere);
+MAYAG_CAPABILITY(pipes_clipboard, PipesClipboard);
 MAYAG_CAPABILITY(scripted, Scripted);
 #undef MAYAG_CAPABILITY
 
@@ -205,7 +220,7 @@ using all = caps<event_fd, draws_live, replaces_queued_frames, counts_skipped_fr
                  counts_latch_misses, reports_display_timing, repeats_keys, asks_for_redraw, owes_redraw,
                  fullscreens, manages_itself, uploads_images, patches_images, moves_image_rows,
                  shares_event_queue, takes_text_input, measures_photons, prestarts_gpu,
-                 reads_clipboard_anywhere, scripted>;
+                 reads_clipboard_anywhere, pipes_clipboard, scripted>;
 }  // namespace cap
 
 /// Does window W have capability C? The one question the host asks.

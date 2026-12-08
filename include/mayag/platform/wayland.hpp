@@ -83,6 +83,7 @@
 #include <cstring>
 #include <functional>
 #include <array>
+#include <fcntl.h>
 #include <optional>
 #include <poll.h>
 #include <string>
@@ -950,10 +951,12 @@ class WaylandWindow {
     /// Clipboard.
     ///
     /// Copy: the text is offered as a wl_data_source (text/plain;charset=utf-8
-    /// and the X names) under the latest input serial; other clients read it
-    /// through `send`. A local copy answers our own pastes at once, while we
-    /// own the selection. Paste: the seat's current selection offer, read
-    /// through a pipe -- bounded, so a hung owner can't freeze the UI.
+    /// and the X names) under the latest input serial. Another client's paste
+    /// arrives as `send`: recorded here (take_clipboard_sends) and written by
+    /// the host off the UI thread. Paste: clipboard_read_fd() asks the
+    /// selection's owner for its text and returns the pipe; the host reads it
+    /// on its clipboard lane (cap::pipes_clipboard). While the clipboard is
+    /// ours, the local copy answers at once.
     void set_clipboard(std::string_view text) {
         clipboard_.assign(text);
         const wl::Lib& L = wl::lib();
@@ -968,25 +971,56 @@ class WaylandWindow {
         if (display_ != nullptr) L.display_flush(display_);
     }
 
-    [[nodiscard]] std::string get_clipboard() {
-        if (source_ != nullptr || selection_offer_ == nullptr || selection_mime_.empty()) return clipboard_;
+    /// A pipe the clipboard's owner writes its text into, or -1 when the text
+    /// is ours (or there is none): get_clipboard() has it then. The request
+    /// goes out now; the reading is the caller's (read_clipboard_fd).
+    [[nodiscard]] int clipboard_read_fd() {
+        if (source_ != nullptr || selection_offer_ == nullptr || selection_mime_.empty()) return -1;
         int fds[2];
-        if (::pipe(fds) != 0) return clipboard_;
+        if (::pipe2(fds, O_CLOEXEC) != 0) return -1;
         wl::request(selection_offer_, wl::data_offer_receive, selection_mime_.c_str(), fds[1]);
         ::close(fds[1]);
         wl::lib().display_flush(display_);
+        return fds[0];
+    }
+    [[nodiscard]] std::vector<ClipboardSend> take_clipboard_sends() { return std::exchange(clip_sends_, {}); }
+
+    /// The text through a clipboard pipe, closing it. Blocks (bounded: an
+    /// owner silent for 2 s, or 64 MB, ends it), so: not on the UI thread.
+    [[nodiscard]] static std::string read_clipboard_fd(int fd) {
         std::string text;
         char buf[16384];
-        for (int idle_ms = 0; idle_ms < 500 && text.size() < (64u << 20);) {
-            pollfd pfd{fds[0], POLLIN, 0};
+        for (int idle_ms = 0; idle_ms < 2000 && text.size() < (64u << 20);) {
+            pollfd pfd{fd, POLLIN, 0};
             if (::poll(&pfd, 1, 50) <= 0) { idle_ms += 50; continue; }
-            const ssize_t n = ::read(fds[0], buf, sizeof buf);
+            const ssize_t n = ::read(fd, buf, sizeof buf);
             if (n <= 0) break;
             text.append(buf, static_cast<std::size_t>(n));
             idle_ms = 0;
         }
-        ::close(fds[0]);
+        ::close(fd);
         return text;
+    }
+    /// Our text to a client that pasted it, closing the pipe. Blocks while the
+    /// reader is slow (bounded: 2 s without progress), so: not on the UI thread.
+    static void write_clipboard_fd(int fd, std::string text) {
+        std::size_t off = 0;
+        for (int idle_ms = 0; off < text.size() && idle_ms < 2000;) {
+            pollfd pfd{fd, POLLOUT, 0};
+            if (::poll(&pfd, 1, 50) <= 0) { idle_ms += 50; continue; }
+            const ssize_t n = ::write(fd, text.data() + off, text.size() - off);
+            if (n <= 0) break;
+            off += static_cast<std::size_t>(n);
+            idle_ms = 0;
+        }
+        ::close(fd);
+    }
+
+    /// The clipboard, read here and now (a host without a clipboard lane;
+    /// tests). The window's own host never reads it on the UI thread.
+    [[nodiscard]] std::string get_clipboard() {
+        const int fd = clipboard_read_fd();
+        return fd < 0 ? clipboard_ : read_clipboard_fd(fd);
     }
 
     /// Read the current frame back as RGBA8, for screenshots and golden tests.
@@ -2070,24 +2104,16 @@ class WaylandWindow {
     // ── the clipboard out: our wl_data_source ──
     static void on_source_target(void*, wl::proxy*, const char*) {}
     static void on_source_send(void* data, wl::proxy*, const char*, std::int32_t fd) {
-        // Another client pastes: write the text and close. Bounded, so a
-        // reader that stalls can't hold the UI thread (a pipe takes 64 KB
-        // at once; most copies are one write).
-        const std::string& s = self(data)->clipboard_;
-        std::size_t off = 0;
-        for (int idle_ms = 0; off < s.size() && idle_ms < 500;) {
-            pollfd pfd{fd, POLLOUT, 0};
-            if (::poll(&pfd, 1, 50) <= 0) { idle_ms += 50; continue; }
-            const ssize_t n = ::write(fd, s.data() + off, s.size() - off);
-            if (n <= 0) break;
-            off += static_cast<std::size_t>(n);
-        }
-        ::close(fd);
+        // Another client pastes: recorded, and written by the host off the UI
+        // thread (take_clipboard_sends) -- never here, where a reader that
+        // stalls would stall a frame.
+        Impl* w = self(data);
+        w->clip_sends_.push_back(ClipboardSend{fd, w->clipboard_});
     }
     static void on_source_cancelled(void* data, wl::proxy* source) {
-        // someone else owns the clipboard now
+        // someone else owns the clipboard now (an empty one: nothing to paste)
         Impl* w = self(data);
-        if (w->source_ == source) w->source_ = nullptr;
+        if (w->source_ == source) { w->source_ = nullptr; w->clipboard_.clear(); }
         wl::request_destroy(source, wl::data_source_destroy);
     }
     static void on_source_dnd(void*, wl::proxy*) {}
@@ -2725,6 +2751,7 @@ class WaylandWindow {
     wl::proxy* selection_offer_ = nullptr;  ///< the clipboard, as offered to us (null: empty, or ours)
     std::string selection_mime_;
     wl::proxy* source_         = nullptr;   ///< our wl_data_source while we own the clipboard
+    std::vector<ClipboardSend> clip_sends_;  ///< other clients' pastes of our text, for the host to write
     std::uint32_t last_serial_ = 0;         ///< the latest input event's serial (set_selection needs one)
     Vec2       drag_pos_{};
     wl::proxy* output_         = nullptr;
@@ -2917,6 +2944,10 @@ class WaylandWindow {
     void toggle_maximize()               { p_->toggle_maximize(); }
     void set_clipboard(std::string_view text) { p_->set_clipboard(text); }
     [[nodiscard]] std::string get_clipboard() { return p_->get_clipboard(); }
+    [[nodiscard]] int clipboard_read_fd() { return p_->clipboard_read_fd(); }
+    [[nodiscard]] std::vector<ClipboardSend> take_clipboard_sends() { return p_->take_clipboard_sends(); }
+    [[nodiscard]] static std::string read_clipboard_fd(int fd) { return Impl::read_clipboard_fd(fd); }
+    static void write_clipboard_fd(int fd, std::string text) { Impl::write_clipboard_fd(fd, std::move(text)); }
 
     /// A text field has keyboard focus (`on`), its caret at `caret` (logical
     /// px): enables the input method (fcitx5, ibus) and places its
@@ -3012,7 +3043,8 @@ static_assert(check_capabilities<WaylandWindow, caps<cap::event_fd, cap::replace
                                                             cap::reports_queue_full, cap::latches_late, cap::counts_latch_misses,
                                                             cap::reports_display_timing, cap::repeats_keys, cap::asks_for_redraw,
                                                             cap::owes_redraw, cap::fullscreens, cap::manages_itself, cap::uploads_images,
-                                                            cap::patches_images, cap::takes_text_input, cap::measures_photons>>());
+                                                            cap::patches_images, cap::takes_text_input, cap::measures_photons,
+                                                            cap::pipes_clipboard>>());
 
 }  // namespace mayag::platform
 

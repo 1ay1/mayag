@@ -14,6 +14,15 @@
 
 namespace mayag::platform {
 
+/// Another client asked for our clipboard (Wayland: wl_data_source.send):
+/// the text to write into `fd`, then close it. The window only records it;
+/// the host does the write off the UI thread (a reader that stalls must not
+/// stall a frame).
+struct ClipboardSend {
+    int         fd = -1;
+    std::string text;
+};
+
 /// When the display last refreshed and how often it does, as reported by the
 /// compositor (wp_presentation). The host schedules frames against this.
 struct DisplayTiming {
