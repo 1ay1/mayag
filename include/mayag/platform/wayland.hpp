@@ -460,6 +460,28 @@ struct TextInputState {
         case CursorShape::grabbing:    return wl::cursor_grabbing;
         case CursorShape::not_allowed: return wl::cursor_not_allowed;
         case CursorShape::wait:        return wl::cursor_wait;
+        case CursorShape::help:        return 3;
+        case CursorShape::progress:    return wl::cursor_progress;
+        case CursorShape::context_menu: return 2;
+        case CursorShape::cell:        return 7;
+        case CursorShape::vertical_text: return 10;
+        case CursorShape::alias:       return 11;
+        case CursorShape::copy:        return 12;
+        case CursorShape::move:        return 13;
+        case CursorShape::no_drop:     return 14;
+        case CursorShape::resize_e:    return 18;
+        case CursorShape::resize_n:    return 19;
+        case CursorShape::resize_ne:   return 20;
+        case CursorShape::resize_nw:   return 21;
+        case CursorShape::resize_s:    return 22;
+        case CursorShape::resize_se:   return 23;
+        case CursorShape::resize_sw:   return 24;
+        case CursorShape::resize_w:    return 25;
+        case CursorShape::col_resize:  return 30;
+        case CursorShape::row_resize:  return 31;
+        case CursorShape::all_scroll:  return 32;
+        case CursorShape::zoom_in:     return 33;
+        case CursorShape::zoom_out:    return 34;   // (wp_cursor_shape_device_v1 numbering)
         case CursorShape::arrow:
         default:                       return wl::cursor_default;
     }
