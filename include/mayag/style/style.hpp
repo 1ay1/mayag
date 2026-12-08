@@ -287,6 +287,10 @@ struct TextStyle {
     /// typographic default; turn off for code/monospace where each character
     /// must stay distinct.
     bool ligatures = true;
+    /// > 0: set the text on a character grid of this cell width (a terminal
+    /// row): every cluster takes exactly 1 or 2 cells, fallback glyphs centred.
+    /// Never inherited: a node asks for it (`| cell_grid(cw)`).
+    float cell_px = 0.0f;
 
     /// The text's language as a BCP 47 tag ("sr", "tr", "zh-Hant"), or
     /// empty for the default. Selects the font's localized forms (OpenType

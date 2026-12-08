@@ -970,6 +970,28 @@ namespace detail {
 /// This is what makes `mayag::run<App>()` show correct text on a fresh
 /// machine with no font configuration at all — and why a label reading
 /// "CPU 温度 🔥" renders every character rather than three tofu boxes.
+/// Codepoint ranges terminal UIs draw beyond letters -- arrows, technical and
+/// geometric symbols, dingbats, braille, math operators, box and block
+/// shapes, legacy computing, Powerline -- each of which default_stack makes
+/// sure some face serves (step 3b).
+[[nodiscard]] inline std::span<const std::pair<char32_t, char32_t>> tui_symbols() noexcept {
+    static constexpr std::pair<char32_t, char32_t> r[] = {
+        {0x2010, 0x2027}, {0x2030, 0x205E}, {0x2070, 0x209C}, {0x2100, 0x214F}, {0x2190, 0x21FF}, {0x2200, 0x22FF},
+        {0x2300, 0x23FF}, {0x2460, 0x24FF}, {0x2500, 0x25FF}, {0x2600, 0x26FF}, {0x2700, 0x27BF}, {0x27C0, 0x27FF},
+        {0x2800, 0x28FF}, {0x2900, 0x297F}, {0x2B00, 0x2BFF}, {0xE0A0, 0xE0D7}, {0x1FB00, 0x1FBCA},
+    };
+    return r;
+}
+
+/// Faces that draw many of those, monospace first: tried before the rest.
+[[nodiscard]] inline std::span<const std::string_view> symbol_font_families() noexcept {
+    static constexpr std::string_view f[] = {
+        "Symbols Nerd Font Mono", "Noto Sans Mono", "DejaVu Sans Mono", "Noto Sans Symbols", "Noto Sans Symbols 2",
+        "Noto Sans Math", "DejaVu Sans", "Segoe UI Symbol", "Cambria Math", "Apple Symbols", "Menlo",
+    };
+    return f;
+}
+
 [[nodiscard]] inline std::shared_ptr<FontStack> default_stack(FontConfig cfg = {},
                                                               std::uint16_t weight = 400,
                                                               bool italic = false,
@@ -1216,6 +1238,43 @@ namespace detail {
     //    codepoints (☀, ❤️) that a text font also carries.
     for (const FontEntry* e : db.covering_script(Script::emoji)) {
         if (add_entry(e)) break;
+    }
+
+    // 3b. Per-CODEPOINT coverage for what terminal UIs draw. Step 2 covers
+    //     each SCRIPT by one probe letter, and "symbols" is many blocks: an
+    //     agent's ⌕ ⟳ ⎺ ℘ had no face in the chain while DejaVu Sans Mono and
+    //     Noto Sans Symbols, installed, had them -- tofu. So for every
+    //     codepoint in tui_symbols() the chain doesn't serve, the first
+    //     installed face that has it joins: monospace and symbol designs first
+    //     (drawn on a cell grid they fit best), then any. Bounded: each file
+    //     opened at most once, at most kMaxProbe files.
+    {
+        std::vector<char32_t> want;
+        for (const auto& r : tui_symbols())
+            for (char32_t c = r.first; c <= r.second; ++c)
+                if (!served(c)) want.push_back(c);
+        if (!want.empty()) {
+            std::vector<const FontEntry*> order;
+            for (std::string_view fam : symbol_font_families())
+                for (const FontEntry* e : db.family(fam)) if (e->weight == 400 && !e->italic && e->outlines) { order.push_back(e); break; }
+            for (const auto& e : db.entries()) if (e.monospace && e.outlines && !e.italic && e.weight == 400) order.push_back(&e);
+            for (const auto& e : db.entries())
+                if (e.outlines && !e.italic && e.weight == 400 && (e.covers(Script::symbols) || e.covers(Script::math))) order.push_back(&e);
+            constexpr std::size_t kMaxProbe = 48;
+            std::size_t probed = 0;
+            for (const FontEntry* e : order) {
+                if (want.empty() || probed >= kMaxProbe) break;
+                if (already(e)) continue;
+                ++probed;
+                const auto face = Face::from_file(e->path, e->face_index);
+                if (!face) continue;
+                bool useful = false;
+                for (char32_t c : want) if (face->has_glyph(c)) { useful = true; break; }
+                if (!useful) continue;
+                if (!add_entry(e)) continue;
+                std::erase_if(want, [&](char32_t c) { return served(c); });
+            }
+        }
     }
 
     // 4. A guaranteed non-empty result. On a machine with no usable fonts at

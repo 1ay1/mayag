@@ -1631,6 +1631,16 @@ struct Ligatures {
 [[nodiscard]] constexpr Ligatures ligatures(bool on = true) { return {on}; }
 inline constexpr Ligatures no_ligatures{false};
 
+/// Set text on a terminal's character grid of cell width `cw`: each cluster
+/// exactly 1 or 2 cells, a fallback glyph centred in them, so a row of mixed
+/// fonts keeps every column.
+struct CellGrid {
+    MAYAG_TEXT_MODIFIER(CellGrid, "cell_grid");
+    float cw;
+    constexpr void apply(Style& s) const { s.text.cell_px = cw; }
+};
+[[nodiscard]] constexpr CellGrid cell_grid(float cw) { return {cw}; }
+
 /// Set text in a family ROLE: `| family(FontFamily::mono)`, or `| monospace`.
 /// The font stack maps the role to a face (FontStack::add_family).
 struct Family {

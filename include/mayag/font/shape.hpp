@@ -846,6 +846,10 @@ struct ShapeParams {
     std::array<std::uint32_t, 3> languages{};
     /// The face role the run asks for (FontStack::add_family).
     FontFamily family = FontFamily::ui;
+    /// > 0: lay the run on a character grid of this cell width (logical px,
+    /// as size_px): each cluster advances exactly 1 or 2 cells, its glyphs
+    /// centred -- what a terminal needs, whatever face drew each glyph.
+    float cell_px = 0.0f;
 };
 
 /// The seam. `SimpleShaper` below is the default; a HarfBuzz-backed

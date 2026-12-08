@@ -1596,7 +1596,42 @@ class FontStack : public Shaper {
                 out.glyphs[k].para_level = paras[i];
             i = j;
         }
+        if (params.cell_px > 0.0f) snap_to_cells(text, params.cell_px, out);
         return out;
+    }
+
+    /// The cells a cluster starting with `cp` takes on a terminal grid: 2 for
+    /// East Asian Wide / Fullwidth, else 1 (the widths terminals agree on).
+    [[nodiscard]] static int cells_of(char32_t cp) noexcept {
+        const auto w = ucd::east_asian_width(cp);
+        return w == ucd::EastAsianWidth::W || w == ucd::EastAsianWidth::F ? 2 : 1;
+    }
+
+    /// Grid mode (ShapeParams::cell_px): a terminal row is a grid, so each
+    /// cluster advances exactly its cells and its glyphs are centred in them.
+    /// The chosen font's own glyphs are already a cell wide (nothing moves);
+    /// a FALLBACK glyph -- a symbol, CJK, an arrow from another design --
+    /// has its own width, and without this every glyph after it in the row
+    /// drifted off its column (Inter's arrow is 0.7 of a cell, Noto's star 1.2).
+    static void snap_to_cells(std::string_view text, float cell, ShapeResult& out) {
+        float width = 0.0f;
+        for (std::size_t a = 0; a < out.glyphs.size();) {
+            std::size_t b = a + 1;
+            while (b < out.glyphs.size() && out.glyphs[b].cluster == out.glyphs[a].cluster) ++b;
+            float natural = 0.0f;
+            for (std::size_t k = a; k < b; ++k) natural += out.glyphs[k].advance;
+            std::size_t at = out.glyphs[a].cluster;
+            const char32_t cp = at < text.size() ? static_cast<char32_t>(utf8::decode(text, at)) : U' ';
+            const float target = cell * static_cast<float>(cells_of(cp));
+            const float delta = target - natural;
+            if (std::fabs(delta) > 0.01f) {
+                for (std::size_t k = a; k < b; ++k) out.glyphs[k].offset.x += delta * 0.5f;   // centred in its cells
+                out.glyphs[b - 1].advance += delta;                                             // the pen lands on the next cell
+            }
+            width += target;
+            a = b;
+        }
+        out.width = width;
     }
 
   private:
@@ -2251,7 +2286,7 @@ class FontStack : public Shaper {
     static bool same_params(const ShapeParams& a, const ShapeParams& b) noexcept {
         if (a.size_px != b.size_px || a.letter_spacing != b.letter_spacing || a.kerning != b.kerning ||
             a.ligatures != b.ligatures || a.weight != b.weight || a.italic != b.italic ||
-            a.axis_count != b.axis_count || a.languages != b.languages || a.family != b.family)
+            a.axis_count != b.axis_count || a.languages != b.languages || a.family != b.family || a.cell_px != b.cell_px)
             return false;
         for (std::uint8_t i = 0; i < a.axis_count; ++i)
             if (a.axes[i].tag != b.axes[i].tag || a.axes[i].value != b.axes[i].value) return false;
@@ -2282,6 +2317,7 @@ class FontStack : public Shaper {
         mix(tail ^ (static_cast<std::uint64_t>(s.size()) << 56));
         const auto bits = [](float f) { std::uint32_t u; std::memcpy(&u, &f, 4); return std::uint64_t{u}; };
         mix(bits(p.size_px) | bits(p.weight) << 32);
+        mix(bits(p.cell_px));
         mix(bits(p.letter_spacing) | std::uint64_t{p.kerning} << 32 | std::uint64_t{p.ligatures} << 33 |
             std::uint64_t{p.italic} << 34 | std::uint64_t{p.axis_count} << 40 |
             std::uint64_t{index_of(p.family)} << 48);
@@ -2345,6 +2381,7 @@ namespace detail {
     p.letter_spacing = st.letter_spacing;
     p.kerning        = true;
     p.ligatures      = st.ligatures;
+    p.cell_px        = st.cell_px;
     p.weight         = st.effective_weight();
     p.italic         = st.italic;
     p.family         = st.family;

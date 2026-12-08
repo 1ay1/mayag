@@ -329,6 +329,7 @@ inline void paint_node(const Node& node, DrawList& dl, const PaintOptions& opts,
         TextStyle ts = st.text;
         ts.variations.auto_optical_size(st.text.size);   // logical, before DPI scaling
         ts.size  = st.text.size * opts.dpi_scale * xf.sy;
+        ts.cell_px = st.text.cell_px * opts.dpi_scale * xf.sx;   // the grid is in the same pixels as the glyphs
         ts.color = apply_opacity(st.text.color, alpha);
         opts.glyphs->draw_text(dl, node.text(), xf.map(deflate(unmapped, st.layout.padding)), ts);
     }

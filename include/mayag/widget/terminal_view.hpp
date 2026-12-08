@@ -195,10 +195,21 @@ inline constexpr std::uint8_t kBoxLines[128] = {
     return 0;
 }
 
-/// Is this a character the terminal draws itself (box drawing, blocks)?
+/// Is this a character the terminal draws itself (box drawing, blocks,
+/// braille)? Drawn as geometry they fill the cell exactly, join their
+/// neighbours, and look the same whatever font is chosen -- or whether it has
+/// them at all (an agent's braille spinner in a font without braille).
 [[nodiscard]] inline bool term_drawn(char32_t cp) noexcept {
     if (cp >= 0x2500 && cp <= 0x257F) return kBoxLines[cp - 0x2500] != 0;
+    if (cp >= 0x2800 && cp <= 0x28FF) return true;
     return cp >= 0x2580 && cp <= 0x259F;
+}
+
+/// Dashed box lines: how many dashes, and whether vertical. 0: not dashed.
+[[nodiscard]] inline int term_dashes(char32_t cp, bool& vertical) noexcept {
+    if (cp >= 0x2504 && cp <= 0x250B) { vertical = ((cp - 0x2504) / 2) % 2 == 1; return cp < 0x2508 ? 3 : 4; }   // ┄┅┆┇ ┈┉┊┋
+    if (cp >= 0x254C && cp <= 0x254F) { vertical = cp >= 0x254E; return 2; }                                    // ╌╍╎╏
+    return 0;
 }
 
 /// Draw a box-drawing or block character into the cell at (x, y). Lines meet
@@ -208,6 +219,34 @@ inline constexpr std::uint8_t kBoxLines[128] = {
 template <class Rect, class Arc>
 void term_draw_cell(char32_t cp, float x, float y, float cw, float ch, Color<Srgb> col, Rect&& rect, Arc&& arc) {
     const auto snap = [](float v) { return std::round(v * 2.0f) / 2.0f; };
+    if (cp >= 0x2800 && cp <= 0x28FF) {
+        // Braille: a 2x4 grid of dots, bits 0-2 left column top-down, 3-5
+        // right, 6 left bottom, 7 right bottom. Square dots on whole pixels,
+        // a little over half a slot wide, centred in their slots.
+        const unsigned bits = static_cast<unsigned>(cp - 0x2800);
+        static constexpr int col_of[8] = {0, 0, 0, 1, 1, 1, 0, 1}, row_of[8] = {0, 1, 2, 0, 1, 2, 3, 3};
+        const float d = std::max(1.0f, std::round(std::min(cw * 0.5f, ch * 0.25f) * 0.55f));
+        for (int i = 0; i < 8; ++i) {
+            if (!(bits & (1u << i))) continue;
+            const float sx = std::round(x + cw * (0.25f + 0.5f * static_cast<float>(col_of[i])) - d * 0.5f);
+            const float sy = std::round(y + ch * (0.125f + 0.25f * static_cast<float>(row_of[i])) - d * 0.5f);
+            rect(sx, sy, d, d, col);
+        }
+        return;
+    }
+    if (bool vertical = false; const int n = term_dashes(cp, vertical)) {
+        // dashes: n equal segments with gaps, centred so a run of them keeps
+        // an even rhythm across cells (they used to draw solid)
+        const float t = std::max(1.0f, snap(cw * 0.12f)) * ((cp - 0x2500) % 2 == 1 ? 2.0f : 1.0f);   // odd codepoints are heavy
+        const float len = vertical ? ch : cw, seg = len / static_cast<float>(n), dash = seg * 0.65f;
+        for (int i = 0; i < n; ++i) {
+            const float a = snap((vertical ? y : x) + seg * static_cast<float>(i) + (seg - dash) * 0.5f);
+            const float b = snap((vertical ? y : x) + seg * static_cast<float>(i) + (seg + dash) * 0.5f);
+            if (vertical) rect(snap(x + cw * 0.5f) - t / 2, a, t, b - a, col);
+            else rect(a, snap(y + ch * 0.5f) - t / 2, b - a, t, col);
+        }
+        return;
+    }
     if (cp >= 0x2580) {
         const auto frac = [&](float fx, float fy, float fw, float fh, float a = 1.0f) {
             const float x0 = snap(x + cw * fx), y0 = snap(y + ch * fy);
@@ -475,6 +514,7 @@ template <ControlContext C>
                 // The grid is cells, not text roles: its size IS the cell metric (cw, ch are
                 // measured from o.font_size), so it is never a tier and never snapped.
                 auto t = text_owned(std::move(text)) | font(o.font_size) | family(o.family) | fg(fa) | no_ligatures | clip_text
+                       | cell_grid(cw)   // every cluster exactly its cells: a fallback glyph never shifts the row
                        | line_height(0.0f)
                        | (((a.flags & term_attr::bold) != 0) ? bold : weight(FontWeight::regular));
                 Node n = t.build();
