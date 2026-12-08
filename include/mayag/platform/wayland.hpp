@@ -949,16 +949,45 @@ class WaylandWindow {
 
     /// Clipboard.
     ///
-    /// Wayland's data-device model is asynchronous and requires a serial from
-    /// a real input event to take the selection, plus a pipe and a source
-    /// object that must outlive the request. mayag keeps a local copy so that
-    /// within-app copy/paste is always correct and instant; cross-app
-    /// selection ownership is offered when a seat serial is available.
+    /// Copy: the text is offered as a wl_data_source (text/plain;charset=utf-8
+    /// and the X names) under the latest input serial; other clients read it
+    /// through `send`. A local copy answers our own pastes at once, while we
+    /// own the selection. Paste: the seat's current selection offer, read
+    /// through a pipe -- bounded, so a hung owner can't freeze the UI.
     void set_clipboard(std::string_view text) {
         clipboard_.assign(text);
+        const wl::Lib& L = wl::lib();
+        if (ddm_ == nullptr || data_device_ == nullptr || L.i_data_source == nullptr || last_serial_ == 0) return;
+        if (source_ != nullptr) wl::request_destroy(source_, wl::data_source_destroy);
+        source_ = wl::request_new(ddm_, wl::ddm_create_data_source, L.i_data_source, wl::version_of(ddm_));
+        if (source_ == nullptr) return;
+        wl::add_listener(source_, &source_listener, this);
+        for (const char* mime : {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"})
+            wl::request(source_, wl::data_source_offer, mime);
+        wl::request(data_device_, wl::data_device_set_selection, source_, last_serial_);
+        if (display_ != nullptr) L.display_flush(display_);
     }
 
-    [[nodiscard]] std::string get_clipboard() { return clipboard_; }
+    [[nodiscard]] std::string get_clipboard() {
+        if (source_ != nullptr || selection_offer_ == nullptr || selection_mime_.empty()) return clipboard_;
+        int fds[2];
+        if (::pipe(fds) != 0) return clipboard_;
+        wl::request(selection_offer_, wl::data_offer_receive, selection_mime_.c_str(), fds[1]);
+        ::close(fds[1]);
+        wl::lib().display_flush(display_);
+        std::string text;
+        char buf[16384];
+        for (int idle_ms = 0; idle_ms < 500 && text.size() < (64u << 20);) {
+            pollfd pfd{fds[0], POLLIN, 0};
+            if (::poll(&pfd, 1, 50) <= 0) { idle_ms += 50; continue; }
+            const ssize_t n = ::read(fds[0], buf, sizeof buf);
+            if (n <= 0) break;
+            text.append(buf, static_cast<std::size_t>(n));
+            idle_ms = 0;
+        }
+        ::close(fds[0]);
+        return text;
+    }
 
     /// Read the current frame back as RGBA8, for screenshots and golden tests.
     [[nodiscard]] std::vector<std::uint8_t> read_pixels() {
@@ -1943,7 +1972,14 @@ class WaylandWindow {
         if (data_device_ != nullptr) wl::add_listener(data_device_, &data_device_listener, this);
     }
     static void on_offer_mime(void* data, wl::proxy* offer, const char* mime) {
-        if (std::string_view{mime} == "text/uri-list") self(data)->uri_offer_ = offer;
+        Impl* w = self(data);
+        const std::string_view m{mime};
+        if (m == "text/uri-list") w->uri_offer_ = offer;
+        // the text an offer has, best first (a selection's mimes come before it)
+        const int rank = m == "text/plain;charset=utf-8" ? 3 : m == "UTF8_STRING" ? 2 : (m == "text/plain" || m == "TEXT" || m == "STRING") ? 1 : 0;
+        if (rank == 0) return;
+        if (w->text_offer_ != offer) { w->text_offer_ = offer; w->text_rank_ = 0; }
+        if (rank > w->text_rank_) { w->text_rank_ = rank; w->text_mime_ = m; }
     }
     static void on_offer_source_actions(void*, wl::proxy*, std::uint32_t) {}
     static void on_offer_action(void*, wl::proxy*, std::uint32_t) {}
@@ -2021,11 +2057,49 @@ class WaylandWindow {
         wl::request_destroy(offer, wl::data_offer_destroy);
     }
     static void on_dd_selection(void* data, wl::proxy*, wl::proxy* offer) {
-        // clipboard offers arrive here too; this device is only for drops
-        if (offer == nullptr) return;
-        if (self(data)->uri_offer_ == offer) self(data)->uri_offer_ = nullptr;
-        wl::request_destroy(offer, wl::data_offer_destroy);
+        // the clipboard changed hands: keep its offer for get_clipboard (the
+        // last one goes); null = the clipboard is empty
+        Impl* w = self(data);
+        if (w->selection_offer_ != nullptr && w->selection_offer_ != offer && w->selection_offer_ != w->drag_offer_)
+            wl::request_destroy(w->selection_offer_, wl::data_offer_destroy);
+        w->selection_offer_ = offer;
+        w->selection_mime_ = offer != nullptr && offer == w->text_offer_ ? w->text_mime_ : std::string{};
+        if (offer != nullptr && w->uri_offer_ == offer) w->uri_offer_ = nullptr;
     }
+
+    // ── the clipboard out: our wl_data_source ──
+    static void on_source_target(void*, wl::proxy*, const char*) {}
+    static void on_source_send(void* data, wl::proxy*, const char*, std::int32_t fd) {
+        // Another client pastes: write the text and close. Bounded, so a
+        // reader that stalls can't hold the UI thread (a pipe takes 64 KB
+        // at once; most copies are one write).
+        const std::string& s = self(data)->clipboard_;
+        std::size_t off = 0;
+        for (int idle_ms = 0; off < s.size() && idle_ms < 500;) {
+            pollfd pfd{fd, POLLOUT, 0};
+            if (::poll(&pfd, 1, 50) <= 0) { idle_ms += 50; continue; }
+            const ssize_t n = ::write(fd, s.data() + off, s.size() - off);
+            if (n <= 0) break;
+            off += static_cast<std::size_t>(n);
+        }
+        ::close(fd);
+    }
+    static void on_source_cancelled(void* data, wl::proxy* source) {
+        // someone else owns the clipboard now
+        Impl* w = self(data);
+        if (w->source_ == source) w->source_ = nullptr;
+        wl::request_destroy(source, wl::data_source_destroy);
+    }
+    static void on_source_dnd(void*, wl::proxy*) {}
+    static void on_source_action(void*, wl::proxy*, std::uint32_t) {}
+    static inline const struct {
+        void (*target)(void*, wl::proxy*, const char*);
+        void (*send)(void*, wl::proxy*, const char*, std::int32_t);
+        void (*cancelled)(void*, wl::proxy*);
+        void (*dnd_drop_performed)(void*, wl::proxy*);
+        void (*dnd_finished)(void*, wl::proxy*);
+        void (*action)(void*, wl::proxy*, std::uint32_t);
+    } source_listener{&on_source_target, &on_source_send, &on_source_cancelled, &on_source_dnd, &on_source_dnd, &on_source_action};
     static inline const struct {
         void (*data_offer)(void*, wl::proxy*, wl::proxy*);
         void (*enter)(void*, wl::proxy*, std::uint32_t, wl::proxy*, wl::fixed_t, wl::fixed_t, wl::proxy*);
@@ -2078,6 +2152,7 @@ class WaylandWindow {
                               std::uint32_t state) {
         Impl* w = self(data);
         w->pointer_serial_ = serial;
+        w->last_serial_ = serial;
         w->note_event_time(time_ms);   // the photon clock starts at the press / release
         if (w->raw_) w->raw_(raw::Button{time_ms, button, state == 1});
 
@@ -2189,8 +2264,9 @@ class WaylandWindow {
         w->load_keymap(format, fd, size);
     }
 
-    static void on_kb_enter(void* data, wl::proxy*, std::uint32_t, wl::proxy*,
+    static void on_kb_enter(void* data, wl::proxy*, std::uint32_t serial, wl::proxy*,
                             wl::wl_array*) {
+        self(data)->last_serial_ = serial;
         self(data)->repeat_.cancel();
         if (self(data)->raw_) self(data)->raw_(raw::KeyboardFocus{true});
         self(data)->pending_.push_back(FocusEvent{true});
@@ -2209,6 +2285,7 @@ class WaylandWindow {
                           std::uint32_t time_ms, std::uint32_t key, std::uint32_t state) {
         Impl* w = self(data);
         w->key_serial_ = serial;
+        w->last_serial_ = serial;
         if (state == wl::keyboard_key_pressed) w->note_event_time(time_ms);   // the photon clock starts at the press
         if (w->raw_) w->raw_(raw::Key{time_ms, key, state == wl::keyboard_key_pressed, w->resolve_key(key), w->mods_});
 
@@ -2642,6 +2719,13 @@ class WaylandWindow {
     wl::proxy* data_device_    = nullptr;
     wl::proxy* drag_offer_     = nullptr;   ///< the offer a drag over us carries
     wl::proxy* uri_offer_      = nullptr;   ///< the last offer that said it has text/uri-list
+    wl::proxy* text_offer_     = nullptr;   ///< the last offer that said it has text...
+    int        text_rank_      = 0;
+    std::string text_mime_;                 ///< ...and its best text type
+    wl::proxy* selection_offer_ = nullptr;  ///< the clipboard, as offered to us (null: empty, or ours)
+    std::string selection_mime_;
+    wl::proxy* source_         = nullptr;   ///< our wl_data_source while we own the clipboard
+    std::uint32_t last_serial_ = 0;         ///< the latest input event's serial (set_selection needs one)
     Vec2       drag_pos_{};
     wl::proxy* output_         = nullptr;
     wl::proxy* surface_        = nullptr;
