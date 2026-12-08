@@ -29,6 +29,11 @@
 //   6. A frame tick booked for a vblank serves THAT vblank (tick_target),
 //      even when its timer wakes a little late -- booked as a time, so a
 //      re-anchored grid cannot renumber it.
+//   7. While frames run (an animation: a scroll glide), a change that is
+//      NOT input -- a program's output -- rides the next tick
+//      (rides_tick): drawn ahead of it, it took the refresh's present, the
+//      queue filled, and the tick slipped a refresh -- a smooth scroll
+//      stepped 33 ms every time an agent below printed a line.
 
 #include <algorithm>
 #include <chrono>
@@ -134,6 +139,20 @@ template <class TimePoint>
     const double d = std::chrono::duration<double>(target - *last).count();
     if (d > 4.0 * p) return {p, false, false};   // motion STARTING after an idle: one refresh, never a leap
     return {std::max(d, 0.0), d > 1.5 * p, d > 0.5 * p};   // a few refreshes missed: catch up, keep speed
+}
+
+/// Rule 7: does a change (not a tick) wait for the frame tick instead of
+/// drawing now? Only while frames run, only when it isn't input (input draws
+/// at once: rule 1's hold, or its own early present), and only when a tick is
+/// booked -- it serves the next refresh (rule 6), so it is never more than a
+/// refresh and a wake-up's slop away; `2 * period` only guards a stale one.
+/// The tick's frame carries the change, no later than drawing it now would
+/// have shown it.
+template <class TimePoint>
+[[nodiscard]] bool rides_tick(bool frames_running, bool from_input, TimePoint now, std::optional<TimePoint> tick_due,
+                              typename TimePoint::duration period) noexcept {
+    if (!frames_running || from_input || !tick_due) return false;
+    return *tick_due - now <= 2 * period;
 }
 
 }  // namespace mayag::pacing

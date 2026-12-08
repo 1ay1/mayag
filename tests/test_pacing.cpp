@@ -150,6 +150,48 @@ TickResult animate(const Display& d, std::uint64_t seed, ns slop, bool booked) {
 
 }  // namespace
 
+// ── rule 7: output while an animation runs ──
+// A glide ticks once a refresh (booked latch points); a program prints at
+// random moments in between (an agent streaming, 1-25 ms apart). The window
+// shows one new frame per refresh (one deep): a frame drawn for the output
+// takes that refresh's present, and the tick's frame waits a refresh -- the
+// glide skips a refresh. With rides_tick the output waits for the tick (at
+// most one refresh away) and the tick's frame carries it. Count, per refresh
+// the glide should have moved in, whether its frame made it; and how late any
+// output is shown (never later than drawing it at once would have been).
+namespace {
+struct RideResult { int glide_skips = 0; int refreshes = 0; int output_late = 0; };
+RideResult glide_under_output(const Display& d, std::uint64_t seed, ns slop, bool ride) {
+    const auto g = grid_of(d);
+    Rng r{seed};
+    RideResult out;
+    tp next_out = g.slot_start(10) + r.upto(d.period);
+    std::optional<tp> owed_out;          // output not yet on screen (since)
+    for (std::int64_t s = 10; s < 10 + 600; ++s) {
+        const tp latch = g.latch_point(s);
+        const tp tick_at = latch + r.upto(slop);             // the tick, booked at the latch point, wakes late
+        bool slot_taken = false;                             // this refresh's present is used
+        // output arriving during this refresh, before the tick
+        while (next_out < tick_at) {
+            const tp now = next_out;
+            next_out = now + 1ms + r.upto(24ms);
+            if (!owed_out) owed_out = now;
+            if (ride && pacing::rides_tick(true, false, now, std::optional<tp>{tick_at}, d.period)) continue;   // the tick carries it
+            if (!slot_taken) { slot_taken = true; owed_out.reset(); }   // drawn now: shown this refresh
+        }
+        ++out.refreshes;
+        if (slot_taken) ++out.glide_skips;                   // the tick found the refresh's frame used
+        else if (owed_out) {                                 // the tick's frame shows the output too
+            const auto shown = g.slot_start(s + 1);
+            const auto at_once = g.slot_start(g.slot_of(*owed_out) + (*owed_out <= g.latch_point(g.slot_of(*owed_out)) ? 1 : 2));
+            if (shown > at_once) ++out.output_late;
+            owed_out.reset();
+        }
+    }
+    return out;
+}
+}  // namespace
+
 int main() {
     std::printf("pacing: every refresh gets its frame, every step is one refresh\n");
     constexpr int kSeeds = 200;
@@ -199,6 +241,18 @@ int main() {
         const auto resume = pacing::tick_step<tp>(g.slot_start(10), g.slot_start(500), d.period);
         ok(resume.dt == std::chrono::duration<double>(d.period).count() && !resume.counted,
            "motion resuming after an idle steps one refresh, never a leap");
+
+        RideResult ride{}, eager{};
+        for (int s = 1; s <= kSeeds; ++s) {
+            const auto a = glide_under_output(d, static_cast<std::uint64_t>(s), slop, true);
+            const auto b = glide_under_output(d, static_cast<std::uint64_t>(s), slop, false);
+            ride.glide_skips += a.glide_skips; ride.refreshes += a.refreshes; ride.output_late += a.output_late;
+            eager.glide_skips += b.glide_skips;
+        }
+        ok(ride.glide_skips == 0 && ride.output_late == 0,
+           "a glide under streaming output skips no refresh, and the output is shown no later (" + std::to_string(ride.glide_skips) +
+           " skips, " + std::to_string(ride.output_late) + " late, of " + std::to_string(ride.refreshes) + ")");
+        ok(eager.glide_skips > 0, "...and drawing output at once would skip " + std::to_string(eager.glide_skips) + ": the test bites");
     }
     std::printf(fails ? "FAIL\n" : "PASS\n");
     return fails ? 1 : 0;

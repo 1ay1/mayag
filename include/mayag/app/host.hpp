@@ -383,6 +383,15 @@ class window_host {
                 return;
             }
         } else if (!std::exchange(tick_pending_, false)) {
+            // Output while frames run (a glide, a fade): its change rides the
+            // tick due within a refresh (pacing rule 7) -- drawn ahead of it,
+            // it took this refresh's present and the tick slipped a refresh.
+            // Owed, never dropped: the tick's frame carries it.
+            if (pacing::rides_tick(frames_on_ && animating() && !external_loop_, input_since_render_, now,
+                                   std::optional<time_point>{next_frame_}, period_)) {
+                draw_owed_ = true;
+                return;
+            }
             // Not a frame tick: input or a message changed something. The
             // first change in a refresh slot draws NOW (the swapchain shows
             // the newest frame at the next vblank, so nothing waits). More
