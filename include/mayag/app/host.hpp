@@ -739,6 +739,12 @@ class window_host {
     /// World effects handed to the lane so far (0 when they run inline).
     [[nodiscard]] std::uint64_t world_posted() const noexcept { return world_posted_; }
     void handle(const SetCursor& e)      { window_.set_cursor(e.shape); }
+    void handle(const SetFontFeatures& e) {
+        if (!cfg_.fonts) return;
+        const auto before = cfg_.fonts->generation();
+        cfg_.fonts->set_features(e.role, typo::parse_features(e.features));
+        if (cfg_.fonts->generation() != before) { memos_.forget_all(); dirty_ = true; }
+    }
     void handle(const SetFullscreen& e) {
         if constexpr (platform::has<W, platform::cap::fullscreens>) window_.set_fullscreen(e.on);
     }

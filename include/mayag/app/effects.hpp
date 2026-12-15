@@ -236,6 +236,16 @@ struct world {   // the descriptor; mayag::run<P>() is the entry point
     };
 };
 
+/// Shape every run in a font-stack role with these OpenType features, on
+/// top of the face's defaults: "ss01 cv05=2 zero -calt" (kitty's
+/// font_features, Ghostty's font-feature; typo::parse_features). Takes
+/// effect between frames, and every memoised subtree is laid out again.
+struct SetFontFeatures {
+    FontFamily  role = FontFamily::mono;
+    std::string features;
+};
+using font_features = jaal::pure_fx<SetFontFeatures, "font_features">;
+
 /// Every window effect, for a program that wants the whole set.
 template <class Msg>
 using window_cmd = jaal::Cmd<Msg, set_title, write_clipboard, set_fullscreen, set_cursor,

@@ -139,6 +139,7 @@ inline constexpr std::array<std::uint8_t, 230> kOctants = [] {
     if (cp >= 0x2800 && cp <= 0x28FF) return true;                     // braille
     if (cp >= 0xE0B0 && cp <= 0xE0BF) return true;                     // powerline separators
     if (cp >= 0x1FB00 && cp <= 0x1FB3B) return true;                   // sextants
+    if (cp >= 0x1FB3C && cp <= 0x1FB6F) return true;                   // wedges, triangular blocks
     if (cp >= 0x1FB70 && cp <= 0x1FB8B) return true;                   // eighths
     return cp >= 0x1CD00 && cp <= 0x1CDE5;                             // octants
 }
@@ -189,6 +190,63 @@ inline void term_paint_cell(DrawList& dl, char32_t cp, float x, float y, float w
     }
     // ── sextants, octants ──
     if (cp >= 0x1FB00 && cp <= 0x1FB3B) { grid(term_detail::sextant_mask(cp), 2, 3); return; }
+    // ── wedges: "<corner> BLOCK DIAGONAL <p> TO <q>" -- the cell on the
+    // corner's side of the line p-q, on the sextant grid's points (so they
+    // meet sextants and each other exactly) ──
+    if (cp >= 0x1FB3C && cp <= 0x1FB67) {
+        // points: UL UC UR, upper-middle L/R, lower-middle L/R, LL LC LR
+        enum : std::uint8_t { UL, UC, UR, UML, UMR, LML, LMR, LL, LC, LR };
+        static constexpr std::uint8_t kWedge[44][3] = {   // corner, p, q
+            {LL, LML, LC}, {LL, LML, LR}, {LL, UML, LC}, {LL, UML, LR}, {LL, UL, LC},
+            {LR, UML, UC}, {LR, UML, UR}, {LR, LML, UC}, {LR, LML, UR}, {LR, LL, UC}, {LR, LML, UMR},
+            {LR, LC, LMR}, {LR, LL, LMR}, {LR, LC, UMR}, {LR, LL, UMR}, {LR, LC, UR},
+            {LL, UC, UMR}, {LL, UL, UMR}, {LL, UC, LMR}, {LL, UL, LMR}, {LL, UC, LR}, {LL, UML, LMR},
+            {UR, LML, LC}, {UR, LML, LR}, {UR, UML, LC}, {UR, UML, LR}, {UR, UL, LC},
+            {UL, UML, UC}, {UL, UML, UR}, {UL, LML, UC}, {UL, LML, UR}, {UL, LL, UC}, {UL, LML, UMR},
+            {UL, LC, LMR}, {UL, LL, LMR}, {UL, LC, UMR}, {UL, LL, UMR}, {UL, LC, UR},
+            {UR, UC, UMR}, {UR, UL, UMR}, {UR, UC, LMR}, {UR, UL, LMR}, {UR, UC, LR}, {UR, UML, LMR},
+        };
+        const float x0 = x, xm = fx(0.5f), x1 = x + w, y0 = y, y1 = fy(1.0f / 3.0f), y2 = fy(2.0f / 3.0f), y3 = y + h;
+        const Vec2 pt[10] = {{x0, y0}, {xm, y0}, {x1, y0}, {x0, y1}, {x1, y1}, {x0, y2}, {x1, y2}, {x0, y3}, {xm, y3}, {x1, y3}};
+        const auto& wdg = kWedge[cp - 0x1FB3C];
+        const Vec2 p = pt[wdg[1]], q = pt[wdg[2]];
+        const auto side = [&](Vec2 v) { return (q.x - p.x) * (v.y - p.y) - (q.y - p.y) * (v.x - p.x); };
+        const float want = side(pt[wdg[0]]);
+        // the cell (clockwise) clipped to the corner's half-plane: convex, <= 5 points
+        const Vec2 sq[4] = {pt[UL], pt[UR], pt[LR], pt[LL]};
+        Vec2 poly[8];
+        int n = 0;
+        for (int i = 0; i < 4; ++i) {
+            const Vec2 a = sq[i], b = sq[(i + 1) % 4];
+            const float sa = side(a) * want, sb = side(b) * want;
+            if (sa >= 0.0f) poly[n++] = a;
+            if ((sa > 0.0f && sb < 0.0f) || (sa < 0.0f && sb > 0.0f)) {
+                const float tt = sa / (sa - sb);
+                poly[n++] = {a.x + (b.x - a.x) * tt, a.y + (b.y - a.y) * tt};
+            }
+        }
+        // a fan of quads that overlap (opaque colour: no seam where they meet)
+        if (n == 3) dl.quad(poly[0], poly[1], poly[2], poly[2], col);
+        else if (n == 4) dl.quad(poly[0], poly[1], poly[2], poly[3], col);
+        else if (n >= 5) { dl.quad(poly[0], poly[1], poly[2], poly[3], col); dl.quad(poly[0], poly[2], poly[3], poly[4], col); }
+        return;
+    }
+    // ── triangular blocks: a quarter (edge to centre), or the three others ──
+    if (cp >= 0x1FB68 && cp <= 0x1FB6F) {
+        const Vec2 tl{x, y}, tr{x + w, y}, bl{x, y + h}, br{x + w, y + h}, c{x + w * 0.5f, y + h * 0.5f};
+        switch (cp) {
+            // three quarters: two half-cell triangles that overlap (no seam), the missing one outside both
+            case 0x1FB68: dl.quad(tl, tr, br, br, col); dl.quad(tr, br, bl, bl, col); break;   // no left
+            case 0x1FB69: dl.quad(tl, br, bl, bl, col); dl.quad(tr, br, bl, bl, col); break;   // no upper
+            case 0x1FB6A: dl.quad(tl, tr, bl, bl, col); dl.quad(tl, br, bl, bl, col); break;   // no right
+            case 0x1FB6B: dl.quad(tl, tr, bl, bl, col); dl.quad(tl, tr, br, br, col); break;   // no lower
+            case 0x1FB6C: dl.quad(tl, c, bl, bl, col); break;
+            case 0x1FB6D: dl.quad(tl, tr, c, c, col); break;
+            case 0x1FB6E: dl.quad(tr, br, c, c, col); break;
+            default:      dl.quad(bl, br, c, c, col); break;
+        }
+        return;
+    }
     if (cp >= 0x1CD00 && cp <= 0x1CDE5) { grid(term_detail::kOctants[cp - 0x1CD00], 2, 4); return; }
     // ── legacy-computing eighths ──
     if (cp >= 0x1FB70 && cp <= 0x1FB8B) {

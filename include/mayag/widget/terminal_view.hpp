@@ -26,6 +26,7 @@
 #include "control.hpp"
 #include "quad.hpp"
 #include "terminal_paint.hpp"
+#include "../font/segment.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -39,7 +40,8 @@ namespace mayag::dsl {
 
 namespace term_attr {
 inline constexpr std::uint16_t bold = 1 << 0, dim = 1 << 1, italic = 1 << 2, inverse = 1 << 3,
-                               hidden = 1 << 4, strike = 1 << 5, overline = 1 << 6, link = 1 << 7;
+                               hidden = 1 << 4, strike = 1 << 5, overline = 1 << 6, link = 1 << 7,
+                               blink = 1 << 8;   ///< SGR 5/6: drawn only in TermViewOptions::text_blink_on
 }
 enum class TermUnderline : std::uint8_t { none, single, double_, curly, dotted, dashed };
 enum class TermCursorShape : std::uint8_t { block, beam, underscore };
@@ -65,6 +67,9 @@ struct TermRowView {
     /// producer that can't PROVE the promise (hand uses toe's row_version,
     /// property-tested in toe/tests/damage_test.cpp) must leave it 0.
     std::uint64_t         version = 0;
+    /// Some cell carries term_attr::blink: the row is rebuilt when the text
+    /// blink's phase turns (and only such rows are).
+    bool                  blinks = false;
 };
 
 struct TermSpan { int row = 0, col = 0, len = 1; };     ///< a run of cells on one visible row
@@ -121,6 +126,16 @@ struct TermViewOptions {
     /// stack with a monospace face (FontStack::add_family) gets a true grid;
     /// one without falls back to its UI chain, as before.
     FontFamily family = FontFamily::mono;
+    /// Programming ligatures (`liga`, `clig`, `calt`): `->` `!=` `===` as the
+    /// face draws them. They never break the grid: every cluster still takes
+    /// exactly the cells of the characters it joined.
+    bool ligatures = false;
+    /// The phase of SGR 5/6 blinking text: false hides it (the app's clock).
+    bool text_blink_on = true;
+    /// Anything that changes what the stack shapes without changing a cell
+    /// (FontStack::generation: a face swapped, its features set): rows built
+    /// before are rebuilt.
+    std::uint64_t font_key = 0;
     /// Smooth cursor: where the cursor is DRAWN, as an offset in cells from
     /// its cell (the app eases it toward 0).
     float cursor_dx = 0.0f, cursor_dy = 0.0f;
@@ -228,7 +243,7 @@ template <ControlContext C>
         MemoKey k;
         k.add(cw).add(ch).add(ox).add(oy).add(o.font_size).add(o.marks).add(o.padding).add(dpr)
          .add(cm.ascent).add(cm.descent).add(cm.underline_top).add(cm.underline_size).add(cm.strike_top)
-         .add(static_cast<int>(o.family)).add(g.hover_link).add(g.current_match).add(g.cols)
+         .add(static_cast<int>(o.family)).add(o.ligatures).add(o.font_key).add(g.hover_link).add(g.current_match).add(g.cols)
          .add(th.fg).add(th.bg).add(th.selection_bg).add(th.selection_fg).add(th.match_bg).add(th.match_current_bg)
          .add(th.match_current_fg).add(th.link).add(th.bold_brighten).add(th.mark_prompt).add(th.mark_ok)
          .add(th.mark_error).add(th.mark_running).add(th.min_contrast);
@@ -237,6 +252,7 @@ template <ControlContext C>
     const auto row_key = [&](int r, const TermRowView& row, float y) {
         MemoKey k;
         k.add(frame_key).add(r).add(y).add(static_cast<int>(row.mark)).add(row.cells.size());
+        if (row.blinks) k.add(o.text_blink_on ? 2 : 1);
         if (row.version != 0) k.add(row.version);
         else for (const auto& cell : row.cells)
             k.add(cell.text).add(cell.fg).add(cell.bg).add(cell.default_fg).add(cell.default_bg).add(cell.flags)
@@ -333,7 +349,7 @@ template <ControlContext C>
             // placed ~38k space glyphs to draw ~500 characters (11 ms of
             // paint). Wide characters' right halves are skipped; box and
             // block characters are drawn as geometry and count as blank.
-            const bool hidden_run = (a.flags & term_attr::hidden) != 0;
+            const bool hidden_run = (a.flags & term_attr::hidden) != 0 || ((a.flags & term_attr::blink) != 0 && !o.text_blink_on);
             const auto blank_at = [&](int k) {
                 const TermCell& cell = row.cells[static_cast<std::size_t>(k)];
                 if (cell.width == 0) return true;
@@ -355,6 +371,25 @@ template <ControlContext C>
                 }
             }
             constexpr int kGap = 4;   // this many blank cells end a segment
+            // One shaped node: `cells` columns from `col`, nudged by `shift`.
+            const auto emit = [&](std::string text, int col, int cells, float shift) {
+                // The line box is exactly the cell: the baseline lands where
+                // text_first_baseline puts it for a box `ch` tall (half the
+                // leading above the ascent, half below the descent), which
+                // is where the row's canvas puts the underline and strike.
+                // The grid is cells, not text roles: its size IS the cell metric (cw, ch are
+                // measured from o.font_size), so it is never a tier and never snapped.
+                auto t = text_owned(std::move(text)) | font(o.font_size) | family(o.family) | fg(fa) | ligatures(o.ligatures)
+                       | clip_text
+                       | cell_grid(cw)   // every cluster exactly its cells: a fallback glyph never shifts the row
+                       | line_height(ch / o.font_size)
+                       | (((a.flags & term_attr::bold) != 0) ? bold : weight(FontWeight::regular));
+                Node n = t.build();
+                if ((a.flags & term_attr::italic) != 0) n.style().text.italic = true;
+                const float w = static_cast<float>(std::max(cells, 1)) * cw;
+                layers.push_back((h(node(std::move(n))) | size(w + cw, ch) | align(Align::center)
+                                  | absolute(col_x(col) + shift, y)).build());
+            };
             int s = c0;
             while (!hidden_run && s < c1) {
                 while (s < c1 && blank_at(s)) ++s;
@@ -365,29 +400,31 @@ template <ControlContext C>
                     else { gap = 0; last = e + 1; }
                 }
                 std::string text;
+                int from = s, cells = 0;
                 for (int k = s; k < last; ++k) {
                     const TermCell& cell = row.cells[static_cast<std::size_t>(k)];
                     if (cell.width == 0) continue;
-                    if (const char32_t cp = term_single_cp(cell.text); cp != 0 && term_drawn(cp)) { text += ' '; continue; }
-                    text += cell.text.empty() ? std::string{" "} : cell.text;
+                    if (text.empty()) from = k;
+                    if (const char32_t cp = term_single_cp(cell.text); cp != 0 && term_drawn(cp)) { text += ' '; ++cells; continue; }
+                    const std::string_view ctext = cell.text.empty() ? std::string_view{" "} : std::string_view{cell.text};
+                    const int want = cell.width == 2 ? 2 : 1;
+                    // The shaper sets a grapheme in the cells modern terminals
+                    // give it; a program that disagrees (wcwidth from another
+                    // Unicode, mode 2027 off: a ❤\uFE0F in one cell) still owns
+                    // its columns -- that cell is shaped alone, centred in them,
+                    // so nothing after it moves.
+                    const int got = ctext.size() == 1 && static_cast<unsigned char>(ctext[0]) < 0x80u ? 1 : typo::seg::grid_cells(ctext);
+                    if (got != want) {
+                        if (!text.empty()) emit(std::move(text), from, cells, 0.0f);
+                        text.clear();
+                        cells = 0;
+                        emit(std::string{ctext}, k, got, static_cast<float>(want - got) * cw * 0.5f);
+                        continue;
+                    }
+                    text += ctext;
+                    cells += want;
                 }
-                // The line box is exactly the cell: the baseline lands where
-                // text_first_baseline puts it for a box `ch` tall (half the
-                // leading above the ascent, half below the descent), which
-                // is where the row's canvas puts the underline and strike.
-                // The grid is cells, not text roles: its size IS the cell metric (cw, ch are
-                // measured from o.font_size), so it is never a tier and never snapped.
-                auto t = text_owned(std::move(text)) | font(o.font_size) | family(o.family) | fg(fa) | no_ligatures | clip_text
-                       | cell_grid(cw)   // every cluster exactly its cells: a fallback glyph never shifts the row
-                       | line_height(ch / o.font_size)
-                       | (((a.flags & term_attr::bold) != 0) ? bold : weight(FontWeight::regular));
-                Node n = t.build();
-                if ((a.flags & term_attr::italic) != 0) n.style().text.italic = true;
-                // A wide char's node spans both of its cells.
-                const int span = last - s + ((last > s && row.cells[static_cast<std::size_t>(last - 1)].width == 2) ? 1 : 0);
-                const float w = static_cast<float>(std::max(span, a.width == 2 ? 2 : 1)) * cw;
-                layers.push_back((h(node(std::move(n))) | size(w + cw, ch) | align(Align::center)
-                                  | absolute(col_x(s), y)).build());
+                if (!text.empty()) emit(std::move(text), from, cells, 0.0f);
                 s = e;
             }
             // Decorations.
@@ -460,11 +497,16 @@ template <ControlContext C>
                 p->cells.push_back({0, cp, ct});
                 layers.push_back(term_row_canvas(std::move(p), x, y));
             } else {
+                // alone in its cell, as the row drew it when no ligature
+                // joined it (one glued across the cursor reads as two)
+                const int want = under->width == 2 ? 2 : 1;
+                const int got = typo::seg::grid_cells(under->text);
                 Node n = (text_owned(under->text) | font(o.font_size) | family(o.family) | fg(ct) | no_ligatures | clip_text
                           | cell_grid(cw) | line_height(ch / o.font_size)
                           | (((under->flags & term_attr::bold) != 0) ? bold : weight(FontWeight::regular))).build();
                 if ((under->flags & term_attr::italic) != 0) n.style().text.italic = true;
-                layers.push_back((h(node(std::move(n))) | size(w + cw, ch) | align(Align::center) | absolute(x, y)).build());
+                layers.push_back((h(node(std::move(n))) | size(static_cast<float>(std::max(got, 1)) * cw + cw, ch) | align(Align::center)
+                                  | absolute(x + static_cast<float>(want - got) * cw * 0.5f, y)).build());
             }
         }
         // IME preedit: underlined composition at the cursor.

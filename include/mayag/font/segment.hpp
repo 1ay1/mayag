@@ -515,4 +515,65 @@ inline void boundaries_in(std::string_view s, std::size_t from, std::size_t to, 
     }
 }
 
+// ── terminal grid widths ──────────────────────────────────────────────────
+
+/// The cells one extended grapheme cluster takes on a terminal grid, by the
+/// rule the modern terminals agree on (kitty, Ghostty, WezTerm, foot with
+/// mode 2027): the width of its first code point, East Asian Wide/Fullwidth
+/// (and so every default-emoji picture) 2, else 1; VS16 asks for an emoji's
+/// wide picture, VS15 for its narrow text form; a regional indicator, alone
+/// or as a flag, is 2; a cluster that starts with a mark, a joiner or a
+/// format character draws on nothing: 0. The rule toe's cells follow.
+[[nodiscard]] inline int grapheme_cells(std::span<const char32_t> g) noexcept {
+    using GB = ucd::GraphemeBreak;
+    if (g.empty()) return 0;
+    const char32_t c = g[0];
+    const GB b = ucd::grapheme_break(c);
+    if (b == GB::Extend || b == GB::ZWJ || b == GB::Control || b == GB::CR || b == GB::LF) return 0;
+    const auto gc = ucd::general_category(c);
+    if (gc == ucd::GeneralCategory::Mn || gc == ucd::GeneralCategory::Me || gc == ucd::GeneralCategory::Cf) return 0;
+    // a regional indicator is an emoji (Emoji_Presentation): 2 alone, 2 as a flag
+    if (b == GB::Regional_Indicator) return 2;
+    const auto w = ucd::east_asian_width(c);
+    int cells = w == ucd::EastAsianWidth::W || w == ucd::EastAsianWidth::F ? 2 : 1;
+    if (ucd::is_extended_pictographic(c) || (c >= U'0' && c <= U'9') || c == U'#' || c == U'*')   // keycaps: 1\uFE0F\u20E3
+        for (std::size_t k = 1; k < g.size(); ++k) {
+            if (g[k] == 0xFE0F) { cells = 2; break; }
+            if (g[k] == 0xFE0E) { cells = 1; break; }
+        }
+    return cells;
+}
+
+/// The cells `utf8` takes on a terminal grid: the sum of its graphemes'.
+/// Into `per_byte` (when given, sized utf8.size()): each grapheme's cells at
+/// its first byte, 0 elsewhere -- what a shaped cluster spanning any byte
+/// range takes is then a sum over the range.
+inline int grid_cells(std::string_view utf8, std::span<std::uint8_t> per_byte = {}) {
+    int total = 0;
+    std::size_t i = 0;
+    for (; i < utf8.size() && static_cast<unsigned char>(utf8[i]) < 0x80u; ++i) {   // ASCII: one cell each
+        // ...unless a combining sequence follows the last of them
+        if (i + 1 < utf8.size() && static_cast<unsigned char>(utf8[i + 1]) >= 0x80u) break;
+        if (utf8[i] >= 0x20 && utf8[i] < 0x7F) { ++total; if (!per_byte.empty()) per_byte[i] = 1; }
+        else if (!per_byte.empty()) per_byte[i] = 0;
+    }
+    if (i >= utf8.size()) return total;
+    std::vector<char32_t> cps;
+    std::vector<std::size_t> at;
+    for (std::size_t k = i; k < utf8.size();) { at.push_back(k); cps.push_back(detail::decode_at(utf8, k)); }
+    std::vector<char> raw(cps.size());
+    std::span<bool> b{reinterpret_cast<bool*>(raw.data()), raw.size()};
+    grapheme_boundaries(cps, b);
+    if (!per_byte.empty()) std::fill(per_byte.begin() + static_cast<std::ptrdiff_t>(i), per_byte.end(), std::uint8_t{0});
+    for (std::size_t s = 0; s < cps.size();) {
+        std::size_t e = s + 1;
+        while (e < cps.size() && !b[e]) ++e;
+        const int n = grapheme_cells(std::span<const char32_t>{cps.data() + s, e - s});
+        total += n;
+        if (!per_byte.empty()) per_byte[at[s]] = static_cast<std::uint8_t>(n);
+        s = e;
+    }
+    return total;
+}
+
 }  // namespace mayag::typo::seg

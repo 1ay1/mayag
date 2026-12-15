@@ -21,6 +21,7 @@
 #include "cg_autohint.hpp"
 #include "color_bitmap.hpp"
 #include "colr.hpp"
+#include "features.hpp"
 #include "dwrite_raster.hpp"   // Windows: native glyph coverage
 #include "mapped_file.hpp"
 #include "opentype.hpp"
@@ -1229,6 +1230,21 @@ class FontStack : public Shaper {
         const std::size_t i = family_face_[index_of(role)];
         return i < faces_.size() ? faces_[i].get() : nullptr;
     }
+
+    /// OpenType features every run in `role` is shaped with, on top of the
+    /// defaults: a terminal's `ss01`, `cv05=2`, `zero`, `-calt` (kitty's
+    /// font_features, Ghostty's font-feature). The text's own ligature
+    /// switch still wins: no_ligatures turns liga/clig/calt off whatever
+    /// this asks for. Changing them re-shapes everything.
+    void set_features(FontFamily role, std::vector<FeatureSetting> feats) {
+        auto& cur = family_features_[index_of(role)];
+        if (cur == feats) return;
+        cur = std::move(feats);
+        clear_shape_cache();
+    }
+    [[nodiscard]] const std::vector<FeatureSetting>& features(FontFamily role) const noexcept {
+        return family_features_[index_of(role)];
+    }
     /// Where `face` already sits in the stack, if it does: re-attaching a
     /// family that was loaded before reuses its faces instead of adding them
     /// again (a typeface menu being browsed back and forth).
@@ -1567,26 +1583,46 @@ class FontStack : public Shaper {
         // ── faces: per grapheme, so a base and its marks stay in one font ──
         std::vector<std::uint16_t> face_of(n, 0);
         {
+            const auto is_ri = [](char32_t c) { return c >= 0x1F1E6 && c <= 0x1F1FF; };
             std::size_t i = 0;
             while (i < n) {
                 std::size_t j = i + 1;
                 while (j < n && (ucd::is_mark(cps[j]) || cps[j] == 0x200D || ucd::is_default_ignorable(cps[j]) ||
                                  (cps[j - 1] == 0x200D && ucd::is_extended_pictographic(cps[j])) ||
-                                 (cps[j] >= 0x1F3FB && cps[j] <= 0x1F3FF)))
+                                 (cps[j] >= 0x1F3FB && cps[j] <= 0x1F3FF) ||
+                                 // a flag: two regional indicators, one picture
+                                 (j == i + 1 && is_ri(cps[i]) && is_ri(cps[j]))))
                     ++j;
                 // The face that covers the whole grapheme, else the base's face.
                 std::size_t fi = resolve(cps[i], params.family).first;
-                if (j > i + 1) {
-                    const auto covers_all = [&](std::size_t f) {
-                        for (std::size_t k = i; k < j; ++k)
-                            if (!ucd::is_default_ignorable(cps[k]) && !serves(f, cps[k])) return false;
-                        return true;
-                    };
-                    if (!covers_all(fi))
-                        for (std::size_t f = 0; f < faces_.size(); ++f) {
-                            if (stands_in(f)) continue;
-                            if (covers_all(f)) { fi = f; break; }
-                        }
+                // Presentation (UTS #51): VS16, a flag, a keycap, a ZWJ
+                // sequence or a default-emoji base want the colour picture;
+                // VS15 the text glyph. The role's monospace face often draws
+                // ☁ ❤ ☺ as outlines, and a terminal then showed the text
+                // form of a ❤\uFE0F a program asked to be red.
+                enum class Pres : std::uint8_t { any, emoji, text } pres = Pres::any;
+                for (std::size_t k = i + 1; k < j; ++k) {
+                    if (cps[k] == 0xFE0F || cps[k] == 0x20E3 || cps[k] == 0x200D || (cps[k] >= 0x1F3FB && cps[k] <= 0x1F3FF)) pres = Pres::emoji;
+                    if (cps[k] == 0xFE0E) { pres = Pres::text; break; }
+                }
+                if (pres == Pres::any && (is_ri(cps[i]) || (ucd::is_extended_pictographic(cps[i]) &&
+                                                             ucd::east_asian_width(cps[i]) == ucd::EastAsianWidth::W)))
+                    pres = Pres::emoji;
+                const auto covers_all = [&](std::size_t f) {
+                    for (std::size_t k = i; k < j; ++k)
+                        if (!ucd::is_default_ignorable(cps[k]) && cps[k] != 0x20E3 && !serves(f, cps[k])) return false;
+                    return serves(f, cps[i]);
+                };
+                const auto fits = [&](std::size_t f) {
+                    return pres == Pres::any || faces_[f]->is_color() == (pres == Pres::emoji);
+                };
+                if (fi >= faces_.size() || !fits(fi) || (j > i + 1 && !covers_all(fi))) {
+                    std::size_t best = faces_.size();
+                    for (std::size_t f = 0; f < faces_.size() && best == faces_.size(); ++f)
+                        if (!stands_in(f) && fits(f) && covers_all(f)) best = f;
+                    for (std::size_t f = 0; f < faces_.size() && best == faces_.size() && j > i + 1; ++f)
+                        if (!stands_in(f) && covers_all(f)) best = f;   // the sequence in one face, any presentation
+                    if (best < faces_.size()) fi = best;
                 }
                 if (cps[i] == '\n' || cps[i] == '\r') fi = 0;
                 for (std::size_t k = i; k < j; ++k) face_of[k] = static_cast<std::uint16_t>(fi);
@@ -1634,16 +1670,28 @@ class FontStack : public Shaper {
     /// a FALLBACK glyph -- a symbol, CJK, an arrow from another design --
     /// has its own width, and without this every glyph after it in the row
     /// drifted off its column (Inter's arrow is 0.7 of a cell, Noto's star 1.2).
+    ///
+    /// A cluster takes the cells of every grapheme in its text (seg::
+    /// grid_cells): one letter 1, a CJK ideograph or an emoji 2, a mark that
+    /// shaped on its own 0 -- and a LIGATURE the cells of all the characters
+    /// it joined, so a font whose `liga` turns "=>" into one wide glyph keeps
+    /// the grid (the coding fonts' `calt` keeps one glyph per cell anyway).
     static void snap_to_cells(std::string_view text, float cell, ShapeResult& out) {
+        std::vector<std::uint8_t> cells(text.size() + 1, 0);
+        (void)seg::grid_cells(text, std::span<std::uint8_t>{cells.data(), text.size()});
         float width = 0.0f;
         for (std::size_t a = 0; a < out.glyphs.size();) {
             std::size_t b = a + 1;
             while (b < out.glyphs.size() && out.glyphs[b].cluster == out.glyphs[a].cluster) ++b;
             float natural = 0.0f;
             for (std::size_t k = a; k < b; ++k) natural += out.glyphs[k].advance;
-            std::size_t at = out.glyphs[a].cluster;
-            const char32_t cp = at < text.size() ? static_cast<char32_t>(utf8::decode(text, at)) : U' ';
-            const float target = cell * static_cast<float>(cells_of(cp));
+            const std::size_t at = std::min<std::size_t>(out.glyphs[a].cluster, text.size());
+            // the cluster's bytes: to where the next one starts (logical order)
+            std::size_t end = b < out.glyphs.size() ? out.glyphs[b].cluster : text.size();
+            if (end <= at || end > text.size()) end = std::min(text.size(), at + 1);
+            int n = 0;
+            for (std::size_t k = at; k < end; ++k) n += cells[k];
+            const float target = cell * static_cast<float>(n);
             const float delta = target - natural;
             if (std::fabs(delta) > 0.01f) {
                 for (std::size_t k = a; k < b; ++k) out.glyphs[k].offset.x += delta * 0.5f;   // centred in its cells
@@ -1715,6 +1763,9 @@ class FontStack : public Shaper {
         const ot::Direction dir = (level & 1) ? ot::Direction::rtl : ot::Direction::ltr;
         std::vector<ot::Feature> feats;
         if (!params.kerning) feats.push_back({ot::make_tag('k', 'e', 'r', 'n'), 0});
+        {
+            for (const FeatureSetting& f : family_features_[index_of(params.family)]) feats.push_back({f.tag, f.value});
+        }
         if (!params.ligatures) {
             feats.push_back({ot::make_tag('l', 'i', 'g', 'a'), 0});
             feats.push_back({ot::make_tag('c', 'l', 'i', 'g'), 0});
@@ -2371,6 +2422,7 @@ class FontStack : public Shaper {
     mutable Cell<std::uint64_t> generation_;   ///< bumped when faces or their order change
     mutable Cell<bool>          drawing_;      ///< a DrawLease is held
     std::array<std::string, font_family_count> family_names_{};   ///< see family_name()
+    std::array<std::vector<FeatureSetting>, font_family_count> family_features_{};   ///< see set_features()
     std::array<std::size_t, font_family_count> family_face_ = [] {
         std::array<std::size_t, font_family_count> a{};
         a.fill(static_cast<std::size_t>(-1));
