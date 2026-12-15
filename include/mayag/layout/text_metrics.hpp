@@ -48,6 +48,14 @@ class TextMeasurer {
     /// Advance width of a single line, no wrapping.
     [[nodiscard]] virtual float advance(std::string_view s, const TextStyle& st) const = 0;
 
+    /// Where the ink of `s` (one line) lies horizontally, from the pen's
+    /// start: [left, right). A glyph may draw past its advance (a Nerd
+    /// Font icon two cells wide on a one-cell advance). The default is the
+    /// advance box; a measurer backed by real fonts reports the outlines'.
+    [[nodiscard]] virtual std::pair<float, float> ink_x(std::string_view s, const TextStyle& st) const {
+        return {0.0f, advance(s, st)};
+    }
+
     /// Ascent above the baseline, for `Align::baseline`.
     [[nodiscard]] virtual float ascent(const TextStyle& st) const = 0;
 

@@ -208,7 +208,8 @@ template <ControlContext C>
 [[nodiscard]] inline Node terminal_view(const C& c, std::string_view id, const TermGrid& g, const TermTheme& th,
                                         const TermViewOptions& o, TermMetrics* out_metrics = nullptr) {
     const float dpr = detail::term_dpr(c);
-    const TermCellMetrics cm = term_cell_metrics(detail::term_measurer(c), o.font_size, o.line_height, o.family, dpr);
+    const layout::TextMeasurer& tmeas = detail::term_measurer(c);
+    const TermCellMetrics cm = term_cell_metrics(tmeas, o.font_size, o.line_height, o.family, dpr);
     const float cw = cm.cell_w, ch = cm.cell_h;   // whole device pixels
     // Every edge on a device pixel: the cell (above), the origin and the
     // smooth-scroll offset, so column n starts at exactly origin + n * cw.
@@ -371,18 +372,19 @@ template <ControlContext C>
                 }
             }
             constexpr int kGap = 4;   // this many blank cells end a segment
-            // One shaped node: `cells` columns from `col`, nudged by `shift`.
-            const auto emit = [&](std::string text, int col, int cells, float shift) {
+            // One shaped node: `cells` columns from `col`, nudged by `shift`, at `scale` of the size.
+            const auto emit = [&](std::string text, int col, int cells, float shift, float scale = 1.0f) {
                 // The line box is exactly the cell: the baseline lands where
                 // text_first_baseline puts it for a box `ch` tall (half the
                 // leading above the ascent, half below the descent), which
                 // is where the row's canvas puts the underline and strike.
                 // The grid is cells, not text roles: its size IS the cell metric (cw, ch are
                 // measured from o.font_size), so it is never a tier and never snapped.
-                auto t = text_owned(std::move(text)) | font(o.font_size) | family(o.family) | fg(fa) | ligatures(o.ligatures)
+                const float fs = o.font_size * scale;
+                auto t = text_owned(std::move(text)) | font(fs) | family(o.family) | fg(fa) | ligatures(o.ligatures)
                        | clip_text
                        | cell_grid(cw)   // every cluster exactly its cells: a fallback glyph never shifts the row
-                       | line_height(ch / o.font_size)
+                       | line_height(ch / fs)
                        | (((a.flags & term_attr::bold) != 0) ? bold : weight(FontWeight::regular));
                 Node n = t.build();
                 if ((a.flags & term_attr::italic) != 0) n.style().text.italic = true;
@@ -414,6 +416,38 @@ template <ControlContext C>
                     // its columns -- that cell is shaped alone, centred in them,
                     // so nothing after it moves.
                     const int got = ctext.size() == 1 && static_cast<unsigned char>(ctext[0]) < 0x80u ? 1 : typo::seg::grid_cells(ctext);
+                    // Icons (Nerd Fonts' private-use symbols): a symbol face
+                    // often draws them wider than a cell -- on a one-cell
+                    // advance -- and they spilled over their neighbours. Their
+                    // ink is fitted: into two cells when a blank one follows,
+                    // as Ghostty and kitty allow, else shrunk into its own;
+                    // centred either way.
+                    if (const char32_t ic = term_single_cp(ctext); ic != 0 && term_icon(ic) && got == want) {
+                        TextStyle st;
+                        st.size = o.font_size;
+                        st.family = o.family;
+                        if ((a.flags & term_attr::bold) != 0) st.weight = FontWeight::bold;
+                        const auto [l, r] = tmeas.ink_x(ctext, st);
+                        const float room = static_cast<float>(want) * cw, slack = 0.5f / dpr;
+                        if (r - l > 0.0f && (l < -slack || r > room + slack)) {
+                            const auto blank_after = [&] {
+                                if (k + 1 >= ncols) return false;
+                                const TermCell& nx = row.cells[static_cast<std::size_t>(k + 1)];
+                                return nx.width == 1 && (nx.text.empty() || nx.text == " ");
+                            };
+                            const int span = want == 1 && blank_after() ? 2 : want;
+                            const float scale = std::min(1.0f, static_cast<float>(span) * cw / (r - l));
+                            const float adv = tmeas.advance(ctext, st) * scale;
+                            // the pen sits where cell_grid centres the advance in `want` cells;
+                            // move it so the ink's centre is the span's
+                            const float shift = static_cast<float>(span) * cw * 0.5f - (room - adv) * 0.5f - (l + r) * 0.5f * scale;
+                            if (!text.empty()) emit(std::move(text), from, cells, 0.0f);
+                            text.clear();
+                            cells = 0;
+                            emit(std::string{ctext}, k, want, shift, scale);
+                            continue;
+                        }
+                    }
                     if (got != want) {
                         if (!text.empty()) emit(std::move(text), from, cells, 0.0f);
                         text.clear();

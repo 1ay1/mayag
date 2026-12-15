@@ -144,6 +144,12 @@ inline constexpr std::array<std::uint8_t, 230> kOctants = [] {
     return cp >= 0x1CD00 && cp <= 0x1CDE5;                             // octants
 }
 
+/// A symbol font's icon (Nerd Fonts and kin live in the private-use areas),
+/// which the terminal shrinks to its cell when the face draws it wider.
+[[nodiscard]] constexpr bool term_icon(char32_t cp) noexcept {
+    return (cp >= 0xE000 && cp <= 0xF8FF && !term_drawn(cp)) || (cp >= 0xF0000 && cp <= 0x10FFFD);
+}
+
 /// The codepoint of a cell holding exactly one, or 0.
 [[nodiscard]] constexpr char32_t term_single_cp(std::string_view s) noexcept {
     const auto b = [&](std::size_t i) { return static_cast<char32_t>(static_cast<unsigned char>(s[i])); };

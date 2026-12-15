@@ -2565,6 +2565,23 @@ class StackMeasurer final : public layout::TextMeasurer {
         return s.empty() ? 0.0f : stack_->shaped(s, detail::shape_params_of(st))->width;
     }
 
+    [[nodiscard]] std::pair<float, float> ink_x(std::string_view s, const TextStyle& st) const override {
+        if (s.empty()) return {0.0f, 0.0f};
+        const auto shaped = stack_->shaped(s, detail::shape_params_of(st));
+        float pen = 0.0f, lo = std::numeric_limits<float>::max(), hi = std::numeric_limits<float>::lowest();
+        for (const auto& g : shaped->glyphs) {
+            int xb = 0, yb = 0, w = 0, h = 0;
+            if (const Face* f = stack_->face_at(g.face_index); f != nullptr && f->extents(g.glyph_id, xb, yb, w, h) && w > 0) {
+                const float k = f->scale_for(st.size);
+                lo = std::min(lo, pen + g.offset.x + static_cast<float>(xb) * k);
+                hi = std::max(hi, pen + g.offset.x + static_cast<float>(xb + w) * k);
+            }
+            pen += g.advance;
+        }
+        if (lo > hi) return {0.0f, pen};
+        return {lo, hi};
+    }
+
     // ── bidi-exact editing geometry ──
     //
     // The line is shaped ONCE (contextual forms and kerning included, unlike
