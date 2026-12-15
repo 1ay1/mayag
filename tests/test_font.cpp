@@ -2393,6 +2393,38 @@ void test_emoji_placement() {
 #endif
 }
 
+void test_role_fallbacks() {
+    section("role fallbacks");
+    // two installed faces: one without Han (the role's), one with (its fallback)
+    std::shared_ptr<typo::Face> plain, han;
+    for (const auto& e : typo::system::Database::instance().entries()) {
+        if (plain && han) break;
+        auto f = typo::Face::from_file(e.path, e.face_index);
+        if (!f || f->glyph_for('A') == 0) continue;
+        if (f->glyph_for(0x65E5) != 0) { if (!han) han = std::move(f); }
+        else if (!plain) plain = std::move(f);
+    }
+    if (!plain || !han) { check(true, "no Han face and non-Han face pair installed: skipped"); return; }
+    typo::FontStack stack;
+    stack.add(plain);                                            // the generic chain: no Han in it
+    const std::size_t role = stack.add_family(FontFamily::mono, plain);
+    check(stack.resolve(0x65E5, FontFamily::mono).second == 0, "without fallbacks the role has no Han");
+    const std::size_t fb = stack.add_exclusive(han);
+    check(stack.resolve(0x65E5, FontFamily::mono).second == 0, "an exclusive face serves no role that doesn't name it");
+    stack.set_family_fallbacks(FontFamily::mono, {fb});
+    check(stack.resolve(0x65E5, FontFamily::mono).first == fb && stack.resolve(0x65E5, FontFamily::mono).second != 0,
+          "the role's fallback serves what its face lacks");
+    check(stack.resolve('A', FontFamily::mono).first == role, "the role's own face still comes first");
+    check(stack.resolve(0x65E5, FontFamily::ui).second == 0, "other roles never fall back to it");
+    typo::ShapeParams p{16.0f};
+    p.family = FontFamily::mono;
+    const auto r = stack.shape("A\xe6\x97\xa5", p);
+    check(r.glyphs.size() == 2 && r.glyphs[0].face_index == role && r.glyphs[1].face_index == fb && !r.glyphs[1].missing,
+          "shaping a role's run uses its fallback");
+    stack.set_family_fallbacks(FontFamily::mono, {});
+    check(stack.resolve(0x65E5, FontFamily::mono).second == 0, "clearing the list takes the fallback away");
+}
+
 int main() {
     std::printf("mayag font engine\n=================");
 
@@ -2407,6 +2439,7 @@ int main() {
     test_atlas_churn();
     test_shaping();
     test_fallback();
+    test_role_fallbacks();
     test_line_breaking();
     test_metrics();
     test_rendering();

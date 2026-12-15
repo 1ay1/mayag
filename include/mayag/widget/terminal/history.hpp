@@ -184,7 +184,7 @@ template <ControlContext C>
     const Theme& t = c.theme;
     const auto ink = t.text_primary, paper = t.background, dim = mix(ink, paper, 0.45f);
     const float pfs = t.type_at(b.font_size, Tier::small);
-    const TermCellMetrics pcm = term_cell_metrics(detail::term_measurer(c), pfs, p.view.line_height, p.view.family, detail::term_dpr(c));
+    const TermCellMetrics pcm = term_cell_metrics(detail::term_measurer(c), pfs, p.view.line_height, p.view.family, detail::term_dpr(c), p.view.cell_width);
     const float pcw = pcm.cell_w, pch = pcm.cell_h;   // what terminal_view will draw it at
     const float cw_ = static_cast<float>(p.cols) * pcw + 10.0f + 12.0f;
     TermViewOptions po = p.view;

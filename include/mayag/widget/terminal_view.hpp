@@ -111,6 +111,7 @@ struct TermTheme {
 struct TermViewOptions {
     float font_size = 13.0f;
     float line_height = 1.25f;      ///< multiple of the font size
+    float cell_width = 1.0f;        ///< multiple of the face's advance (glyphs centred in the cell)
     float padding = 8.0f;
     /// Where column 0 starts (logical px); < 0: padding + the mark margin.
     /// An app that centres the grid in its space (equal gaps both sides)
@@ -209,7 +210,7 @@ template <ControlContext C>
                                         const TermViewOptions& o, TermMetrics* out_metrics = nullptr) {
     const float dpr = detail::term_dpr(c);
     const layout::TextMeasurer& tmeas = detail::term_measurer(c);
-    const TermCellMetrics cm = term_cell_metrics(tmeas, o.font_size, o.line_height, o.family, dpr);
+    const TermCellMetrics cm = term_cell_metrics(tmeas, o.font_size, o.line_height, o.family, dpr, o.cell_width);
     const float cw = cm.cell_w, ch = cm.cell_h;   // whole device pixels
     // Every edge on a device pixel: the cell (above), the origin and the
     // smooth-scroll offset, so column n starts at exactly origin + n * cw.
@@ -427,20 +428,20 @@ template <ControlContext C>
                         st.size = o.font_size;
                         st.family = o.family;
                         if ((a.flags & term_attr::bold) != 0) st.weight = FontWeight::bold;
-                        const auto [l, r] = tmeas.ink_x(ctext, st);
+                        const auto [il, ir] = tmeas.ink_x(ctext, st);
                         const float room = static_cast<float>(want) * cw, slack = 0.5f / dpr;
-                        if (r - l > 0.0f && (l < -slack || r > room + slack)) {
+                        if (ir - il > 0.0f && (il < -slack || ir > room + slack)) {
                             const auto blank_after = [&] {
                                 if (k + 1 >= ncols) return false;
                                 const TermCell& nx = row.cells[static_cast<std::size_t>(k + 1)];
                                 return nx.width == 1 && (nx.text.empty() || nx.text == " ");
                             };
                             const int span = want == 1 && blank_after() ? 2 : want;
-                            const float scale = std::min(1.0f, static_cast<float>(span) * cw / (r - l));
+                            const float scale = std::min(1.0f, static_cast<float>(span) * cw / (ir - il));
                             const float adv = tmeas.advance(ctext, st) * scale;
                             // the pen sits where cell_grid centres the advance in `want` cells;
                             // move it so the ink's centre is the span's
-                            const float shift = static_cast<float>(span) * cw * 0.5f - (room - adv) * 0.5f - (l + r) * 0.5f * scale;
+                            const float shift = static_cast<float>(span) * cw * 0.5f - (room - adv) * 0.5f - (il + ir) * 0.5f * scale;
                             if (!text.empty()) emit(std::move(text), from, cells, 0.0f);
                             text.clear();
                             cells = 0;

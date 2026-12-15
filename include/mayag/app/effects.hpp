@@ -125,6 +125,11 @@ template <class Msg> struct LoadFont {
     std::string family;
     bool        all_cuts = true;
     std::function<Msg(std::string)> done;
+    /// On: `family` is a fallback LIST ("Symbols Nerd Font Mono, Noto Sans
+    /// CJK JP") that becomes the faces `role` falls back to before the
+    /// generic chain (typo::system::attach_fallbacks); "" clears it. `done`
+    /// gets the names found, comma-separated.
+    bool        fallbacks = false;
 };
 struct load_font {
     static constexpr std::string_view name = "load_font";
@@ -132,12 +137,12 @@ struct load_font {
     template <class F, class M>
     static auto fmap(F&& f, LoadFont<M> e) -> LoadFont<std::invoke_result_t<F, M>> {
         return {e.role, std::move(e.family), e.all_cuts,
-                [f = std::forward<F>(f), g = std::move(e.done)](std::string s) { return f(g(std::move(s))); }};
+                [f = std::forward<F>(f), g = std::move(e.done)](std::string s) { return f(g(std::move(s))); }, e.fallbacks};
     }
     template <class Id, class F, class M>
     static auto fmap_with(const Id& id, F&& f, LoadFont<M> e) -> LoadFont<std::invoke_result_t<F, const Id&, M>> {
         return {e.role, std::move(e.family), e.all_cuts,
-                [id, f = std::forward<F>(f), g = std::move(e.done)](std::string s) { return f(id, g(std::move(s))); }};
+                [id, f = std::forward<F>(f), g = std::move(e.done)](std::string s) { return f(id, g(std::move(s))); }, e.fallbacks};
     }
 };
 

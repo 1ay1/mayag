@@ -1436,4 +1436,42 @@ inline std::optional<AttachedFamily> attach_family(FontStack& stack, FontFamily 
     return attach_loaded(stack, role, load_family(families));
 }
 
+/// The families of a fallback list ("Symbols Nerd Font Mono, Noto Sans CJK
+/// JP"; commas or newlines between names), each opened with every cut; the
+/// ones not installed are left out. Reads files: keep it off the UI thread.
+[[nodiscard]] inline std::vector<LoadedFamily> load_fallbacks(std::string_view list) {
+    std::vector<LoadedFamily> out;
+    while (!list.empty()) {
+        const std::size_t cut = list.find_first_of(",\n");
+        std::string_view name = list.substr(0, cut);
+        list = cut == std::string_view::npos ? std::string_view{} : list.substr(cut + 1);
+        while (!name.empty() && (name.front() == ' ' || name.front() == '\t' || name.front() == '"')) name.remove_prefix(1);
+        while (!name.empty() && (name.back() == ' ' || name.back() == '\t' || name.back() == '"' || name.back() == '\r')) name.remove_suffix(1);
+        if (name.empty()) continue;
+        if (LoadedFamily f = load_family(name); !f.empty()) out.push_back(std::move(f));
+    }
+    return out;
+}
+
+/// Make `fams` (load_fallbacks) the faces `role` falls back to, in order,
+/// before the generic chain; empty: none. Faces the stack already holds are
+/// reused. Returns the families' names, comma-separated ("" for none).
+inline std::string attach_fallbacks(FontStack& stack, FontFamily role, std::span<const LoadedFamily> fams) {
+    std::vector<std::size_t> at;
+    std::string names;
+    for (const LoadedFamily& f : fams) {
+        if (f.empty()) continue;
+        std::size_t i = 0;
+        if (const auto have = stack.face_index(f.cuts.front().face.get())) i = *have;
+        else {
+            i = stack.add_exclusive(f.cuts.front().face);
+            for (std::size_t k = 1; k < f.cuts.size(); ++k) stack.add_sibling(i, f.cuts[k].face, f.cuts[k].weight, f.cuts[k].italic);
+        }
+        at.push_back(i);
+        names += (names.empty() ? "" : ", ") + f.name;
+    }
+    stack.set_family_fallbacks(role, std::move(at));
+    return names;
+}
+
 }  // namespace mayag::typo::system

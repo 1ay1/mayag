@@ -1138,6 +1138,8 @@ class FontStack : public Shaper {
         f->exclusive_ = exclusive_;
         f->family_face_ = family_face_;
         f->family_names_ = family_names_;
+        f->family_features_ = family_features_;
+        f->family_fallbacks_ = family_fallbacks_;
         return f;
     }
 
@@ -1244,6 +1246,31 @@ class FontStack : public Shaper {
     }
     [[nodiscard]] const std::vector<FeatureSetting>& features(FontFamily role) const noexcept {
         return family_features_[index_of(role)];
+    }
+
+    /// Add a face that serves only the roles that name it as a fallback
+    /// (set_family_fallbacks): a terminal's "Symbols Nerd Font" or its CJK
+    /// face must not start drawing the interface's glyphs. Returns its index.
+    std::size_t add_exclusive(std::shared_ptr<Face> face) {
+        if (face == nullptr) return static_cast<std::size_t>(-1);
+        faces_.push_back(std::move(face));
+        exclusive_.push_back(faces_.size() - 1);
+        clear_shape_cache();
+        return faces_.size() - 1;
+    }
+    /// The faces `role`'s text tries, in order, when its own face lacks a
+    /// glyph -- before the generic fallback chain (kitty's symbol_map,
+    /// Ghostty's repeated font-family, WezTerm's font_with_fallback). Each
+    /// must have been added (add_exclusive / add_family); others are dropped.
+    void set_family_fallbacks(FontFamily role, std::vector<std::size_t> faces) {
+        std::erase_if(faces, [&](std::size_t f) { return f >= faces_.size(); });
+        auto& cur = family_fallbacks_[index_of(role)];
+        if (cur == faces) return;
+        cur = std::move(faces);
+        clear_shape_cache();
+    }
+    [[nodiscard]] const std::vector<std::size_t>& family_fallbacks(FontFamily role) const noexcept {
+        return family_fallbacks_[index_of(role)];
     }
     /// Where `face` already sits in the stack, if it does: re-attaching a
     /// family that was loaded before reuses its faces instead of adding them
@@ -1424,6 +1451,8 @@ class FontStack : public Shaper {
     resolve(std::uint32_t codepoint, FontFamily role = FontFamily::ui) const noexcept {
         if (const std::size_t r = family_face_[index_of(role)]; r < faces_.size() && serves(r, codepoint))
             return {r, faces_[r]->glyph_for(codepoint)};
+        for (const std::size_t f : family_fallbacks_[index_of(role)])
+            if (serves(f, codepoint)) return {f, faces_[f]->glyph_for(codepoint)};
         if (const std::size_t p = preferred_face(codepoint); p < faces_.size() && serves(p, codepoint))
             return {p, faces_[p]->glyph_for(codepoint)};
         for (std::size_t i = 0; i < faces_.size(); ++i) {
@@ -1618,6 +1647,8 @@ class FontStack : public Shaper {
                 };
                 if (fi >= faces_.size() || !fits(fi) || (j > i + 1 && !covers_all(fi))) {
                     std::size_t best = faces_.size();
+                    for (const std::size_t f : family_fallbacks_[index_of(params.family)])   // the role's own first
+                        if (best == faces_.size() && fits(f) && covers_all(f)) best = f;
                     for (std::size_t f = 0; f < faces_.size() && best == faces_.size(); ++f)
                         if (!stands_in(f) && fits(f) && covers_all(f)) best = f;
                     for (std::size_t f = 0; f < faces_.size() && best == faces_.size() && j > i + 1; ++f)
@@ -2423,6 +2454,7 @@ class FontStack : public Shaper {
     mutable Cell<bool>          drawing_;      ///< a DrawLease is held
     std::array<std::string, font_family_count> family_names_{};   ///< see family_name()
     std::array<std::vector<FeatureSetting>, font_family_count> family_features_{};   ///< see set_features()
+    std::array<std::vector<std::size_t>, font_family_count> family_fallbacks_{};    ///< see set_family_fallbacks()
     std::array<std::size_t, font_family_count> family_face_ = [] {
         std::array<std::size_t, font_family_count> a{};
         a.fill(static_cast<std::size_t>(-1));

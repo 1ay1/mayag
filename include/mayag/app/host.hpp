@@ -691,6 +691,21 @@ class window_host {
     std::optional<Msg> handle(LoadFont<Msg> e) {
         static_assert(std::same_as<Msg, typename P::Msg>, "LoadFont answers with the program's Msg");
         if (font_trace()) ::mayag::diag::say("mayag: font  ask   role %zu  '%s'%s\n", index_of(e.role), e.family.c_str(), e.all_cuts ? "" : " (regular)");
+        if (e.fallbacks) {   // a role's fallback list: every family on the list, then attach_fallbacks
+            std::string key = "\x03" + e.family;
+            const std::uint64_t seq = fallback_latest_[index_of(e.role)] = ++font_seq_;
+            if (fallbacks_loaded_.contains(key) || platform::has<W, platform::cap::scripted>) {
+                if (!fallbacks_loaded_.contains(key)) fallbacks_loaded_[key] = typo::system::load_fallbacks(e.family);
+                fonts_done_.push_back({e.role, std::move(key), std::move(e.done), seq, true});
+                return std::nullopt;
+            }
+            if (!font_lane_) font_lane_.emplace(1u);
+            font_jobs_.push_back({e.role, std::move(key), std::move(e.done),
+                                  font_lane_->submit(+[](std::stop_token, std::string list) {
+                                      return FontBox{nullptr, typo::system::load_fallbacks(list)};
+                                  }, std::move(e.family)), seq, true});
+            return std::nullopt;
+        }
         std::string key = font_key(e.family, e.all_cuts);
         const std::uint64_t seq = font_latest_[index_of(e.role)] = ++font_seq_;
         // loaded before, or a scripted window (deterministic): ready now, but
@@ -706,7 +721,7 @@ class window_host {
                               font_lane_->submit(+[](std::stop_token, std::string fam, bool all) {
                                   auto f = std::make_unique<typo::system::LoadedFamily>(typo::system::load_family(fam, all));
                                   if (font_trace()) ::mayag::diag::say("mayag: font  read  '%s'  %zu cuts\n", fam.c_str(), f->cuts.size());
-                                  return FontBox{std::move(f)};
+                                  return FontBox{std::move(f), {}};
                               }, std::move(e.family), e.all_cuts), seq});
         return std::nullopt;
     }
@@ -1713,6 +1728,12 @@ class window_host {
     bool take_fonts(K& k) {
         bool any = false;
         for (auto& d : std::exchange(fonts_done_, {})) {
+            if (d.fallback) {
+                if (d.seq != fallback_latest_[index_of(d.role)]) continue;
+                k.dispatch(d.done(attach_fallbacks(d.role, fallbacks_loaded_[d.key])));
+                any = true;
+                continue;
+            }
             if (d.seq != font_latest_[index_of(d.role)]) continue;   // a later ask for this role wins
             const auto& f = fonts_loaded_[d.key];
             attach_font(d.role, f);
@@ -1722,6 +1743,16 @@ class window_host {
         while (!font_jobs_.empty() && font_jobs_.front().loaded.ready()) {
             FontJob j = std::move(font_jobs_.front());
             font_jobs_.erase(font_jobs_.begin());
+            if (j.fallback) {
+                std::vector<typo::system::LoadedFamily> list;
+                try { if (auto r = j.loaded.try_take()) list = std::move(r->list); } catch (...) {}
+                auto& kept = fallbacks_loaded_[j.key] = std::move(list);
+                if (j.seq != fallback_latest_[index_of(j.role)]) continue;
+                k.dispatch(j.done(attach_fallbacks(j.role, kept)));
+                dirty_ = true;
+                any = true;
+                continue;
+            }
             typo::system::LoadedFamily f;
             try { if (auto r = j.loaded.try_take(); r && r->f) f = std::move(*r->f); } catch (...) {}
             auto& kept = fonts_loaded_[j.key] = std::move(f);
@@ -2332,21 +2363,27 @@ class window_host {
     std::optional<jaal::kernel::pool> clip_lane_;
     std::vector<Paste>  pastes_;
     // LoadFont: families read on the font lane, then kept by (name, cuts)
-    struct FontBox { std::unique_ptr<typo::system::LoadedFamily> f; };
+    struct FontBox {
+        std::unique_ptr<typo::system::LoadedFamily> f;
+        std::vector<typo::system::LoadedFamily>     list;   // a fallback list's families
+    };
     struct FontJob {
         FontFamily                                     role;
         std::string                                    key;
         std::function<typename P::Msg(std::string)>    done;   // runs on the loop
         jaal::kernel::job_result<FontBox>              loaded;
         std::uint64_t                                  seq = 0;   // the ask's order (font_latest_)
+        bool                                           fallback = false;   // LoadFont::fallbacks
     };
     std::optional<jaal::kernel::pool> font_lane_;
     std::vector<FontJob> font_jobs_;
-    struct FontDone { FontFamily role; std::string key; std::function<typename P::Msg(std::string)> done; std::uint64_t seq = 0; };
+    struct FontDone { FontFamily role; std::string key; std::function<typename P::Msg(std::string)> done; std::uint64_t seq = 0; bool fallback = false; };
     std::vector<FontDone> fonts_done_;   // ready at once (cached, scripted): attached by take_fonts
     std::uint64_t font_seq_ = 0;
     std::array<std::uint64_t, font_family_count> font_latest_{};   // per role: the newest ask, the only one shown
+    std::array<std::uint64_t, font_family_count> fallback_latest_{};   // the same, for fallback lists
     std::unordered_map<std::string, typo::system::LoadedFamily> fonts_loaded_;
+    std::unordered_map<std::string, std::vector<typo::system::LoadedFamily>> fallbacks_loaded_;
     [[nodiscard]] static std::string font_key(std::string_view fam, bool all) {
         return std::string{fam} + (all ? "\x01" : "\x02");
     }
@@ -2363,6 +2400,14 @@ class window_host {
         else (void)typo::system::attach_loaded(*cfg_.fonts, role, f);
         memos_.forget_all();
         dirty_ = true;
+    }
+    // A role's fallback list (LoadFont::fallbacks); answers the names found.
+    std::string attach_fallbacks(FontFamily role, const std::vector<typo::system::LoadedFamily>& list) {
+        std::string names = typo::system::attach_fallbacks(*cfg_.fonts, role, list);
+        if (font_trace()) ::mayag::diag::say("mayag: font  in    role %zu  fallbacks '%s'\n", index_of(role), names.c_str());
+        memos_.forget_all();
+        dirty_ = true;
+        return names;
     }
     BusyLoopDetector    busy_{};
     bool                busy_warned_ = false;

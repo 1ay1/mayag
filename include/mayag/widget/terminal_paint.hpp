@@ -57,10 +57,12 @@ struct TermCellMetrics {
 
 /// The cell for `size` px text in `family`, `line_height` times the size
 /// tall, at `dpr` device pixels per logical pixel. The width is the face's
-/// advance rounded to whole device pixels (Ghostty's rounding: a glyph is
-/// centred in its cell, never stretched), the height likewise.
+/// advance times `cell_width` (kitty's modify_font cell_width, Ghostty's
+/// adjust-cell-width), rounded to whole device pixels (Ghostty's rounding: a
+/// glyph is centred in its cell, never stretched), the height likewise.
 [[nodiscard]] inline TermCellMetrics term_cell_metrics(const layout::TextMeasurer& tm, float size, float line_height,
-                                                      FontFamily family = FontFamily::mono, float dpr = 1.0f) {
+                                                      FontFamily family = FontFamily::mono, float dpr = 1.0f,
+                                                      float cell_width = 1.0f) {
     TextStyle st;
     st.size = size;
     st.family = family;
@@ -70,7 +72,7 @@ struct TermCellMetrics {
     const layout::FontVMetrics vm = tm.vmetrics(st);
     TermCellMetrics m;
     m.dpr = k;
-    m.cell_w = std::max(1.0f, std::round(adv * k)) / k;
+    m.cell_w = std::max(1.0f, std::round(adv * (cell_width > 0.0f ? cell_width : 1.0f) * k)) / k;
     m.cell_h = std::max(1.0f, std::round(size * line_height * k)) / k;
     m.ascent = vm.ascent > 0.0f ? vm.ascent : size * 0.8f;
     m.descent = vm.descent > 0.0f ? vm.descent : size * 0.2f;
