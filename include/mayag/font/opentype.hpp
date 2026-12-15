@@ -294,6 +294,16 @@ struct Os2 {
     [[nodiscard]] bool use_typo_metrics() const noexcept { return (fs_selection & 0x080) != 0; }
 };
 
+/// `post` -- only the fields text decoration needs. The position is the
+/// suggested top of the underline relative to the baseline (y-up, so usually
+/// negative); `present` is false when the font has no usable values.
+struct Post {
+    std::int16_t underline_position  = 0;
+    std::int16_t underline_thickness = 0;
+    bool         is_fixed_pitch      = false;
+    bool         present             = false;
+};
+
 // ════════════════════════════════════════════════════════════════════════
 // cmap — character to glyph mapping
 // ════════════════════════════════════════════════════════════════════════
@@ -655,6 +665,7 @@ class FontFile {
     [[nodiscard]] const Hhea& hhea() const noexcept { return hhea_; }
     [[nodiscard]] const Maxp& maxp() const noexcept { return maxp_; }
     [[nodiscard]] const Os2&  os2()  const noexcept { return os2_;  }
+    [[nodiscard]] const Post& post() const noexcept { return post_; }
     [[nodiscard]] const CharMap& cmap() const noexcept { return cmap_; }
 
     [[nodiscard]] std::uint16_t num_glyphs() const noexcept { return maxp_.num_glyphs; }
@@ -761,6 +772,7 @@ class FontFile {
     Hhea                     hhea_;
     Maxp                     maxp_;
     Os2                      os2_;
+    Post                     post_;
     CharMap                  cmap_;
     std::span<const std::uint8_t> hmtx_;
     std::string              family_, subfamily_, full_name_, ps_name_;
@@ -917,6 +929,17 @@ inline std::optional<FontFile> FontFile::parse(std::span<const std::uint8_t> dat
             f.os2_.x_height   = o.i16();
             f.os2_.cap_height = o.i16();
         }
+    }
+
+    // ---- post ----
+    const auto post_data = f.table(tags::post);
+    if (post_data.size() >= 16) {
+        Reader p{post_data};
+        p.skip(4 + 4);                    // version, italicAngle
+        f.post_.underline_position  = p.i16();
+        f.post_.underline_thickness = p.i16();
+        f.post_.is_fixed_pitch      = p.u32() != 0;
+        f.post_.present             = f.post_.underline_thickness > 0;
     }
 
     // ---- cmap ----

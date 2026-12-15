@@ -82,6 +82,7 @@ class PassMeasurer final : public TextMeasurer {
         return inner_.advance(s, st);
     }
     [[nodiscard]] float ascent(const TextStyle& st) const override { return inner_.ascent(st); }
+    [[nodiscard]] FontVMetrics vmetrics(const TextStyle& st) const override { return inner_.vmetrics(st); }
     [[nodiscard]] std::uint32_t layout_pass() const noexcept override { return gen_; }
 
   private:

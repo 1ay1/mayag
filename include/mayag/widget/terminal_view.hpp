@@ -25,6 +25,7 @@
 
 #include "control.hpp"
 #include "quad.hpp"
+#include "terminal_paint.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -161,12 +162,24 @@ struct TermMetrics {
 }
 
 namespace detail {
+/// The context's text measurer and device-pixel ratio (a control context, or
+/// a wrapper holding one as `.c`); the default measurer and 1 without them.
+template <class C>
+[[nodiscard]] const layout::TextMeasurer& term_measurer(const C& c) {
+    if constexpr (requires { c.c.measurer(); }) return c.c.measurer();
+    else if constexpr (requires { c.measurer(); }) return c.measurer();
+    else return layout::default_measurer();
+}
+template <class C>
+[[nodiscard]] float term_dpr(const C& c) {
+    if constexpr (requires { c.c.dpi_scale; }) return c.c.dpi_scale > 0.0f ? c.c.dpi_scale : 1.0f;
+    else if constexpr (requires { c.dpi_scale; }) return c.dpi_scale > 0.0f ? c.dpi_scale : 1.0f;
+    else return 1.0f;
+}
+/// The width of a cell: the face's advance, in whole device pixels.
 template <class C>
 [[nodiscard]] float term_cell_width(const C& c, float size, FontFamily fam = FontFamily::mono) {
-    TextStyle st; st.size = size; st.family = fam;
-    if constexpr (requires { c.c.measurer(); }) { const float w = c.c.measurer().advance("MMMMMMMMMM", st) / 10.0f; if (w > 0) return w; }
-    else if constexpr (requires { c.measurer(); }) { const float w = c.measurer().advance("MMMMMMMMMM", st) / 10.0f; if (w > 0) return w; }
-    return size * 0.6f;
+    return term_cell_metrics(term_measurer(c), size, 1.0f, fam, term_dpr(c)).cell_w;
 }
 [[nodiscard]] inline bool in_spans(const std::vector<TermSpan>& v, int row, int col, int* which = nullptr) {
     for (std::size_t i = 0; i < v.size(); ++i)
@@ -174,177 +187,26 @@ template <class C>
     return false;
 }
 
-// Box drawing (U+2500-257F) as line weights: bits 0-1 left, 2-3 right, 4-5
-// up, 6-7 down; 0 none, 1 light, 2 heavy, 3 double. Dashed variants draw
-// solid; diagonals (2571-2573) are left to the font.
-inline constexpr std::uint8_t kBoxLines[128] = {
-    0x05, 0x0A, 0x50, 0xA0, 0x05, 0x0A, 0x50, 0xA0, 0x05, 0x0A, 0x50, 0xA0, 0x44, 0x48, 0x84, 0x88,
-    0x41, 0x42, 0x81, 0x82, 0x14, 0x18, 0x24, 0x28, 0x11, 0x12, 0x21, 0x22, 0x54, 0x58, 0x64, 0x94,
-    0xA4, 0x68, 0x98, 0xA8, 0x51, 0x52, 0x61, 0x91, 0xA1, 0x62, 0x92, 0xA2, 0x45, 0x46, 0x49, 0x4A,
-    0x85, 0x86, 0x89, 0x8A, 0x15, 0x16, 0x19, 0x1A, 0x25, 0x26, 0x29, 0x2A, 0x55, 0x56, 0x59, 0x5A,
-    0x65, 0x95, 0xA5, 0x66, 0x69, 0x96, 0x99, 0x6A, 0x9A, 0xA6, 0xA9, 0xAA, 0x05, 0x0A, 0x50, 0xA0,
-    0x0F, 0xF0, 0x4C, 0xC4, 0xCC, 0x43, 0xC1, 0xC3, 0x1C, 0x34, 0x3C, 0x13, 0x31, 0x33, 0x5C, 0xF4,
-    0xFC, 0x53, 0xF1, 0xF3, 0x4F, 0xC5, 0xCF, 0x1F, 0x35, 0x3F, 0x5F, 0xF5, 0xFF, 0x44, 0x41, 0x11,
-    0x14, 0x00, 0x00, 0x00, 0x01, 0x10, 0x04, 0x40, 0x02, 0x20, 0x08, 0x80, 0x09, 0x90, 0x06, 0x60,
-};
-
-/// The codepoint of a one-codepoint cell, or 0.
-[[nodiscard]] inline char32_t single_cp(std::string_view s) noexcept {
-    if (s.size() == 3 && (static_cast<unsigned char>(s[0]) & 0xF0) == 0xE0)
-        return (static_cast<char32_t>(s[0] & 0x0F) << 12) | (static_cast<char32_t>(s[1] & 0x3F) << 6) | static_cast<char32_t>(s[2] & 0x3F);
-    return 0;
-}
-
-/// Is this a character the terminal draws itself (box drawing, blocks,
-/// braille)? Drawn as geometry they fill the cell exactly, join their
-/// neighbours, and look the same whatever font is chosen -- or whether it has
-/// them at all (an agent's braille spinner in a font without braille).
-[[nodiscard]] inline bool term_drawn(char32_t cp) noexcept {
-    if (cp >= 0x2500 && cp <= 0x257F) return kBoxLines[cp - 0x2500] != 0;
-    if (cp >= 0x2800 && cp <= 0x28FF) return true;
-    return cp >= 0x2580 && cp <= 0x259F;
-}
-
-/// Dashed box lines: how many dashes, and whether vertical. 0: not dashed.
-[[nodiscard]] inline int term_dashes(char32_t cp, bool& vertical) noexcept {
-    if (cp >= 0x2504 && cp <= 0x250B) { vertical = ((cp - 0x2504) / 2) % 2 == 1; return cp < 0x2508 ? 3 : 4; }   // ┄┅┆┇ ┈┉┊┋
-    if (cp >= 0x254C && cp <= 0x254F) { vertical = cp >= 0x254E; return 2; }                                    // ╌╍╎╏
-    return 0;
-}
-
-/// Draw a box-drawing or block character into the cell at (x, y). Lines meet
-/// exactly at the cell centre and run to the cell edges, so neighbouring
-/// cells join with no gap whatever the line height, which a font glyph can't
-/// promise (it was designed for the font's own line height).
-template <class Rect, class Arc>
-void term_draw_cell(char32_t cp, float x, float y, float cw, float ch, Color<Srgb> col, Rect&& rect, Arc&& arc) {
-    const auto snap = [](float v) { return std::round(v * 2.0f) / 2.0f; };
-    if (cp >= 0x2800 && cp <= 0x28FF) {
-        // Braille: a 2x4 grid of dots, bits 0-2 left column top-down, 3-5
-        // right, 6 left bottom, 7 right bottom. Square dots on whole pixels,
-        // a little over half a slot wide, centred in their slots.
-        const unsigned bits = static_cast<unsigned>(cp - 0x2800);
-        static constexpr int col_of[8] = {0, 0, 0, 1, 1, 1, 0, 1}, row_of[8] = {0, 1, 2, 0, 1, 2, 3, 3};
-        const float d = std::max(1.0f, std::round(std::min(cw * 0.5f, ch * 0.25f) * 0.55f));
-        for (int i = 0; i < 8; ++i) {
-            if (!(bits & (1u << i))) continue;
-            const float sx = std::round(x + cw * (0.25f + 0.5f * static_cast<float>(col_of[i])) - d * 0.5f);
-            const float sy = std::round(y + ch * (0.125f + 0.25f * static_cast<float>(row_of[i])) - d * 0.5f);
-            rect(sx, sy, d, d, col);
-        }
-        return;
-    }
-    if (bool vertical = false; const int n = term_dashes(cp, vertical)) {
-        // dashes: n equal segments with gaps, centred so a run of them keeps
-        // an even rhythm across cells (they used to draw solid)
-        const float t = std::max(1.0f, snap(cw * 0.12f)) * ((cp - 0x2500) % 2 == 1 ? 2.0f : 1.0f);   // odd codepoints are heavy
-        const float len = vertical ? ch : cw, seg = len / static_cast<float>(n), dash = seg * 0.65f;
-        for (int i = 0; i < n; ++i) {
-            const float a = snap((vertical ? y : x) + seg * static_cast<float>(i) + (seg - dash) * 0.5f);
-            const float b = snap((vertical ? y : x) + seg * static_cast<float>(i) + (seg + dash) * 0.5f);
-            if (vertical) rect(snap(x + cw * 0.5f) - t / 2, a, t, b - a, col);
-            else rect(a, snap(y + ch * 0.5f) - t / 2, b - a, t, col);
-        }
-        return;
-    }
-    if (cp >= 0x2580) {
-        const auto frac = [&](float fx, float fy, float fw, float fh, float a = 1.0f) {
-            const float x0 = snap(x + cw * fx), y0 = snap(y + ch * fy);
-            const float x1 = snap(x + cw * (fx + fw)), y1 = snap(y + ch * (fy + fh));
-            rect(x0, y0, x1 - x0, y1 - y0, a < 1.0f ? col.fade(a) : col);
-        };
-        const unsigned k = static_cast<unsigned>(cp - 0x2580);
-        if (k == 0) frac(0, 0, 1, 0.5f);                                           // ▀
-        else if (k <= 8) frac(0, 1.0f - static_cast<float>(k) / 8.0f, 1, static_cast<float>(k) / 8.0f);   // ▁..█
-        else if (k <= 15) frac(0, 0, static_cast<float>(16 - k) / 8.0f, 1);      // ▉..▏
-        else if (k == 16) frac(0.5f, 0, 0.5f, 1);                                // ▐
-        else if (k <= 19) frac(0, 0, 1, 1, 0.25f * static_cast<float>(k - 16));  // ░▒▓
-        else if (k == 20) frac(0, 0, 1, 0.125f);                                 // ▔
-        else if (k == 21) frac(0.875f, 0, 0.125f, 1);                            // ▕
-        else {
-            // Quadrants ▖▗▘▙▚▛▜▝▞▟: bits UL 1, UR 2, LL 4, LR 8.
-            static constexpr std::uint8_t q[10] = {4, 8, 1, 1 | 4 | 8, 1 | 8, 1 | 2 | 4, 1 | 2 | 8, 2, 2 | 4, 2 | 4 | 8};
-            const std::uint8_t b = q[k - 22];
-            if (b & 1) frac(0, 0, 0.5f, 0.5f);
-            if (b & 2) frac(0.5f, 0, 0.5f, 0.5f);
-            if (b & 4) frac(0, 0.5f, 0.5f, 0.5f);
-            if (b & 8) frac(0.5f, 0.5f, 0.5f, 0.5f);
-        }
-        return;
-    }
-    const std::uint8_t e = kBoxLines[cp - 0x2500];
-    const int L = e & 3, R = (e >> 2) & 3, U = (e >> 4) & 3, D = (e >> 6) & 3;
-    const float t1 = std::max(1.0f, snap(cw * 0.12f));
-    const float cx = snap(x + cw * 0.5f), cy = snap(y + ch * 0.5f);
-    const auto weight = [&](int w) { return w == 2 ? t1 * 2.0f : t1; };
-    // Rounded corners ╭╮╯╰: a quarter circle plus the straight remainder.
-    if (cp >= 0x256D && cp <= 0x2570) {
-        const float rr = snap(std::min(cw, ch) * 0.5f);
-        const int corner = static_cast<int>(cp - 0x256D);     // 0 ╭ 1 ╮ 2 ╯ 3 ╰
-        const float sx = (corner == 0 || corner == 3) ? 1.0f : -1.0f;   // arc opens toward +x?
-        const float sy = (corner == 0 || corner == 1) ? 1.0f : -1.0f;   // ... toward +y?
-        arc(cx + sx * rr, cy + sy * rr, rr, t1, corner, col);
-        // Straight parts from the arc's ends to the cell edges.
-        if (sx > 0) rect(cx + rr, cy - t1 / 2, x + cw - (cx + rr), t1, col);
-        else rect(x, cy - t1 / 2, cx - rr - x, t1, col);
-        if (sy > 0) rect(cx - t1 / 2, cy + rr, t1, y + ch - (cy + rr), col);
-        else rect(cx - t1 / 2, y, t1, cy - rr - y, col);
-        return;
-    }
-    // Half of the widest vertical / horizontal stroke, so joins overlap.
-    const auto half_v = [&] { return std::max(U == 3 || D == 3 ? t1 * 1.5f : weight(std::max(U, D)) / 2, 0.0f); };
-    const auto half_h = [&] { return std::max(L == 3 || R == 3 ? t1 * 1.5f : weight(std::max(L, R)) / 2, 0.0f); };
-    const auto hseg = [&](float x0, float x1, int w) {
-        if (w == 3) { rect(x0, cy - t1 * 1.5f, x1 - x0, t1, col); rect(x0, cy + t1 * 0.5f, x1 - x0, t1, col); }
-        else if (w > 0) rect(x0, cy - weight(w) / 2, x1 - x0, weight(w), col);
-    };
-    const auto vseg = [&](float y0, float y1, int w) {
-        if (w == 3) { rect(cx - t1 * 1.5f, y0, t1, y1 - y0, col); rect(cx + t1 * 0.5f, y0, t1, y1 - y0, col); }
-        else if (w > 0) rect(cx - weight(w) / 2, y0, weight(w), y1 - y0, col);
-    };
-    const float hv = (U || D) ? half_v() : 0.0f, hh = (L || R) ? half_h() : 0.0f;
-    // Double lines: two strokes per arm, each ending where it meets the
-    // stroke of the perpendicular arm on ITS side, so corners and tees join
-    // inner-to-inner and outer-to-outer (╔ ╦ ╬) instead of crossing.
-    const float o_lo = t1 * 1.5f, o_hi = t1 * 0.5f;   // stroke offsets from the centre line
-    const auto dbl_h = [&](bool left_arm) {
-        for (int s = -1; s <= 1; s += 2) {
-            const float y0 = s < 0 ? cy - o_lo : cy + o_hi;
-            const int V = s < 0 ? U : D;
-            const float reach = V == 3 ? -o_hi : V > 0 ? weight(V) / 2 : o_lo;   // how far past the centre
-            if (left_arm) rect(x, y0, cx + reach - x, t1, col);
-            else rect(cx - reach, y0, x + cw - (cx - reach), t1, col);
-        }
-    };
-    const auto dbl_v = [&](bool up_arm) {
-        for (int s = -1; s <= 1; s += 2) {
-            const float x0 = s < 0 ? cx - o_lo : cx + o_hi;
-            const int H = s < 0 ? L : R;
-            const float reach = H == 3 ? -o_hi : H > 0 ? weight(H) / 2 : o_lo;
-            if (up_arm) rect(x0, y, t1, cy + reach - y, col);
-            else rect(x0, cy - reach, t1, y + ch - (cy - reach), col);
-        }
-    };
-    if (L == 3) dbl_h(true); else hseg(x, cx + (L ? hv : 0.0f), L);
-    if (R == 3) dbl_h(false); else hseg(cx - (R ? hv : 0.0f), x + cw, R);
-    if (U == 3) dbl_v(true); else vseg(y, cy + (U ? hh : 0.0f), U);
-    if (D == 3) dbl_v(false); else vseg(cy - (D ? hh : 0.0f), y + ch, D);
-}
 }  // namespace detail
 
 template <ControlContext C>
 [[nodiscard]] inline Node terminal_view(const C& c, std::string_view id, const TermGrid& g, const TermTheme& th,
                                         const TermViewOptions& o, TermMetrics* out_metrics = nullptr) {
-    const float cw = detail::term_cell_width(c, o.font_size, o.family);
-    const float ch = std::round(o.font_size * o.line_height);
+    const float dpr = detail::term_dpr(c);
+    const TermCellMetrics cm = term_cell_metrics(detail::term_measurer(c), o.font_size, o.line_height, o.family, dpr);
+    const float cw = cm.cell_w, ch = cm.cell_h;   // whole device pixels
+    // Every edge on a device pixel: the cell (above), the origin and the
+    // smooth-scroll offset, so column n starts at exactly origin + n * cw.
+    const auto snap = [&](float v) { return std::round(v * dpr) / dpr; };
     const float margin = o.marks ? 10.0f : 0.0f;
-    const float ox = o.origin_x >= 0.0f ? o.origin_x : o.padding + margin, oy = o.padding;
+    const float ox = snap(o.origin_x >= 0.0f ? o.origin_x : o.padding + margin), oy = snap(o.padding);
+    const float yoff = snap(o.y_offset);
     if (out_metrics != nullptr) {
         out_metrics->cell_w = cw; out_metrics->cell_h = ch;
         out_metrics->origin_x = ox; out_metrics->origin_y = oy;
     }
     const auto col_x = [&](int col) { return ox + static_cast<float>(col) * cw; };
-    const auto row_y = [&](int row) { return oy + o.y_offset + static_cast<float>(row) * ch; };
+    const auto row_y = [&](int row) { return oy + yoff + static_cast<float>(row) * ch; };
     const auto bright = [&](Color<Srgb> col, bool is_bold) {
         return is_bold && th.bold_brighten > 0.0f ? mix(col, colors::white, th.bold_brighten) : col;
     };
@@ -352,15 +214,6 @@ template <ControlContext C>
     std::vector<Node> layers;
     const auto rect = [&](float x, float y, float w, float h, Color<Srgb> col, float r = 0.0f) {
         layers.push_back((box() | size(std::max(w, 0.0f), std::max(h, 0.0f)) | bg(col) | radius(r) | absolute(x, y)).build());
-    };
-    // A quarter of a ring centred on (ax, ay): a clip window over one corner
-    // of a rounded, bordered square. corner: 0 ╭ (top-left quarter) 1 ╮ 2 ╯ 3 ╰.
-    const auto arc = [&](float ax, float ay, float rr, float thick, int corner, Color<Srgb> col) {
-        const float d = 2.0f * rr + thick, half = rr + thick / 2;
-        const float qx = (corner == 0 || corner == 3) ? ax - half : ax;
-        const float qy = (corner == 0 || corner == 1) ? ay - half : ay;
-        Node ring = (box() | size(d, d) | border(thick, col) | radius(half) | absolute(ax - half - qx, ay - half - qy)).build();
-        layers.push_back((z(node(std::move(ring))) | size(half, half) | clip | absolute(qx, qy)).build());
     };
 
     const int nrows = std::min(g.rows, static_cast<int>(g.lines.size()));
@@ -373,7 +226,8 @@ template <ControlContext C>
     // must). Built at the origin and placed by `absolute`.
     const std::uint64_t frame_key = [&] {
         MemoKey k;
-        k.add(cw).add(ch).add(ox).add(oy).add(o.font_size).add(o.marks).add(o.padding)
+        k.add(cw).add(ch).add(ox).add(oy).add(o.font_size).add(o.marks).add(o.padding).add(dpr)
+         .add(cm.ascent).add(cm.descent).add(cm.underline_top).add(cm.underline_size).add(cm.strike_top)
          .add(static_cast<int>(o.family)).add(g.hover_link).add(g.current_match).add(g.cols)
          .add(th.fg).add(th.bg).add(th.selection_bg).add(th.selection_fg).add(th.match_bg).add(th.match_current_bg)
          .add(th.match_current_fg).add(th.link).add(th.bold_brighten).add(th.mark_prompt).add(th.mark_ok)
@@ -408,7 +262,13 @@ template <ControlContext C>
             rect(ox - margin, y + 2, 3, ch - 4, rgb_of(mc), 1.5f);   // the mark sits in the gutter just left of column 0
         }
 
-        // ── backgrounds: merged runs of equal colour ──
+        // ── backgrounds: merged runs of equal colour, painted with the
+        // drawn characters and decorations by the row's canvases ──
+        auto below = std::make_shared<TermRowPaint>();   // under the text: backgrounds
+        auto over = std::make_shared<TermRowPaint>();    // above it: drawn characters, decorations
+        below->m = over->m = cm;
+        below->cols = over->cols = g.cols;
+        const std::size_t below_at = layers.size();
         int run_start = 0;
         Color<Srgb> run_bg{};
         bool run_on = false;
@@ -427,7 +287,7 @@ template <ControlContext C>
             const auto [has, colr] = col < ncols ? cell_bg(col) : std::pair<bool, Color<Srgb>>{false, {}};
             const bool same = has == run_on && (!has || colr == run_bg);
             if (!same) {
-                if (run_on) rect(col_x(run_start), y, static_cast<float>(col - run_start) * cw, ch, run_bg);
+                if (run_on) below->fills.push_back({run_start, col, run_bg});
                 run_start = col; run_bg = colr; run_on = has;
             }
         }
@@ -477,49 +337,52 @@ template <ControlContext C>
             const auto blank_at = [&](int k) {
                 const TermCell& cell = row.cells[static_cast<std::size_t>(k)];
                 if (cell.width == 0) return true;
-                if (const char32_t cp = detail::single_cp(cell.text); cp != 0 && detail::term_drawn(cp)) return true;
+                if (const char32_t cp = term_single_cp(cell.text); cp != 0 && term_drawn(cp)) return true;
                 return cell.text.empty() || cell.text == " ";
             };
             for (int k = c0; k < c1; ++k) {
                 const TermCell& cell = row.cells[static_cast<std::size_t>(k)];
                 if (cell.width == 0 || hidden_run) continue;
-                if (const char32_t cp = detail::single_cp(cell.text); cp != 0 && detail::term_drawn(cp))
-                    detail::term_draw_cell(cp, col_x(k), y, cw, ch, fa, rect, arc);
+                if (const char32_t cp = term_single_cp(cell.text); cp != 0 && term_drawn(cp)) {
+                    // opaque, so strokes that meet (overlapping at a join)
+                    // never show a darker seam: faint is pre-mixed with what is under it
+                    Color<Srgb> fc = fa;
+                    if (fc.a < 0.999f) {
+                        const auto [has_bg, ub] = cell_bg(k);
+                        fc = mix(has_bg ? ub : rgb_of(th.bg), Color<Srgb>{fa.c0, fa.c1, fa.c2, 1.0f}, fa.a);
+                    }
+                    over->cells.push_back({k, cp, fc});
+                }
             }
-            // strikethrough is drawn across the text node: keep the run whole
-            const bool whole = (a.flags & term_attr::strike) != 0;
             constexpr int kGap = 4;   // this many blank cells end a segment
             int s = c0;
             while (!hidden_run && s < c1) {
-                if (!whole) while (s < c1 && blank_at(s)) ++s;
+                while (s < c1 && blank_at(s)) ++s;
                 if (s >= c1) break;
                 int e = s, last = s, gap = 0;   // last: one past the last non-blank cell
                 for (; e < c1; ++e) {
-                    if (blank_at(e)) { if (!whole && ++gap >= kGap) break; }
+                    if (blank_at(e)) { if (++gap >= kGap) break; }
                     else { gap = 0; last = e + 1; }
                 }
-                if (whole) last = c1;
                 std::string text;
                 for (int k = s; k < last; ++k) {
                     const TermCell& cell = row.cells[static_cast<std::size_t>(k)];
                     if (cell.width == 0) continue;
-                    if (const char32_t cp = detail::single_cp(cell.text); cp != 0 && detail::term_drawn(cp)) { text += ' '; continue; }
+                    if (const char32_t cp = term_single_cp(cell.text); cp != 0 && term_drawn(cp)) { text += ' '; continue; }
                     text += cell.text.empty() ? std::string{" "} : cell.text;
                 }
-                // line_height(0): the font's natural line box (ascent +
-                // descent + gap), centred in the cell below -- the baseline
-                // Windows Terminal and every native terminal use. The 1.4
-                // default made the box taller than the cell, with all the
-                // extra leading under the glyphs, so text rode 2 px high.
+                // The line box is exactly the cell: the baseline lands where
+                // text_first_baseline puts it for a box `ch` tall (half the
+                // leading above the ascent, half below the descent), which
+                // is where the row's canvas puts the underline and strike.
                 // The grid is cells, not text roles: its size IS the cell metric (cw, ch are
                 // measured from o.font_size), so it is never a tier and never snapped.
                 auto t = text_owned(std::move(text)) | font(o.font_size) | family(o.family) | fg(fa) | no_ligatures | clip_text
                        | cell_grid(cw)   // every cluster exactly its cells: a fallback glyph never shifts the row
-                       | line_height(0.0f)
+                       | line_height(ch / o.font_size)
                        | (((a.flags & term_attr::bold) != 0) ? bold : weight(FontWeight::regular));
                 Node n = t.build();
                 if ((a.flags & term_attr::italic) != 0) n.style().text.italic = true;
-                if (whole) n.style().text.strikethrough = true;
                 // A wide char's node spans both of its cells.
                 const int span = last - s + ((last > s && row.cells[static_cast<std::size_t>(last - 1)].width == 2) ? 1 : 0);
                 const float w = static_cast<float>(std::max(span, a.width == 2 ? 2 : 1)) * cw;
@@ -538,29 +401,19 @@ template <ControlContext C>
                                   | cursor(CursorShape::pointer)).build());
             const bool link_hover = a.link != 0 && a.link == g.hover_link;
             const TermUnderline ul = link_hover ? TermUnderline::single : a.ul_style;
+            using Deco = TermRowPaint::Deco;
             if (ul != TermUnderline::none) {
-                const float uy = y + ch - std::max(2.0f, ch * 0.12f);
-                switch (ul) {
-                    case TermUnderline::double_:
-                        rect(col_x(c0), uy - 2, run_w, 1, ulc); rect(col_x(c0), uy + 1, run_w, 1, ulc); break;
-                    case TermUnderline::curly:
-                        // A zig-zag of short dashes alternating height reads as a wave at text size.
-                        for (float x = 0; x < run_w; x += 4.0f)
-                            rect(col_x(c0) + x, uy + (static_cast<int>(x / 4.0f) % 2 ? 1.0f : -1.0f), 4.0f, 1.3f, ulc);
-                        break;
-                    case TermUnderline::dotted:
-                        for (float x = 0; x < run_w; x += 3.0f) rect(col_x(c0) + x, uy, 1.5f, 1.5f, ulc);
-                        break;
-                    case TermUnderline::dashed:
-                        for (float x = 0; x < run_w; x += 6.0f) rect(col_x(c0) + x, uy, 4.0f, 1.2f, ulc);
-                        break;
-                    default: rect(col_x(c0), uy, run_w, 1.2f, ulc); break;
-                }
+                const Deco kind = ul == TermUnderline::double_ ? Deco::double_ : ul == TermUnderline::curly ? Deco::curly
+                                : ul == TermUnderline::dotted ? Deco::dotted : ul == TermUnderline::dashed ? Deco::dashed : Deco::single;
+                over->lines.push_back({c0, c1, kind, ulc});
             }
-            if ((a.flags & term_attr::overline) != 0) rect(col_x(c0), y + 1, run_w, 1, fa);
+            if ((a.flags & term_attr::strike) != 0 && !hidden_run) over->lines.push_back({c0, c1, Deco::strike, fa});
+            if ((a.flags & term_attr::overline) != 0) over->lines.push_back({c0, c1, Deco::overline, fa});
             c0 = c1;
         }
         (void)runs;
+        if (!below->empty()) layers.insert(layers.begin() + static_cast<std::ptrdiff_t>(below_at), term_row_canvas(std::move(below), ox, y));
+        if (!over->empty()) layers.push_back(term_row_canvas(std::move(over), ox, y));
         // sized by the GRID, not the view: a view resized around an unchanged
         // grid (a pane edge being dragged) keeps every row's layout and paint
         return (z(h_list(std::move(layers))) | size(row_extent.x, row_extent.y) | absolute(0.0f, 0.0f)).build();
@@ -571,7 +424,7 @@ template <ControlContext C>
     // ── cursor ──
     const bool moving = std::fabs(o.cursor_dx) > 0.02f || std::fabs(o.cursor_dy) > 0.02f;
     if (o.focused && o.cursor_trail_a > 0.0f) {   // the trail: one shape from where it was to the cell
-        const auto at = [&](int i) { return Vec2{ox + o.cursor_trail_x[i] * cw, oy + o.y_offset + o.cursor_trail_y[i] * ch}; };
+        const auto at = [&](int i) { return Vec2{ox + o.cursor_trail_x[i] * cw, oy + yoff + o.cursor_trail_y[i] * ch}; };
         layers.push_back(quad_node(at(0), at(1), at(2), at(3), rgb_of(th.cursor, std::clamp(o.cursor_trail_a, 0.0f, 1.0f))));
     }
     if (g.cursor_visible && g.cursor_row >= 0 && g.cursor_row < nrows && (o.cursor_on || !o.focused || moving)) {
@@ -585,19 +438,34 @@ template <ControlContext C>
         const float w = (under && under->width == 2 ? 2.0f : 1.0f) * cw;
         const float ca = std::clamp(o.focused ? o.cursor_alpha : 1.0f, 0.0f, 1.0f);
         const Color<Srgb> cc = rgb_of(th.cursor, ca);
+        // weights in whole device pixels: a bar a little heavier than the
+        // font's stems, the hollow box at their weight
+        const float bar = std::max(1.0f, std::round(std::max(1.5f, cm.underline_size * 1.5f) * dpr)) / dpr;
+        const float hair = std::max(1.0f, std::round(cm.underline_size * dpr)) / dpr;
         if (!o.focused) {   // hollow box: the pane is not receiving keys
-            layers.push_back((box() | size(w, ch) | border(1.2f, cc) | absolute(x, y)).build());
+            layers.push_back((box() | size(w, ch) | border(hair, cc) | absolute(x, y)).build());
         } else if (g.cursor_shape == TermCursorShape::beam) {
-            rect(x, y + 1, 2, ch - 2, cc);
+            rect(x, y, bar, ch, cc);
         } else if (g.cursor_shape == TermCursorShape::underscore) {
-            rect(x, y + ch - 3, w, 2.5f, cc);
+            // on the font's underline, where an underlined cell's line is
+            const float uy = std::min(snap(cm.baseline() - cm.underline_top), ch - bar);
+            rect(x, y + uy, w, bar, cc);
         } else {
             rect(x, y, w, ch, cc);
-            if (!moving && under != nullptr && !under->text.empty() && under->text != " ")
-                layers.push_back((h(text_owned(under->text) | font(o.font_size) | family(o.family) | fg(rgb_of(th.cursor_text, ca)) | no_ligatures
-                                    | line_height(0.0f)
-                                    | (((under->flags & term_attr::bold) != 0) ? bold : weight(FontWeight::regular)))
-                                  | size(w + cw, ch) | align(Align::center) | absolute(x, y)).build());
+            const Color<Srgb> ct = rgb_of(th.cursor_text, ca);
+            if (moving || under == nullptr || under->text.empty() || under->text == " ") {
+            } else if (const char32_t cp = term_single_cp(under->text); cp != 0 && term_drawn(cp)) {
+                auto p = std::make_shared<TermRowPaint>();   // drawn, as in the row, in the cursor's text colour
+                p->m = cm; p->cols = 1;
+                p->cells.push_back({0, cp, ct});
+                layers.push_back(term_row_canvas(std::move(p), x, y));
+            } else {
+                Node n = (text_owned(under->text) | font(o.font_size) | family(o.family) | fg(ct) | no_ligatures | clip_text
+                          | cell_grid(cw) | line_height(ch / o.font_size)
+                          | (((under->flags & term_attr::bold) != 0) ? bold : weight(FontWeight::regular))).build();
+                if ((under->flags & term_attr::italic) != 0) n.style().text.italic = true;
+                layers.push_back((h(node(std::move(n))) | size(w + cw, ch) | align(Align::center) | absolute(x, y)).build());
+            }
         }
         // IME preedit: underlined composition at the cursor.
         if (!g.preedit.empty()) {

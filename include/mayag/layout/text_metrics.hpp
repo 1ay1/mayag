@@ -28,6 +28,15 @@ struct LineMetrics {
     float advance  = 0.0f;   ///< total width
 };
 
+/// A face's vertical metrics at a size, in the style's (logical) px. The
+/// decoration fields are y-up from the baseline to the stroke's top edge.
+struct FontVMetrics {
+    float ascent = 0.0f, descent = 0.0f, line_gap = 0.0f;
+    float x_height = 0.0f, cap_height = 0.0f;
+    float underline_top = 0.0f, underline_size = 0.0f;
+    float strike_top = 0.0f, strike_size = 0.0f;
+};
+
 class TextMeasurer {
   public:
     virtual ~TextMeasurer() = default;
@@ -41,6 +50,22 @@ class TextMeasurer {
 
     /// Ascent above the baseline, for `Align::baseline`.
     [[nodiscard]] virtual float ascent(const TextStyle& st) const = 0;
+
+    /// The face's vertical and decoration metrics. The default is derived
+    /// from ascent() with conventional proportions; a measurer backed by
+    /// real fonts reports theirs.
+    [[nodiscard]] virtual FontVMetrics vmetrics(const TextStyle& st) const {
+        FontVMetrics m;
+        m.ascent = ascent(st);
+        m.descent = st.size * 0.22f;
+        m.x_height = m.ascent * 0.52f;
+        m.cap_height = m.ascent * 0.72f;
+        m.underline_size = st.size * 0.06f;
+        m.underline_top = -m.descent * 0.35f;
+        m.strike_size = m.underline_size;
+        m.strike_top = m.x_height * 0.5f + m.strike_size * 0.5f;
+        return m;
+    }
 
     /// Nonzero inside a layout_tree() pass: lets measure() memoise per node.
     [[nodiscard]] virtual std::uint32_t layout_pass() const noexcept { return 0; }

@@ -69,6 +69,13 @@ struct FaceMetrics {
     float cap_height  = 0.0f;
     float underline_position  = 0.0f;
     float underline_thickness = 0.0f;
+    /// The font's OWN decoration metrics (post, OS/2), y-up from the
+    /// baseline to the stroke's TOP edge, with a fallback derived from the
+    /// other metrics when the font has none. What a terminal draws its
+    /// underline / strikethrough from, so they sit where the type designer
+    /// put them and weigh what the stems weigh.
+    float underline_top  = 0.0f, underline_size = 0.0f;
+    float strike_top     = 0.0f, strike_size    = 0.0f;
 };
 
 /// Where the first baseline sits below the top of a text box `line_h` tall:
@@ -299,6 +306,20 @@ class Face {
         m.cap_height  = os2.cap_height != 0 ? static_cast<float>(os2.cap_height) * s : m.ascent * 0.72f;
         m.underline_position  = -m.descent * 0.5f;
         m.underline_thickness = num::max(size_px * 0.06f, 1.0f);
+        if (const auto& post = file_.post(); post.present) {
+            m.underline_size = static_cast<float>(post.underline_thickness) * s;
+            m.underline_top  = static_cast<float>(post.underline_position) * s;
+        } else {
+            m.underline_size = size_px * 0.06f;
+            m.underline_top  = -m.descent * 0.35f;
+        }
+        if (os2.present && os2.y_strikeout_size > 0) {
+            m.strike_size = static_cast<float>(os2.y_strikeout_size) * s;
+            m.strike_top  = static_cast<float>(os2.y_strikeout_position) * s;
+        } else {
+            m.strike_size = m.underline_size;
+            m.strike_top  = m.x_height * 0.5f + m.strike_size * 0.5f;
+        }
         return m;
     }
 
@@ -2600,6 +2621,14 @@ class StackMeasurer final : public layout::TextMeasurer {
     [[nodiscard]] float ascent(const TextStyle& st) const override {
         const FaceMetrics fm = stack_->metrics(st.size, st.family);
         return text_first_baseline(fm, st.line_height > 0.0f ? st.size * st.line_height : fm.line_height);
+    }
+
+    [[nodiscard]] layout::FontVMetrics vmetrics(const TextStyle& st) const override {
+        const FaceMetrics fm = stack_->metrics(st.size, st.family);
+        return {.ascent = fm.ascent, .descent = fm.descent, .line_gap = fm.line_gap,
+                .x_height = fm.x_height, .cap_height = fm.cap_height,
+                .underline_top = fm.underline_top, .underline_size = fm.underline_size,
+                .strike_top = fm.strike_top, .strike_size = fm.strike_size};
     }
 
     [[nodiscard]] Vec2 measure(std::string_view s, const TextStyle& st,
