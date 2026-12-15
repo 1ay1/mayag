@@ -155,6 +155,12 @@ struct TermViewOptions {
     float y_offset = 0.0f;
     /// Glow under the cursor (0..1), for a cursor that reads as a light source.
     float cursor_glow = 0.0f;
+    /// What to draw: everything, or one half of the grid so a host can slot
+    /// pictures between them (kitty's z < 0: over cell backgrounds, under
+    /// the text) -- `backgrounds` is the cell colours and the marks;
+    /// `text` the rest (glyphs, decorations, cursor, overlays).
+    enum class Layer : std::uint8_t { all, backgrounds, text };
+    Layer layer = Layer::all;
 };
 
 /// Geometry of the last draw, for hit testing and for sizing the pty
@@ -248,7 +254,7 @@ template <ControlContext C>
          .add(static_cast<int>(o.family)).add(o.ligatures).add(o.font_key).add(g.hover_link).add(g.current_match).add(g.cols)
          .add(th.fg).add(th.bg).add(th.selection_bg).add(th.selection_fg).add(th.match_bg).add(th.match_current_bg)
          .add(th.match_current_fg).add(th.link).add(th.bold_brighten).add(th.mark_prompt).add(th.mark_ok)
-         .add(th.mark_error).add(th.mark_running).add(th.min_contrast);
+         .add(th.mark_error).add(th.mark_running).add(th.min_contrast).add(static_cast<int>(o.layer));
         return static_cast<std::uint64_t>(k);
     }();
     const auto row_key = [&](int r, const TermRowView& row, float y) {
@@ -484,14 +490,25 @@ template <ControlContext C>
             c0 = c1;
         }
         (void)runs;
-        if (!below->empty()) layers.insert(layers.begin() + static_cast<std::ptrdiff_t>(below_at), term_row_canvas(std::move(below), ox, y));
-        if (!over->empty()) layers.push_back(term_row_canvas(std::move(over), ox, y));
+        if (o.layer == TermViewOptions::Layer::backgrounds) {   // the cell colours (and the mark) alone
+            layers.resize(below_at);
+            if (!below->empty()) layers.push_back(term_row_canvas(std::move(below), ox, y));
+        } else {
+            if (o.layer == TermViewOptions::Layer::text)   // no backgrounds, no mark: the other layer has them
+                layers.erase(layers.begin(), layers.begin() + static_cast<std::ptrdiff_t>(below_at));
+            else if (!below->empty())
+                layers.insert(layers.begin() + static_cast<std::ptrdiff_t>(below_at), term_row_canvas(std::move(below), ox, y));
+            if (!over->empty()) layers.push_back(term_row_canvas(std::move(over), ox, y));
+        }
         // sized by the GRID, not the view: a view resized around an unchanged
         // grid (a pane edge being dragged) keeps every row's layout and paint
         return (z(h_list(std::move(layers))) | size(row_extent.x, row_extent.y) | absolute(0.0f, 0.0f)).build();
       }));
     }
     layers = std::move(all_layers);
+    if (o.layer == TermViewOptions::Layer::backgrounds)
+        return (z(h_list(std::move(layers))) | grow() | width(pct(100)) | height(pct(100)) | min_size(0, 0) | clip
+                | bg(rgb_of(th.bg, o.opacity))).build();
 
     // ── cursor ──
     const bool moving = std::fabs(o.cursor_dx) > 0.02f || std::fabs(o.cursor_dy) > 0.02f;

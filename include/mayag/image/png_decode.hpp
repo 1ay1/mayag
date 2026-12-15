@@ -8,11 +8,13 @@
 // DEFLATE stream itself (RFC 1951: stored, fixed-Huffman, and dynamic-Huffman
 // blocks) and reconstructs the scanlines through PNG's five filters.
 //
-// It handles the colour types real assets use — greyscale, RGB, RGBA, and
-// palette, 8-bit — and always returns RGBA8 top-down, so every caller sees one
-// format. Interlaced PNGs and 16-bit depth are rejected rather than
-// mis-decoded; emoji strikes and UI assets are neither.
+// It handles every PNG: greyscale, RGB, palette, greyscale + alpha and RGBA,
+// at every bit depth the spec allows (1, 2, 4, 8, 16), Adam7-interlaced or
+// not, with tRNS -- terminal pictures (kitty f=100, iTerm2) are whatever a
+// user has -- and always returns RGBA8 top-down, so every caller sees one
+// format.
 
+#include <algorithm>
 #include <cstdint>
 #include <array>
 #include <span>
@@ -206,19 +208,18 @@ inline constexpr int dist_extra[30] = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9
     return pb <= pc ? static_cast<std::uint8_t>(b) : static_cast<std::uint8_t>(c);
 }
 
-inline void unfilter(std::vector<std::uint8_t>& raw, int width, int height, int channels) {
-    const std::size_t stride = static_cast<std::size_t>(width) * channels;
-    std::size_t pos = 0;
-    for (int y = 0; y < height; ++y) {
-        const std::uint8_t filter = raw[pos++];
-        std::uint8_t* row = raw.data() + pos;
-        const std::uint8_t* prev = (y > 0) ? raw.data() + pos - stride - 1 : nullptr;
+/// Undo the per-row filters of `rows` rows, each a filter byte then `stride`
+/// bytes; `bpp` is the bytes a pixel takes (at least 1), the Sub/Paeth step.
+inline void unfilter(std::uint8_t* data, std::size_t stride, int rows, std::size_t bpp) {
+    for (int y = 0; y < rows; ++y) {
+        std::uint8_t* line = data + static_cast<std::size_t>(y) * (stride + 1);
+        const std::uint8_t filter = line[0];
+        std::uint8_t* row = line + 1;
+        const std::uint8_t* prev = y > 0 ? row - stride - 1 : nullptr;
         for (std::size_t x = 0; x < stride; ++x) {
-            const int a = x >= static_cast<std::size_t>(channels)
-                              ? row[x - channels] : 0;
+            const int a = x >= bpp ? row[x - bpp] : 0;
             const int b = prev ? prev[x] : 0;
-            const int c = (prev && x >= static_cast<std::size_t>(channels))
-                              ? prev[x - channels] : 0;
+            const int c = (prev && x >= bpp) ? prev[x - bpp] : 0;
             std::uint8_t v = row[x];
             switch (filter) {
                 case 0: break;                                    // None
@@ -230,7 +231,6 @@ inline void unfilter(std::vector<std::uint8_t>& raw, int width, int height, int 
             }
             row[x] = v;
         }
-        pos += stride;
     }
 }
 
@@ -296,59 +296,106 @@ inline std::uint32_t be32(std::span<const std::uint8_t> d, std::size_t o) noexce
         pos = body + len + 4;   // skip CRC
     }
 
-    // Support the 8-bit, non-interlaced colour types real assets use.
-    if (width <= 0 || height <= 0 || bit_depth != 8 || interlace != 0) return img;
+    // Every colour type at every bit depth the spec allows, interlaced or not.
     int channels = 0;
+    bool depth_ok = false;
+    const bool sub = bit_depth == 1 || bit_depth == 2 || bit_depth == 4;
     switch (color_type) {
-        case 0: channels = 1; break;   // greyscale
-        case 2: channels = 3; break;   // RGB
-        case 3: channels = 1; break;   // palette (index)
-        case 4: channels = 2; break;   // greyscale + alpha
-        case 6: channels = 4; break;   // RGBA
+        case 0: channels = 1; depth_ok = sub || bit_depth == 8 || bit_depth == 16; break;   // greyscale
+        case 2: channels = 3; depth_ok = bit_depth == 8 || bit_depth == 16; break;          // RGB
+        case 3: channels = 1; depth_ok = sub || bit_depth == 8; break;                      // palette
+        case 4: channels = 2; depth_ok = bit_depth == 8 || bit_depth == 16; break;          // greyscale + alpha
+        case 6: channels = 4; depth_ok = bit_depth == 8 || bit_depth == 16; break;          // RGBA
         default: return img;
     }
+    if (!depth_ok || width <= 0 || height <= 0 || interlace > 1) return img;
+    if (static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height) > (std::uint64_t{1} << 28)) return img;
 
     // zlib stream: 2-byte header, then DEFLATE, then a 4-byte Adler-32.
     if (idat.size() < 6) return img;
     std::vector<std::uint8_t> raw;
-    raw.reserve(static_cast<std::size_t>(height) * (width * channels + 1));
     if (!inflate({idat.data() + 2, idat.size() - 2}, raw)) return img;
 
-    const std::size_t expected = static_cast<std::size_t>(height) * (width * channels + 1);
-    if (raw.size() < expected) return img;
-
-    unfilter(raw, width, height, channels);
-
-    // Expand to RGBA8.
-    img.width = width;
-    img.height = height;
-    img.rgba.resize(static_cast<std::size_t>(width) * height * 4);
-    const std::size_t src_stride = static_cast<std::size_t>(width) * channels;
-    for (int y = 0; y < height; ++y) {
-        const std::uint8_t* row = raw.data() + 1 + static_cast<std::size_t>(y) * (src_stride + 1);
-        std::uint8_t* dst = img.rgba.data() + static_cast<std::size_t>(y) * width * 4;
-        for (int x = 0; x < width; ++x) {
-            std::uint8_t r = 0, g = 0, b = 0, a = 255;
-            const std::uint8_t* px = row + static_cast<std::size_t>(x) * channels;
-            switch (color_type) {
-                case 0: r = g = b = px[0]; break;
-                case 2: r = px[0]; g = px[1]; b = px[2]; break;
-                case 3: {
-                    const std::size_t idx = px[0];
-                    if (idx * 3 + 2 < palette.size()) {
-                        r = palette[idx * 3]; g = palette[idx * 3 + 1]; b = palette[idx * 3 + 2];
-                    }
-                    a = idx < trns.size() ? trns[idx] : 255;
-                    break;
-                }
-                case 4: r = g = b = px[0]; a = px[1]; break;
-                case 6: r = px[0]; g = px[1]; b = px[2]; a = px[3]; break;
-                default: break;
-            }
-            dst[x * 4 + 0] = r; dst[x * 4 + 1] = g; dst[x * 4 + 2] = b; dst[x * 4 + 3] = a;
+    const int bits = channels * bit_depth;                       // per pixel
+    const std::size_t bpp = static_cast<std::size_t>(std::max(1, bits / 8));
+    const unsigned maxv = (1u << bit_depth) - 1u;
+    // one raw sample at full depth
+    const auto sample = [&](const std::uint8_t* row, int x, int c) -> unsigned {
+        if (bit_depth == 8) return row[static_cast<std::size_t>(x) * channels + c];
+        if (bit_depth == 16) {
+            const std::size_t o = (static_cast<std::size_t>(x) * channels + c) * 2;
+            return (static_cast<unsigned>(row[o]) << 8) | row[o + 1];
         }
+        const int per = 8 / bit_depth;   // sub-byte: one channel
+        const int shift = 8 - bit_depth * (x % per + 1);
+        return (row[x / per] >> shift) & maxv;
+    };
+    const auto to8 = [&](unsigned v) -> std::uint8_t {
+        if (bit_depth == 16) return static_cast<std::uint8_t>((v * 255u + 32767u) / 65535u);
+        if (bit_depth == 8) return static_cast<std::uint8_t>(v);
+        return static_cast<std::uint8_t>(v * 255u / maxv);
+    };
+    // tRNS for greyscale / RGB: the one colour that is clear (full-depth samples)
+    const auto key16 = [&](std::size_t i) -> unsigned {
+        return i * 2 + 1 < trns.size() ? (static_cast<unsigned>(trns[i * 2]) << 8) | trns[i * 2 + 1] : ~0u;
+    };
+
+    DecodedImage out;
+    out.width = width;
+    out.height = height;
+    out.rgba.assign(static_cast<std::size_t>(width) * height * 4, 0);
+    static constexpr int kX0[7] = {0, 4, 0, 2, 0, 1, 0}, kY0[7] = {0, 0, 4, 0, 2, 0, 1};
+    static constexpr int kDX[7] = {8, 8, 4, 4, 2, 2, 1}, kDY[7] = {8, 8, 8, 4, 4, 2, 2};
+    const int passes = interlace == 1 ? 7 : 1;
+    std::size_t at = 0;
+    for (int p = 0; p < passes; ++p) {
+        const int x0 = interlace ? kX0[p] : 0, y0 = interlace ? kY0[p] : 0;
+        const int dx = interlace ? kDX[p] : 1, dy = interlace ? kDY[p] : 1;
+        if (x0 >= width || y0 >= height) continue;   // an empty pass has no rows at all
+        const int pw = (width - x0 + dx - 1) / dx, ph = (height - y0 + dy - 1) / dy;
+        const std::size_t stride = (static_cast<std::size_t>(pw) * bits + 7) / 8;
+        if (at + static_cast<std::size_t>(ph) * (stride + 1) > raw.size()) return img;
+        unfilter(raw.data() + at, stride, ph, bpp);
+        for (int y = 0; y < ph; ++y) {
+            const std::uint8_t* row = raw.data() + at + static_cast<std::size_t>(y) * (stride + 1) + 1;
+            std::uint8_t* dst = out.rgba.data() + (static_cast<std::size_t>(y0 + y * dy) * width) * 4;
+            for (int x = 0; x < pw; ++x) {
+                std::uint8_t r = 0, g = 0, b = 0, a = 255;
+                switch (color_type) {
+                    case 0: {
+                        const unsigned v = sample(row, x, 0);
+                        r = g = b = to8(v);
+                        if (trns.size() >= 2 && v == key16(0)) a = 0;
+                        break;
+                    }
+                    case 2: {
+                        const unsigned vr = sample(row, x, 0), vg = sample(row, x, 1), vb = sample(row, x, 2);
+                        r = to8(vr); g = to8(vg); b = to8(vb);
+                        if (trns.size() >= 6 && vr == key16(0) && vg == key16(1) && vb == key16(2)) a = 0;
+                        break;
+                    }
+                    case 3: {
+                        const std::size_t idx = sample(row, x, 0);
+                        if (idx * 3 + 2 < palette.size()) {
+                            r = palette[idx * 3]; g = palette[idx * 3 + 1]; b = palette[idx * 3 + 2];
+                        }
+                        a = idx < trns.size() ? trns[idx] : 255;
+                        break;
+                    }
+                    case 4: r = g = b = to8(sample(row, x, 0)); a = to8(sample(row, x, 1)); break;
+                    case 6:
+                        r = to8(sample(row, x, 0)); g = to8(sample(row, x, 1));
+                        b = to8(sample(row, x, 2)); a = to8(sample(row, x, 3));
+                        break;
+                    default: break;
+                }
+                std::uint8_t* px = dst + static_cast<std::size_t>(x0 + x * dx) * 4;
+                px[0] = r; px[1] = g; px[2] = b; px[3] = a;
+            }
+        }
+        at += static_cast<std::size_t>(ph) * (stride + 1);
     }
-    return img;
+    return out;
 }
 
 }  // namespace mayag::imageio

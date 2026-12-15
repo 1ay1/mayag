@@ -651,9 +651,10 @@ class Software {
                     const float v = (p.y - shape.top())  / shape.height();
                     const Vec4 t = sampler->sample_texture(texture, num::saturate(u),
                                                            num::saturate(v));
-                    const Vec4 lin{kernel::srgb_to_linear(t.x),
-                                   kernel::srgb_to_linear(t.y),
-                                   kernel::srgb_to_linear(t.z), t.w};
+                    // straight texels: decode, then premultiply (a clear texel adds nothing)
+                    const Vec4 lin{kernel::srgb_to_linear(t.x) * t.w,
+                                   kernel::srgb_to_linear(t.y) * t.w,
+                                   kernel::srgb_to_linear(t.z) * t.w, t.w};
                     const Vec4 c{inst.color.x * lin.x, inst.color.y * lin.y,
                                  inst.color.z * lin.z, inst.color.w * lin.w};
                     fb.blend(x, y, c, cov);

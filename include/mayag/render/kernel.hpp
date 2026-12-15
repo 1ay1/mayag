@@ -695,10 +695,11 @@ struct Env {
         // tints and `| opacity(a)` fades. The sample is straight (not
         // premultiplied) sRGB-encoded RGBA; the shader's own colour is linear
         // premultiplied, so decode before multiplying or a tinted image comes
-        // out with the wrong gamma.
+        // out with the wrong gamma -- and premultiply, or a clear texel's
+        // colour would still be added over what is under it.
         const vec4 t = env.texture(env.ctx, f.uv);
-        const vec4 lin = vec4{srgb_to_linear(t.x), srgb_to_linear(t.y),
-                              srgb_to_linear(t.z), t.w};
+        const vec4 lin = vec4{srgb_to_linear(t.x) * t.w, srgb_to_linear(t.y) * t.w,
+                              srgb_to_linear(t.z) * t.w, t.w};
         color = vec4{color.x * lin.x, color.y * lin.y,
                      color.z * lin.z, color.w * lin.w};
     }

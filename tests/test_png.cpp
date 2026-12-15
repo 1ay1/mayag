@@ -207,6 +207,50 @@ int main() {
         check(handled > 0, "every mid-stream truncation handled cleanly");
     }
 
+    // ── every bit depth, palettes, tRNS, Adam7 ──
+    // Built here from raw scanlines (stored zlib blocks): what a terminal's
+    // pictures are -- whatever PNG a user has, not mayag's own output.
+    section("every colour type and depth");
+    {
+        const auto png = [](int w, int h, int depth, int ctype, int interlace, const std::vector<std::uint8_t>& raw,
+                            const std::vector<std::uint8_t>& plte = {}, const std::vector<std::uint8_t>& trns = {}) {
+            std::vector<std::uint8_t> out = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+            std::vector<std::uint8_t> ihdr;
+            imageio::detail::put_u32(ihdr, static_cast<std::uint32_t>(w));
+            imageio::detail::put_u32(ihdr, static_cast<std::uint32_t>(h));
+            ihdr.push_back(static_cast<std::uint8_t>(depth));
+            ihdr.push_back(static_cast<std::uint8_t>(ctype));
+            ihdr.push_back(0);
+            ihdr.push_back(0);
+            ihdr.push_back(static_cast<std::uint8_t>(interlace));
+            imageio::detail::put_chunk(out, "IHDR", ihdr);
+            if (!plte.empty()) imageio::detail::put_chunk(out, "PLTE", plte);
+            if (!trns.empty()) imageio::detail::put_chunk(out, "tRNS", trns);
+            imageio::detail::put_chunk(out, "IDAT", imageio::detail::zlib_store(raw));
+            imageio::detail::put_chunk(out, "IEND", {});
+            return out;
+        };
+        using V = std::vector<std::uint8_t>;
+        auto a = imageio::decode_png(png(2, 1, 16, 6, 0, {0, 0xFF, 0xFF, 0x80, 0x00, 0, 0, 0xFF, 0xFF,
+                                                         0x01, 0x01, 0x02, 0x02, 0x03, 0x03, 0x7F, 0x7F}));
+        check(a.ok() && a.rgba == V{255, 128, 0, 255, 1, 2, 3, 127}, "16-bit RGBA, rounded to 8");
+        auto b = imageio::decode_png(png(10, 1, 1, 0, 0, {0, 0b10101100, 0}));
+        check(b.ok() && b.rgba[0] == 255 && b.rgba[4] == 0 && b.rgba[16] == 255 && b.rgba[20] == 255 && b.rgba[24] == 0,
+              "1-bit greyscale");
+        auto c = imageio::decode_png(png(3, 1, 2, 3, 0, {0, 0x1C}, {1, 2, 3, 10, 20, 30, 40, 50, 60, 70, 80, 90}, {0}));
+        check(c.ok() && c.rgba == V{1, 2, 3, 0, 10, 20, 30, 255, 70, 80, 90, 255}, "2-bit palette with tRNS");
+        // Adam7, 3x3 greyscale: pixel (x, y) = 10y + x + 1, in the passes' order
+        auto d = imageio::decode_png(png(3, 3, 8, 0, 1, {0, 1, 0, 3, 0, 21, 23, 0, 2, 0, 22, 0, 11, 12, 13}));
+        bool adam = d.ok();
+        for (int y = 0; adam && y < 3; ++y)
+            for (int x = 0; x < 3; ++x)
+                if (d.rgba[static_cast<std::size_t>((y * 3 + x) * 4)] != 10 * y + x + 1) adam = false;
+        check(adam, "Adam7 interlacing");
+        auto e = imageio::decode_png(png(2, 1, 16, 0, 0, {0, 0x12, 0x34, 0x56, 0x78}, {}, {0x12, 0x34}));
+        check(e.ok() && e.rgba[3] == 0 && e.rgba[7] == 255, "16-bit greyscale with a tRNS key");
+        check(!imageio::decode_png(png(2, 1, 16, 3, 0, {0, 0, 0, 0, 0})).ok(), "16-bit palette is not a PNG");
+    }
+
     std::printf("\n%s  %d checks, %d failures\n",
                 failures == 0 ? "PASS" : "FAIL", checks, failures);
     return failures == 0 ? 0 : 1;
