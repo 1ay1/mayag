@@ -423,8 +423,35 @@ struct TextInputState {
         case 0xffe9: case 0xffea: return Key::alt;
         case 0xffeb: case 0xffec: return Key::super;
         case 0xffe5: return Key::caps_lock;
+        // the rest of a full keyboard (kitty's keyboard protocol reports them)
+        case 0xff61: return Key::print_screen;
+        case 0xff14: return Key::scroll_lock;
+        case 0xff7f: return Key::num_lock;
+        case 0xff13: return Key::pause;
+        case 0xff67: return Key::menu;
+        case 0xffaa: return Key::kp_multiply;
+        case 0xffab: return Key::kp_add;
+        case 0xff9d: return Key::kp_begin;
+        case 0xffad: return Key::minus;      // KP_Subtract
+        case 0xffae: return Key::period;     // KP_Decimal
+        case 0xffaf: return Key::slash;      // KP_Divide
+        case 0xffbd: return Key::equal;      // KP_Equal
+        case 0xffac: return Key::comma;      // KP_Separator
+        case 0xffe7: case 0xffe8: return Key::meta;
+        case 0xffed: case 0xffee: return Key::hyper;
+        case 0xfe03: return Key::level3_shift;
+        case 0xfe11: return Key::level5_shift;
+        case 0x1008ff14: case 0x1008ff31: return Key::media_play_pause;   // XF86AudioPlay, XF86AudioPause
+        case 0x1008ff15: return Key::media_stop;
+        case 0x1008ff16: return Key::media_prev;
+        case 0x1008ff17: return Key::media_next;
+        case 0x1008ff11: return Key::volume_down;
+        case 0x1008ff13: return Key::volume_up;
+        case 0x1008ff12: return Key::volume_mute;
         default: break;
     }
+    if (sym >= 0xffb0 && sym <= 0xffb9) return static_cast<Key>(static_cast<int>(Key::n0) + static_cast<int>(sym - 0xffb0));   // KP_0..KP_9
+    if (sym >= 0xffca && sym <= 0xffd5) return static_cast<Key>(static_cast<int>(Key::f13) + static_cast<int>(sym - 0xffca));   // F13..F24
     if (sym >= 0xffbe && sym <= 0xffc9) return static_cast<Key>(static_cast<int>(Key::f1) + static_cast<int>(sym - 0xffbe));
     return Key::unknown;
 }
@@ -444,6 +471,38 @@ struct TextInputState {
     if (const Key named = key_from_keysym(sym); named != Key::unknown) return named;
     // Latin keysyms are their ASCII code points: the shared character rule
     return layout_key(pos, sym);
+}
+
+/// Which of a doubled key evdev code `code` (keysym `sym`) is: the left or
+/// right modifier, the keypad's.
+[[nodiscard]] constexpr KeyLocation location_of(std::uint32_t code, std::uint32_t sym) noexcept {
+    switch (code) {
+        case 42: case 29: case 56: case 125: return KeyLocation::left;    // shift, ctrl, alt, super
+        case 54: case 97: case 100: case 126: return KeyLocation::right;
+        case 55: case 96: case 98: case 117: case 121: return KeyLocation::keypad;   // * Enter / = ,
+        default: break;
+    }
+    if ((code >= 71 && code <= 83) || (sym >= 0xff80 && sym <= 0xffbd)) return KeyLocation::keypad;
+    return KeyLocation::standard;
+}
+
+/// The character evdev code `code` types on a US layout, unshifted: what
+/// kitty calls the base layout key (ctrl+c on a Russian keyboard is still
+/// the C key). 0 for keys without one.
+[[nodiscard]] inline char32_t us_char(std::uint32_t code) noexcept {
+    const Key k = key_from_evdev(code);
+    const int i = static_cast<int>(k);
+    if (i >= static_cast<int>(Key::a) && i <= static_cast<int>(Key::z)) return U'a' + static_cast<char32_t>(i - static_cast<int>(Key::a));
+    if (i >= static_cast<int>(Key::n0) && i <= static_cast<int>(Key::n9)) return U'0' + static_cast<char32_t>(i - static_cast<int>(Key::n0));
+    switch (k) {
+        case Key::minus: return U'-';          case Key::equal: return U'=';
+        case Key::bracket_left: return U'[';   case Key::bracket_right: return U']';
+        case Key::backslash: return U'\\';     case Key::semicolon: return U';';
+        case Key::quote: return U'\'';          case Key::comma: return U',';
+        case Key::period: return U'.';         case Key::slash: return U'/';
+        case Key::grave: return U'`';          case Key::space: return U' ';
+        default: return 0;
+    }
 }
 
 /// mayag cursor -> wp_cursor_shape_device_v1 shape.
@@ -2337,11 +2396,15 @@ class WaylandWindow {
         if (state == wl::keyboard_key_pressed) w->note_event_time(time_ms);   // the photon clock starts at the press
         if (w->raw_) w->raw_(raw::Key{time_ms, key, state == wl::keyboard_key_pressed, w->resolve_key(key), w->mods_});
 
-        // mayag's Event variant models key PRESSES only — a release carries no
-        // information the app model uses, and inventing a KeyUp alternative
-        // here would be a platform backend widening the public event type.
-        // A release does stop that key's repeat.
-        if (state != wl::keyboard_key_pressed) { w->repeat_.release(key); return; }
+        // A release stops that key's repeat, and is a KeyUpEvent for the
+        // programs that report releases (a terminal under kitty's protocol).
+        if (state != wl::keyboard_key_pressed) {
+            w->repeat_.release(key);
+            KeyUpEvent up{w->resolve_key(key), w->mods_};
+            w->describe(key, up.location, up.unshifted, up.shifted, up.base);
+            w->pending_.push_back(up);
+            return;
+        }
 
         w->emit_key(key, false);
         const bool repeats = w->xkb_keymap_ != nullptr && w->xkb_.key_repeats != nullptr
@@ -2359,17 +2422,56 @@ class WaylandWindow {
                                               ? xkb_.key_get_one_sym(xkb_state_, key + 8u) : 0u);
     }
 
+    /// Where key `key` sits and the characters it has: unshifted and shifted
+    /// on the active layout (xkb levels 0 and 1), and on a US one by position.
+    void describe(std::uint32_t key, KeyLocation& loc, char32_t& unshifted, char32_t& shifted, char32_t& base) const {
+        const std::uint32_t xkb_code = key + 8u;
+        const std::uint32_t sym = xkb_state_ != nullptr && xkb_.key_get_one_sym != nullptr ? xkb_.key_get_one_sym(xkb_state_, xkb_code) : 0u;
+        loc = wldetail::location_of(key, sym);
+        base = wldetail::us_char(key);
+        if (xkb_keymap_ != nullptr && xkb_state_ != nullptr && xkb_.syms_by_level != nullptr && xkb_.keysym_utf32 != nullptr &&
+            xkb_.key_get_layout != nullptr) {
+            const std::uint32_t layout = xkb_.key_get_layout(xkb_state_, xkb_code);
+            const auto level = [&](std::uint32_t lv) -> char32_t {
+                const std::uint32_t* syms = nullptr;
+                if (xkb_.syms_by_level(xkb_keymap_, xkb_code, layout, lv, &syms) <= 0 || syms == nullptr) return 0;
+                const char32_t c = xkb_.keysym_utf32(syms[0]);
+                return c < 0x20 || (c >= 0x7F && c <= 0x9F) ? 0 : c;   // Enter, Escape...: no character
+            };
+            unshifted = level(0);
+            shifted = level(1);
+        }
+    }
+
     void emit_key(std::uint32_t key, bool repeat) {
+        KeyEvent ev{resolve_key(key), mods_, repeat};
+        describe(key, ev.location, ev.unshifted, ev.shifted, ev.base);
+        std::string typed = text_of(key);
+        if (!typed.empty()) {   // the one character it types, if one
+            const auto* p = reinterpret_cast<const unsigned char*>(typed.data());
+            const std::size_t n = typed.size();
+            const std::size_t len = p[0] < 0x80 ? 1 : (p[0] >> 5) == 0x6 ? 2 : (p[0] >> 4) == 0xE ? 3 : (p[0] >> 3) == 0x1E ? 4 : 0;
+            if (len == n) {
+                char32_t c = len == 1 ? p[0] : len == 2 ? (p[0] & 0x1Fu) : len == 3 ? (p[0] & 0x0Fu) : (p[0] & 0x07u);
+                for (std::size_t i = 1; i < n; ++i) c = (c << 6) | (p[i] & 0x3Fu);
+                ev.text = c;
+            }
+        }
+        pending_.push_back(ev);
+        if (!typed.empty()) pending_.push_back(TextEvent{std::move(typed), true, mods_});
+    }
+
+    /// What a press of `key` types now: empty for nothing (a control, a dead
+    /// key mid-sequence, ctrl/super held), a Compose sequence's result on
+    /// its last key.
+    std::string text_of(std::uint32_t key) {
         // evdev codes are offset by 8 from the X11 keycodes xkbcommon wants.
         const std::uint32_t xkb_code = key + 8u;
-        const Key k = resolve_key(key);
-        pending_.push_back(KeyEvent{k, mods_, repeat});
-
         // Text. With a keymap this is the layout-correct character (AltGr
         // included); without one it is nothing, which is correct — guessing
         // ASCII from a keycode is wrong on every non-US layout.
-        if (xkb_state_ == nullptr || xkb_.key_get_utf8 == nullptr) return;
-        if (mods_.ctrl || mods_.super) return;
+        if (xkb_state_ == nullptr || xkb_.key_get_utf8 == nullptr) return {};
+        if (mods_.ctrl || mods_.super) return {};
         char buf[64];
         int n = 0;
 
@@ -2383,24 +2485,22 @@ class WaylandWindow {
             const std::uint32_t sym = xkb_.key_get_one_sym(xkb_state_, xkb_code);
             if (xkb_.compose_feed(compose_state_, sym) == 1) {
                 const int st = xkb_.compose_status(compose_state_);
-                if (st == 1) return;
-                if (st == 3) { xkb_.compose_reset(compose_state_); return; }
+                if (st == 1) return {};
+                if (st == 3) { xkb_.compose_reset(compose_state_); return {}; }
                 if (st == 2) {
                     n = xkb_.compose_utf8 != nullptr ? xkb_.compose_utf8(compose_state_, buf, sizeof(buf)) : 0;
                     xkb_.compose_reset(compose_state_);
-                    if (n > 0) pending_.push_back(TextEvent{std::string{buf, static_cast<std::size_t>(n)}});
-                    return;
+                    return n > 0 ? std::string{buf, static_cast<std::size_t>(std::min<int>(n, static_cast<int>(sizeof(buf)) - 1))} : std::string{};
                 }
             }
         }
         n = xkb_.key_get_utf8(xkb_state_, xkb_code, buf, sizeof(buf));
         if (n > 0) {
-            const std::string_view s{buf, static_cast<std::size_t>(n)};
+            const std::string_view s{buf, static_cast<std::size_t>(std::min<int>(n, static_cast<int>(sizeof(buf)) - 1))};
             // Filter control characters; Enter/Tab/Backspace are KeyDown.
-            if (s.size() > 1 || static_cast<unsigned char>(s[0]) >= 0x20) {
-                pending_.push_back(TextEvent{std::string{s}});
-            }
+            if (s.size() > 1 || (static_cast<unsigned char>(s[0]) >= 0x20 && s[0] != 0x7f)) return std::string{s};
         }
+        return {};
     }
 
     static void on_kb_mods(void* data, wl::proxy*, std::uint32_t,
@@ -2420,6 +2520,9 @@ class WaylandWindow {
                 w->mods_.ctrl  = on("Control");
                 w->mods_.alt   = on("Mod1");
                 w->mods_.super = on("Mod4");
+                // the lock STATES: 4 == XKB_STATE_MODS_LOCKED
+                w->mods_.caps_lock = w->xkb_.mod_active(w->xkb_state_, "Lock", 4u) > 0;
+                w->mods_.num_lock  = w->xkb_.mod_active(w->xkb_state_, "Mod2", 4u) > 0;
                 return;
             }
         }
@@ -2430,6 +2533,8 @@ class WaylandWindow {
         w->mods_.ctrl  = (eff & (1u << 2)) != 0;
         w->mods_.alt   = (eff & (1u << 3)) != 0;
         w->mods_.super = (eff & (1u << 6)) != 0;
+        w->mods_.caps_lock = (locked & (1u << 1)) != 0;
+        w->mods_.num_lock  = (locked & (1u << 4)) != 0;
     }
 
     static void on_kb_repeat(void* data, wl::proxy*, std::int32_t rate,
@@ -2483,6 +2588,10 @@ class WaylandWindow {
         int   (*compose_status)(void*)                                   = nullptr;
         int   (*compose_utf8)(void*, char*, std::size_t)                 = nullptr;
         int   (*keysym_utf8)(std::uint32_t, char*, std::size_t)          = nullptr;
+        // A key's characters by level (kitty's alternate keys). Optional.
+        std::uint32_t (*key_get_layout)(void*, std::uint32_t)            = nullptr;
+        int   (*syms_by_level)(void*, std::uint32_t, std::uint32_t, std::uint32_t, const std::uint32_t**) = nullptr;
+        std::uint32_t (*keysym_utf32)(std::uint32_t)                     = nullptr;
     };
 
     void load_keymap(std::uint32_t format, std::int32_t fd, std::uint32_t size) {
@@ -2524,6 +2633,9 @@ class WaylandWindow {
                 xkb_.compose_status = reinterpret_cast<decltype(xkb_.compose_status)>(sym("xkb_compose_state_get_status"));
                 xkb_.compose_utf8 = reinterpret_cast<decltype(xkb_.compose_utf8)>(sym("xkb_compose_state_get_utf8"));
                 xkb_.keysym_utf8 = reinterpret_cast<decltype(xkb_.keysym_utf8)>(sym("xkb_keysym_to_utf8"));
+                xkb_.key_get_layout = reinterpret_cast<decltype(xkb_.key_get_layout)>(sym("xkb_state_key_get_layout"));
+                xkb_.syms_by_level = reinterpret_cast<decltype(xkb_.syms_by_level)>(sym("xkb_keymap_key_get_syms_by_level"));
+                xkb_.keysym_utf32 = reinterpret_cast<decltype(xkb_.keysym_utf32)>(sym("xkb_keysym_to_utf32"));
             }
         }
 

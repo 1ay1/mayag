@@ -181,6 +181,21 @@ void test_key_repeat() {
     check(wldetail::resolve_key(1, 'a') == Key::a, "a virtual keymap's `a` on code 1 is A, not Esc");
     check(wldetail::resolve_key(28, 'Z') == Key::z, "...and its `Z` on code 28 is Z, not Enter");
     check(wldetail::resolve_key(1, 0x6c1) == Key::escape, "a non-Latin keysym on a named key keeps the position");
+    // the rest of a full keyboard, for a terminal that reports every key
+    check(wldetail::key_from_keysym(0xffca) == Key::f13 && wldetail::key_from_keysym(0xffd5) == Key::f24, "F13..F24");
+    check(wldetail::resolve_key(71, 0xffb7) == Key::n7 && wldetail::location_of(71, 0xffb7) == KeyLocation::keypad,
+          "the keypad's 7 is Key::n7 on the keypad");
+    check(wldetail::resolve_key(71, 0xff95) == Key::home && wldetail::location_of(71, 0xff95) == KeyLocation::keypad,
+          "...and with num lock off, the keypad's Home");
+    check(wldetail::key_from_keysym(0xffab) == Key::kp_add && wldetail::key_from_keysym(0xffaa) == Key::kp_multiply,
+          "the keypad's + and * have keys of their own");
+    check(wldetail::location_of(54, 0xffe2) == KeyLocation::right && wldetail::location_of(42, 0xffe1) == KeyLocation::left &&
+              wldetail::location_of(30, 'a') == KeyLocation::standard,
+          "left and right modifiers");
+    check(wldetail::us_char(46) == U'c' && wldetail::us_char(2) == U'1' && wldetail::us_char(13) == U'=' && wldetail::us_char(28) == 0,
+          "the base layout key: the US character at the key's position");
+    check(wldetail::key_from_keysym(0x1008ff14) == Key::media_play_pause && wldetail::key_from_keysym(0x1008ff12) == Key::volume_mute,
+          "media keys");
 }
 
 // ── input methods: text-input-v3 state machine ──────────────────────────────
