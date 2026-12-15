@@ -241,6 +241,13 @@ inline std::uint32_t be32(std::span<const std::uint8_t> d, std::size_t o) noexce
 
 }  // namespace detail
 
+/// Inflate a zlib stream (RFC 1950: a 2-byte header, DEFLATE, the Adler-32)
+/// -- kitty graphics' o=z payloads. A preset dictionary is refused.
+[[nodiscard]] inline bool zlib_inflate(std::span<const std::uint8_t> in, std::vector<std::uint8_t>& out) {
+    if (in.size() < 6 || (in[0] & 0x0F) != 8 || ((in[0] << 8) | in[1]) % 31 != 0 || (in[1] & 0x20) != 0) return false;
+    return detail::inflate(in.subspan(2), out);
+}
+
 /// Decode PNG bytes to RGBA8 (top-down). Returns an image with ok()==false on
 /// any malformed or unsupported input (interlaced, 16-bit) rather than
 /// throwing — a bad emoji strike must degrade, not crash the text engine.
