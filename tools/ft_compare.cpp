@@ -33,7 +33,7 @@ int main(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) sizes.push_back(static_cast<float>(std::atof(argv[i])));
     if (sizes.empty()) sizes = {9, 12, 13, 16, 24, 48};
 
-    const float tol = std::getenv("FT_TOL") ? static_cast<float>(std::atof(std::getenv("FT_TOL"))) : 0.1f;   // mayag's flattening, px
+    const float tol = std::getenv("FT_TOL") ? static_cast<float>(std::atof(std::getenv("FT_TOL"))) : 0.02f;   // mayag's flattening, px (font.hpp)
     auto face = Face::from_file(argv[1], 0);
     if (!face) { std::fprintf(stderr, "mayag cannot open %s\n", argv[1]); return 1; }
     FT_Library lib{};
@@ -86,6 +86,19 @@ int main(int argc, char** argv) {
                     ++px;
                     worst = std::max(worst, d);
                 }
+            if (const char* dump = std::getenv("FT_DUMP"); dump && static_cast<char32_t>(std::strtoul(dump, nullptr, 16)) == cp) {
+                std::printf("U+%04X size %g  ft offset %d,%d (%ux%u)  mayag offset %d,%d (%dx%d)\n", static_cast<unsigned>(cp), static_cast<double>(size),
+                            fx, fy, fb.width, fb.rows, mx, my, mine.bitmap.width, mine.bitmap.height);
+                for (int y = y0; y < y1; ++y) {
+                    for (int x = x0; x < x1; ++x) {
+                        int a = 0;
+                        if (x >= fx && x < fx + static_cast<int>(fb.width) && y >= fy && y < fy + static_cast<int>(fb.rows))
+                            a = fb.buffer[static_cast<std::size_t>(y - fy) * static_cast<std::size_t>(fb.pitch) + static_cast<std::size_t>(x - fx)];
+                        std::printf(" %3d/%-3d", a, static_cast<int>(mine.bitmap.at(x - mx, y - my)));
+                    }
+                    std::printf("\n");
+                }
+            }
             ++n;
             if (ink_a > 0) { const double e = std::fabs(ink_a - ink_b) / ink_a * 100.0; ink_worst = std::max(ink_worst, e); ink_sum += e; }
             if (worst > 2) ++over;
