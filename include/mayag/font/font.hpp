@@ -3204,7 +3204,7 @@ class StackGlyphRenderer final : public render::GlyphRenderer {
 
             // Draw the ellipsis glyph after the truncated run.
             if (show_ellipsis && ell_glyph != nullptr && ell_glyph->size.x > 0.0f) {
-                place(dl, 0, ell_gid, Vec2{ellipsis_x, baseline_y}, st, sp);
+                place(dl, stack_->lead_face(st.family), ell_gid, Vec2{ellipsis_x, baseline_y}, st, sp);
             }
 
             const float line_end_x = (st.align == TextAlign::justify && word_gap > 0.0f)
