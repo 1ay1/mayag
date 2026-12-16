@@ -30,8 +30,10 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <optional>
@@ -190,9 +192,15 @@ struct Scanner {
         if (!tmp.empty() && tmp[0] == '+') tmp.erase(0, 1);
         if (!tmp.empty() && tmp[0] == '.') tmp.insert(0, "0");
         if (tmp.size() > 1 && tmp[0] == '-' && tmp[1] == '.') tmp.insert(1, "0");
-        float v = 0;
-        const auto res = std::from_chars(tmp.data(), tmp.data() + tmp.size(), v);
-        if (res.ec != std::errc{}) return std::nullopt;
+        // strtof, not floating-point from_chars: Apple's libc++ marks that
+        // one unavailable below macOS 26. `tmp` was cut to a plain number
+        // above, so strtof reads all of it or none.
+        char* end = nullptr;
+        errno = 0;
+        const float v = std::strtof(tmp.c_str(), &end);
+        // Out of range is an error, as it was with from_chars: an infinite
+        // coordinate must not reach the rasteriser.
+        if (end == tmp.c_str() || errno == ERANGE || !std::isfinite(v)) return std::nullopt;
         p = q;
         return v;
     }
