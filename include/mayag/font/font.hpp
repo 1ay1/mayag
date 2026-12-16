@@ -2256,7 +2256,7 @@ class FontStack : public Shaper {
             const float dx = static_cast<float>(x_phase) / static_cast<float>(subpixel_phases_for(size_px));
             o.transform(Affine{1.0f, 0.0f, 0.0f, 1.0f, dx, 0.0f});
         }
-        auto r = rasterize(o, 1.0f, 1, config_.cg_flattening ? cg_glyph_flattening : 0.1f);
+        auto r = rasterize(o, 1.0f, 1, config_.cg_flattening ? cg_glyph_flattening : 0.02f);   // exact to ~1/255: FreeType agrees within 0.1% ink (tools/ft_compare.cpp)
         if (synth_bold) {
             // Emboldening grows the bitmap by `pad` on every side; keep the
             // glyph visually centred by shifting the offset back by the same.
