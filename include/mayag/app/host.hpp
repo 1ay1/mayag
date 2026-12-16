@@ -171,6 +171,13 @@ struct AppConfig {
     /// model is put back) or keep the last good frame. Off: stop with 70.
     bool catch_exceptions = true;
 
+    /// With catch_exceptions: put the model back as it was before the
+    /// message that threw. That takes a copy of the model before EVERY
+    /// message -- nothing for a small model, a millisecond or two a key for
+    /// one holding a 100k-line file or a 50k-file index. Off: the message is
+    /// dropped and the app carries on with the model as update left it.
+    bool rollback_on_fault = true;
+
     /// Told about every fault (where, what). Empty: one line to stderr.
     std::function<void(std::string_view where, std::string_view what)> on_error = {};
 

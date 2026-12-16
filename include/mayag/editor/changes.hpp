@@ -30,26 +30,26 @@ namespace changes_detail {
 }
 }  // namespace changes_detail
 
-/// Marks for `now` against `base` (lines without their newlines). Lines are
-/// 0-based in `now`; a deletion is marked on the line after it (the line now
-/// standing where the removed ones were), or the last line at the end.
-template <class BaseLines, class NowLines>
-[[nodiscard]] inline std::vector<GitMark> change_marks(const BaseLines& base, const NowLines& now, int limit = 1000) {
+/// Marks for two texts given as one hash per line (changes_detail::h). The
+/// whole diff runs on these integers: the common ends are trimmed, the middle
+/// goes through Myers. Lines are 0-based in `now`; a deletion is marked on
+/// the line after it (the line now standing where the removed ones were), or
+/// the last line at the end.
+[[nodiscard]] inline std::vector<GitMark> change_marks_hashed(const std::vector<std::uint64_t>& A, const std::vector<std::uint64_t>& B, int limit = 1000) {
     using K = GitMark::Kind;
     std::vector<GitMark> out;
-    const int n = static_cast<int>(base.size()), m = static_cast<int>(now.size());
+    const int n = static_cast<int>(A.size()), m = static_cast<int>(B.size());
     int lo = 0;
-    while (lo < n && lo < m && base[static_cast<std::size_t>(lo)] == now[static_cast<std::size_t>(lo)]) ++lo;
+    while (lo < n && lo < m && A[static_cast<std::size_t>(lo)] == B[static_cast<std::size_t>(lo)]) ++lo;
     int hb = n, hn = m;
-    while (hb > lo && hn > lo && base[static_cast<std::size_t>(hb - 1)] == now[static_cast<std::size_t>(hn - 1)]) { --hb; --hn; }
+    while (hb > lo && hn > lo && A[static_cast<std::size_t>(hb - 1)] == B[static_cast<std::size_t>(hn - 1)]) { --hb; --hn; }
     const int N = hb - lo, M = hn - lo;
     if (N == 0 && M == 0) return out;
     const auto del_at = [&](int line) { out.push_back({std::min(std::max(line, 0), std::max(m - 1, 0)), K::deleted}); };
     if (N == 0) { for (int j = lo; j < hn; ++j) out.push_back({j, K::added}); return out; }
     if (M == 0) { del_at(lo); return out; }
-    std::vector<std::uint64_t> a(static_cast<std::size_t>(N)), b(static_cast<std::size_t>(M));
-    for (int i = 0; i < N; ++i) a[static_cast<std::size_t>(i)] = changes_detail::h(base[static_cast<std::size_t>(lo + i)]);
-    for (int j = 0; j < M; ++j) b[static_cast<std::size_t>(j)] = changes_detail::h(now[static_cast<std::size_t>(lo + j)]);
+    const std::uint64_t* a = A.data() + lo;
+    const std::uint64_t* b = B.data() + lo;
     // Myers: V[k] = furthest x on diagonal k; keep each round's V to walk back
     const int max_d = std::min(N + M, limit);
     const int off = max_d + 1;
@@ -103,6 +103,46 @@ template <class BaseLines, class NowLines>
     out.erase(std::unique(out.begin(), out.end(), [](const GitMark& p, const GitMark& q) { return p.line == q.line && p.kind == q.kind; }), out.end());
     return out;
 }
+
+/// One hash per line of `lines`.
+template <class Lines>
+[[nodiscard]] inline std::vector<std::uint64_t> line_hashes(const Lines& lines) {
+    std::vector<std::uint64_t> h;
+    h.reserve(lines.size());
+    for (const auto& l : lines) h.push_back(changes_detail::h(l));
+    return h;
+}
+
+/// Marks for `now` against `base` (lines without their newlines).
+template <class BaseLines, class NowLines>
+[[nodiscard]] inline std::vector<GitMark> change_marks(const BaseLines& base, const NowLines& now, int limit = 1000) {
+    return change_marks_hashed(line_hashes(base), line_hashes(now), limit);
+}
+
+/// The git gutter of an open file, kept across keystrokes: the line hashes of
+/// the base (once per base) and of the text (only the lines an edit touched
+/// are hashed again), so a key in a 100k-line file diffs integers, not 4 MB
+/// of text -- ~3 ms a key before, against a base changed at both ends.
+struct ChangeCache {
+    std::vector<std::uint64_t> base, now;
+    std::vector<GitMark>       marks;
+
+    /// `head`/`tail`: how many lines at the top / bottom of `lines` are
+    /// unchanged since the hashes in `now` were taken (the editor's
+    /// lines_untouched_since); 0, 0 hashes everything.
+    template <class Lines>
+    void update_now(const Lines& lines, int head, int tail) {
+        const int m = static_cast<int>(lines.size()), had = static_cast<int>(now.size());
+        head = std::clamp(head, 0, std::min(m, had));
+        tail = std::clamp(tail, 0, std::min(m, had) - head);
+        if (head == 0 && tail == 0) { now = line_hashes(lines); return; }
+        std::vector<std::uint64_t> h(static_cast<std::size_t>(m));
+        std::copy(now.begin(), now.begin() + head, h.begin());
+        std::copy(now.end() - tail, now.end(), h.end() - tail);
+        for (int i = head; i < m - tail; ++i) h[static_cast<std::size_t>(i)] = changes_detail::h(lines[static_cast<std::size_t>(i)]);
+        now = std::move(h);
+    }
+};
 
 /// Split text into lines (no newlines; \r\n and \n both end a line).
 [[nodiscard]] inline std::vector<std::string> split_lines(std::string_view s) {

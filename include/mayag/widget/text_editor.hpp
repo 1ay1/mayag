@@ -140,9 +140,17 @@ struct TextEditorState {
     /// file as git last committed it (or, outside git, as it was opened).
     /// Recomputed by the widget when the text's version moves.
     std::shared_ptr<const std::vector<std::string>> base;
-    mutable std::vector<editor::GitMark> marks;
-    mutable std::uint64_t marks_version = ~0ull;
-    mutable const void* marks_base = nullptr;
+    /// The git gutter, kept between frames (editor::ChangeCache). Shared by
+    /// copies of the state -- a model copy must not copy two hashes per line --
+    /// and keyed on which text, which version and which base it was made
+    /// for (a weak_ptr: a new base allocated where the old one was freed must
+    /// not pass for it).
+    struct Marks {
+        editor::ChangeCache cache;
+        std::uint64_t version = ~0ull, text = 0;
+        std::weak_ptr<const std::vector<std::string>> base;
+    };
+    mutable std::shared_ptr<Marks> marks;
 };
 
 using TextEditorOp = Edit<TextEditorState>;
@@ -1021,12 +1029,21 @@ template <ControlContext C, class On>
     o.minimap = p.minimap;
     o.sticky = p.sticky;
     if (st.base && p.gutter_marks) {   // the change marks, recomputed only when the text or its base moved
-        if (st.marks_version != ed.version() || st.marks_base != st.base.get()) {
-            st.marks = editor::change_marks(*st.base, ed.lines);
-            st.marks_version = ed.version();
-            st.marks_base = st.base.get();
+        if (!st.marks) st.marks = std::make_shared<TextEditorState::Marks>();
+        auto& mk = *st.marks;
+        const bool same_base = !mk.base.owner_before(st.base) && !st.base.owner_before(mk.base) && !mk.base.expired();
+        if (mk.version != ed.version() || mk.text != ed.text_id() || !same_base) {
+            if (!same_base) mk.cache.base = editor::line_hashes(*st.base);
+            // only the lines an edit since touched are hashed again: a key
+            // diffs integers, never the file's text
+            const auto [head, tail] = same_base && mk.text == ed.text_id() ? ed.lines_untouched_since(mk.version) : std::pair{0, 0};
+            mk.cache.update_now(ed.lines, head, tail);
+            mk.cache.marks = editor::change_marks_hashed(mk.cache.base, mk.cache.now);
+            mk.version = ed.version();
+            mk.text = ed.text_id();
+            mk.base = st.base;
         }
-        o.git = &st.marks;
+        o.git = &mk.cache.marks;
     }
     if (p.motion) { o.caret_col = st.caret_col; o.caret_row = st.caret_row; }
     const std::uint64_t surface = node_id(code_id), bar_id = part_id(code_id, part_bar), mini_id = part_id(code_id, part_minimap);

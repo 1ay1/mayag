@@ -79,7 +79,8 @@ inline void apply_env_overrides(AppConfig& cfg) {
 
 [[nodiscard]] inline jaal::kernel::options kernel_options(const AppConfig& cfg) {
     jaal::kernel::options o;
-    o.on_fault = cfg.catch_exceptions ? jaal::fault_policy::skip : jaal::fault_policy::stop;
+    o.on_fault = !cfg.catch_exceptions ? jaal::fault_policy::stop
+               : cfg.rollback_on_fault ? jaal::fault_policy::skip : jaal::fault_policy::carry_on;
     // jaal's own reports are a synchronous stderr write on the loop thread --
     // the UI thread, at the very moment it is already late. Route both
     // through diag::say (written by a worker), at most once a second per

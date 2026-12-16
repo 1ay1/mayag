@@ -470,6 +470,52 @@ static void test_change_marks() {
     big2[25000] = "changed";
     const auto m = change_marks(big, big2);
     check(m.size() == 1 && m[0].line == 25000 && m[0].kind == K::modified, "a 50k-line file with one edit: one mark");
+    {   // the gutter's incremental diff: trims carried across edits agree with a fresh diff
+        std::mt19937 rng(7);
+        bool same = true;
+        for (int round = 0; round < 60 && same; ++round) {
+            std::string text;
+            for (int i = 0; i < 40; ++i) text += "line " + std::to_string(i % 7) + "\n";
+            EditorState ed;
+            ed.set_text(text);
+            const auto base = ed.lines.to_vector();
+            ChangeCache cache;
+            cache.base = line_hashes(base);
+            cache.update_now(ed.lines, 0, 0);
+            std::uint64_t ver = ed.version();
+            for (int step = 0; step < 80 && same; ++step) {
+                const int l = static_cast<int>(rng() % static_cast<unsigned>(ed.line_count()));
+                ed.set_cursor({l, static_cast<int>(rng() % static_cast<unsigned>(ed.line_len(l) + 1))});
+                switch (rng() % 7) {
+                    case 0: ed.newline(); break;
+                    case 1: ed.backspace(); break;
+                    case 2: ed.delete_forward(); break;
+                    case 3: ed.delete_lines(); break;
+                    case 4: ed.duplicate_lines(); break;
+                    case 5: ed.undo(); break;
+                    default: ed.insert_text(rng() % 2 ? "x" : "ine "); break;
+                }
+                if (rng() % 3 == 0) continue;   // several edits between two frames
+                const auto [head, tail] = ed.lines_untouched_since(ver);
+                cache.update_now(ed.lines, head, tail);
+                const auto inc = change_marks_hashed(cache.base, cache.now);
+                ver = ed.version();
+                const auto full = change_marks(base, ed.lines);
+                same = inc.size() == full.size()
+                    && std::equal(inc.begin(), inc.end(), full.begin(), [](const GitMark& p, const GitMark& q) { return p.line == q.line && p.kind == q.kind; });
+            }
+        }
+        check(same, "random edits: the gutter's kept line hashes give the marks a full diff gives");
+    }
+    {   // a copy of a buffer is a text of its own; a move is the same one
+        EditorState a;
+        a.set_text("x\n");
+        const auto id = a.text_id();
+        EditorState b = a;
+        check(b.text_id() != id && a.text_id() == id, "a copied buffer counts its versions under a new text id");
+        EditorState c = std::move(a);
+        check(c.text_id() == id, "...a moved one keeps its id");
+    }
 }
 
 // Saving: trailing blanks off the given lines, one final newline, one undo step.

@@ -30,6 +30,7 @@
 #include "../core/scroll_state.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <compare>
 #include <cstdint>
@@ -184,6 +185,7 @@ class EditorState {
         folds.clear();
         saved_id_ = 0;
         ++version_;
+        text_id_.v = next_text_id();
         edit_log_.clear(); edit_floor_ = version_;   // a new text: nothing earlier is comparable
         max_cols_rescan_ = true; visual_identity_ = false;
         ol_state_.clear(); ol_sym_.clear(); ol_pool_.clear(); ol_valid_ = 0; ol_dirty_to_ = 0;
@@ -204,6 +206,10 @@ class EditorState {
     [[nodiscard]] const Selection& primary_sel() const { return sels[static_cast<std::size_t>(primary)]; }
     [[nodiscard]] Pos cursor() const { return primary_sel().head; }
     [[nodiscard]] std::uint64_t version() const noexcept { return version_; }
+    /// Which text version() counts the edits of: new for every set_text, every
+    /// buffer and every copy (a move keeps it). A cache keyed on a version
+    /// alone would take another buffer's version N for this one's.
+    [[nodiscard]] std::uint64_t text_id() const noexcept { return text_id_.v; }
 
     /// The lines edits since `since` (a version()) may have changed: [lo, hi]
     /// as they are numbered NOW, hi = INT_MAX when lines were added or removed
@@ -218,6 +224,20 @@ class EditorState {
         for (const auto& e : edit_log_)
             if (e.version > since) { lo = std::min(lo, e.lo); hi = std::max(hi, e.hi); }
         return {lo, hi};
+    }
+
+    /// How many lines at the top and at the bottom no edit since `since`
+    /// touched: the top ones keep their numbers, the bottom ones their
+    /// distance from the end (a line-count change moves only what is below
+    /// it). {0, 0} when unknown; {INT_MAX, INT_MAX} when nothing changed.
+    /// What lets the git gutter re-diff a keystroke, not the whole file.
+    [[nodiscard]] std::pair<int, int> lines_untouched_since(std::uint64_t since) const {
+        if (since == version_) return {INT_MAX, INT_MAX};
+        if (since > version_ || since < edit_floor_ || edit_log_.empty() || edit_log_.front().version > since + 1) return {0, 0};
+        int head = INT_MAX, tail = INT_MAX;
+        for (const auto& e : edit_log_)
+            if (e.version > since) { head = std::min(head, e.lo); tail = std::min(tail, e.tail); }
+        return {head, std::max(tail, 0)};
     }
 
     /// The buffer's symbol outline, kept across edits: an edit relexes from
@@ -1442,8 +1462,23 @@ class EditorState {
     std::uint64_t            next_id_ = 1;
     std::uint64_t            saved_id_ = 0;
     std::uint64_t            version_ = 1;
+    [[nodiscard]] static std::uint64_t next_text_id() noexcept {
+        static std::atomic<std::uint64_t> n{1};
+        return n.fetch_add(1, std::memory_order_relaxed);
+    }
+    // a copy edits on its own from here: a new id, so a cache made for one
+    // never passes for the other at the same version; a move keeps it
+    struct TextId {
+        std::uint64_t v = next_text_id();
+        TextId() = default;
+        TextId(const TextId&) noexcept : v(next_text_id()) {}
+        TextId(TextId&&) noexcept = default;
+        TextId& operator=(const TextId&) noexcept { v = next_text_id(); return *this; }
+        TextId& operator=(TextId&&) noexcept = default;
+    };
+    TextId                   text_id_;
     // lines_touched_since(): the last edits, oldest first (bounded)
-    struct EditMark { std::uint64_t version; int lo, hi; };
+    struct EditMark { std::uint64_t version; int lo, hi, tail; };   // tail: lines below the edit, counted from the end
     std::vector<EditMark>    edit_log_;
     std::uint64_t            edit_floor_ = 1;
     std::uint64_t            fold_version_ = 0;
@@ -1651,7 +1686,8 @@ class EditorState {
         ++version_;
         // a line-count change moves everything below: hi = INT_MAX covers that
         // (and any older mark below a.line, whose number shifted)
-        edit_log_.push_back({version_, a.line, (delta == 0 && removed_lines == 0) ? a.line : INT_MAX});
+        edit_log_.push_back({version_, a.line, (delta == 0 && removed_lines == 0) ? a.line : INT_MAX,
+                             static_cast<int>(lines.size()) - a.line - added});
         if (edit_log_.size() > 64) edit_log_.erase(edit_log_.begin(), edit_log_.begin() + 32);
         return e;
     }

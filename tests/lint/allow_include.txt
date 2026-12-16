@@ -56,3 +56,9 @@ platform/wayland_protocol.hpp: const_cast
 # render_to_pixels' default FontStack: one per thread, so two threads can never
 # draw through one atlas (the language guarantees it; no lock, no claim).
 mayag.hpp: thread_local
+
+# A process-wide counter naming each buffer's text (EditorState::text_id):
+# one relaxed fetch_add when a buffer is made, copied or given a new text,
+# so a cache made for one text never passes for another's version N. A
+# number, never a synchronisation point; buffers are made on any thread.
+editor/buffer.hpp: atomic
