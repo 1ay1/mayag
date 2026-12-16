@@ -404,6 +404,22 @@ static void test_fuzzy_and_diff() {
     using namespace mayag::dsl;
     check(fuzzy_match("fsz", "font.size").ok, "subsequence");
     check(!fuzzy_match("zz", "font.size").ok, "no match");
+    {   // the allocation-free scorer gives fuzzy_match's answer, hits and all
+        std::mt19937 rng(11);
+        const char* alpha = "abcAB./_- x";
+        bool same = true;
+        for (int t = 0; t < 20000 && same; ++t) {
+            std::string pat, text;
+            for (int k = static_cast<int>(rng() % 5); k > 0; --k) pat += alpha[rng() % 11];
+            for (int k = static_cast<int>(rng() % 24); k > 0; --k) text += alpha[rng() % 11];
+            if (t == 0) pat = std::string(80, 'a'), text = std::string(100, 'a');   // past the 64-hit buffer
+            std::vector<std::uint16_t> hits;
+            const auto s = fuzzy_score(pat, text, [&](std::uint16_t p) { hits.push_back(p); });
+            const auto m = fuzzy_match(pat, text);
+            same = s.has_value() == m.ok && (!m.ok || (*s == m.score && hits == m.positions));
+        }
+        check(same, "fuzzy_score: fuzzy_match's score and hits, without the list");
+    }
     check(fuzzy_match("bm", "buffer_model.cpp").score > fuzzy_match("bm", "abmx.cpp").score,
           "word boundaries outrank mid-word hits");
     const auto fm = fuzzy_match("fs", "font.size");

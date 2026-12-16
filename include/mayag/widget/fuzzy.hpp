@@ -13,6 +13,7 @@
 #include "../dsl/dsl.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -34,9 +35,10 @@ namespace detail {
     const char p = text[i - 1];
     return p == '.' || p == '_' || p == '-' || p == '/' || p == ' ' || p == ':';
 }
-[[nodiscard]] inline FuzzyMatch fuzzy_pass(std::string_view pattern, std::string_view text,
-                                           bool prefer_boundaries) {
-    FuzzyMatch m;
+template <class Push>
+[[nodiscard]] inline bool fuzzy_pass_into(std::string_view pattern, std::string_view text,
+                                          bool prefer_boundaries, int& score, Push&& push) {
+    score = 0;
     std::size_t from = 0;
     long last = -2;
     for (char pc : pattern) {
@@ -45,24 +47,39 @@ namespace detail {
         std::size_t hit = std::string_view::npos;
         for (std::size_t j = from; j < text.size(); ++j)
             if (fold(text[j]) == want) { hit = j; break; }
-        if (hit == std::string_view::npos) return {};
+        if (hit == std::string_view::npos) return false;
         // A non-consecutive, mid-word hit: look ahead for the same letter at a
         // word boundary, which is almost always what the user meant.
         if (prefer_boundaries && static_cast<long>(hit) != last + 1 && !is_boundary(text, hit)) {
             for (std::size_t j = hit + 1; j < text.size(); ++j)
                 if (fold(text[j]) == want && is_boundary(text, j)) { hit = j; break; }
         }
-        m.score += 1;
-        if (static_cast<long>(hit) == last + 1) m.score += 6;
-        if (is_boundary(text, hit)) m.score += 8;
-        m.score -= static_cast<int>(hit - from) > 0 ? 1 : 0;
-        m.positions.push_back(static_cast<std::uint16_t>(hit));
+        score += 1;
+        if (static_cast<long>(hit) == last + 1) score += 6;
+        if (is_boundary(text, hit)) score += 8;
+        score -= static_cast<int>(hit - from) > 0 ? 1 : 0;
+        push(static_cast<std::uint16_t>(hit));
         last = static_cast<long>(hit);
         from = hit + 1;
     }
-    m.score -= static_cast<int>(text.size() / 8);   // shorter keys win ties
+    score -= static_cast<int>(text.size() / 8);   // shorter keys win ties
+    return true;
+}
+[[nodiscard]] inline FuzzyMatch fuzzy_pass(std::string_view pattern, std::string_view text,
+                                           bool prefer_boundaries) {
+    FuzzyMatch m;
+    if (!fuzzy_pass_into(pattern, text, prefer_boundaries, m.score, [&](std::uint16_t p) { m.positions.push_back(p); })) return {};
     m.ok = true;
     return m;
+}
+/// Does `text` hold every pattern char, in order? One allocation-free scan.
+[[nodiscard]] inline bool fuzzy_has(std::string_view pattern, std::string_view text) noexcept {
+    std::size_t p = 0;
+    const auto skip = [&] { while (p < pattern.size() && pattern[p] == ' ') ++p; };   // as fuzzy_pass does
+    skip();
+    for (std::size_t i = 0; i < text.size() && p < pattern.size(); ++i)
+        if (fold(text[i]) == fold(pattern[p])) { ++p; skip(); }
+    return p >= pattern.size();
 }
 }  // namespace detail
 
@@ -72,18 +89,36 @@ namespace detail {
     // allocation-free scan, so the scoring passes (which build hit lists)
     // run only on candidates. A completion pool of thousands of words is
     // almost all misses; this is what each key of typing pays for them.
-    {
-        std::size_t p = 0;
-        const auto skip = [&] { while (p < pattern.size() && pattern[p] == ' ') ++p; };   // as fuzzy_pass does
-        skip();
-        for (std::size_t i = 0; i < text.size() && p < pattern.size(); ++i)
-            if (detail::fold(text[i]) == detail::fold(pattern[p])) { ++p; skip(); }
-        if (p < pattern.size()) return FuzzyMatch{};
-    }
+    if (!detail::fuzzy_has(pattern, text)) return FuzzyMatch{};
     // Boundary-preferring first; it can jump past a letter a later pattern
     // char needed, so fall back to plain greedy before declaring no match.
     auto m = detail::fuzzy_pass(pattern, text, true);
     return m.ok ? m : detail::fuzzy_pass(pattern, text, false);
+}
+
+/// fuzzy_match's score without its hit list, for ranking many candidates of
+/// which only the shown few need positions (fuzzy_match those). `on_hit`
+/// sees each matched byte offset, in order. nullopt: no match.
+template <class F>
+[[nodiscard]] inline std::optional<int> fuzzy_score(std::string_view pattern, std::string_view text, F&& on_hit) {
+    if (pattern.empty()) return 0;
+    if (!detail::fuzzy_has(pattern, text)) return std::nullopt;
+    std::uint16_t buf[64];
+    std::size_t n = 0;
+    bool fits = true;
+    const auto push = [&](std::uint16_t p) { if (n < 64) buf[n++] = p; else fits = false; };
+    int score = 0;
+    if (!detail::fuzzy_pass_into(pattern, text, true, score, push)) {
+        n = 0;
+        if (!detail::fuzzy_pass_into(pattern, text, false, score, push)) return std::nullopt;
+    }
+    if (!fits) {   // a pattern of over 64 letters: the slow way, same answer
+        const auto m = fuzzy_match(pattern, text);
+        for (const auto p : m.positions) on_hit(p);
+        return m.score;
+    }
+    for (std::size_t i = 0; i < n; ++i) on_hit(buf[i]);
+    return score;
 }
 
 /// `text` with the matched characters drawn in `hit` (semibold) and the rest
