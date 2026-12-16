@@ -262,6 +262,28 @@ class Framebuffer {
         dst = Vec4{r * oa, g * oa, b * oa, oa};
     }
 
+    /// Subpixel text: blend_text with a coverage per colour channel, the
+    /// stripe's three subpixels (a glyph rasterised by rasterize_lcd). Each
+    /// channel is the same encoded-space lerp as blend_text's, with its own
+    /// coverage; the destination's alpha moves by the three's mean.
+    void blend_text_lcd(int x, int y, const TextInk& ink, float cr, float cg, float cb,
+                        const detail::SrgbFloatTables& l) noexcept {
+        if (ink.a <= 0.0f) return;
+        Vec4& dst = at(x, y);
+        const float tr = num::saturate(cr * ink.a), tg = num::saturate(cg * ink.a), tb = num::saturate(cb * ink.a);
+        if (dst.w == 1.0f) {
+            dst = Vec4{l.dec(ink.r * tr + l.enc(dst.x) * (1.0f - tr)), l.dec(ink.g * tg + l.enc(dst.y) * (1.0f - tg)),
+                       l.dec(ink.b * tb + l.enc(dst.z) * (1.0f - tb)), 1.0f};
+            return;
+        }
+        const float da = dst.w > 1e-6f ? dst.w : 1.0f;
+        const float r = l.dec(ink.r * tr + l.enc(dst.x / da) * (1.0f - tr));
+        const float g = l.dec(ink.g * tg + l.enc(dst.y / da) * (1.0f - tg));
+        const float b = l.dec(ink.b * tb + l.enc(dst.z / da) * (1.0f - tb));
+        const float oa = dst.w + (1.0f - dst.w) * ((tr + tg + tb) * (1.0f / 3.0f));
+        dst = Vec4{r * oa, g * oa, b * oa, oa};
+    }
+
     /// Un-premultiply, encode to sRGB, pack to 8-bit RGBA.
     [[nodiscard]] std::vector<std::uint8_t> to_rgba8() const {
         std::vector<std::uint8_t> out(pixels_.size() * 4);
@@ -735,6 +757,35 @@ class Software {
         // pass.
         if (kind == ShapeKind::backdrop) {
             blur_backdrop(inst, fb, x0, y0, x1, y1, center, half);
+            return;
+        }
+
+        // ── subpixel glyph ─────────────────────────────────────────────
+        //
+        // The entry is three texels per pixel (rasterize_lcd: R, G, B
+        // coverage already filtered) and the quad sits on whole pixels, so
+        // pixel (i, j) of the quad is texels 3i..3i+2 of row j: no sampling.
+        if (kind == ShapeKind::glyph && sampler != nullptr && (inst.flags & kernel::FLAG_GLYPH_LCD) != 0u) {
+            const CoverageSampler::Plane pl = sampler->coverage_plane(inst.texture_slot);
+            const TextInk ink = text_ink(inst.color);
+            if (pl.px == nullptr || pl.w <= 0 || pl.h <= 0 || ink.a <= 0.0f) return;
+            const detail::SrgbFloatTables& lut = srgb_lut();
+            const int qx = static_cast<int>(std::lround(shape.left())), qy = static_cast<int>(std::lround(shape.top()));
+            const int qw = static_cast<int>(std::lround(shape.width())), qh = static_cast<int>(std::lround(shape.height()));
+            const int tx = static_cast<int>(std::lround(inst.uv.x * static_cast<float>(pl.w)));
+            const int ty = static_cast<int>(std::lround(inst.uv.y * static_cast<float>(pl.h)));
+            for (int y = std::max(y0, qy); y < std::min(y1, qy + qh); ++y) {
+                const int row = ty + (y - qy);
+                if (row < 0 || row >= pl.h) continue;
+                const std::uint8_t* src = pl.px + static_cast<std::size_t>(row) * pl.w;
+                for (int x = std::max(x0, qx); x < std::min(x1, qx + qw); ++x) {
+                    const int c = tx + 3 * (x - qx);
+                    if (c < 0 || c + 2 >= pl.w) continue;
+                    if ((src[c] | src[c + 1] | src[c + 2]) == 0) continue;
+                    fb.blend_text_lcd(x, y, ink, num::byte_unit[src[c]], num::byte_unit[src[c + 1]],
+                                      num::byte_unit[src[c + 2]], lut);
+                }
+            }
             return;
         }
 

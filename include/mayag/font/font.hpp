@@ -962,6 +962,10 @@ struct TextLook {
     }
 };
 
+/// How glyph coverage is antialiased: one value per pixel (greyscale), or one
+/// per colour channel for a display with an RGB / BGR stripe (LCD).
+enum class LcdMode : std::uint8_t { off, rgb, bgr };
+
 struct FontConfig {
     /// The default look (every platform): macOS weight, glyphs centred.
     [[nodiscard]] static constexpr FontConfig standard() noexcept { return with_look(TextLook::standard()); }
@@ -1048,6 +1052,10 @@ struct FontConfig {
     bool       native_raster = TextLook::platform().native_raster;
     /// Glyphs centred in their line (TextLook::centred).
     bool       centred = TextLook::platform().centred;
+    /// Subpixel antialiasing (see LcdMode). Only outline coverage glyphs use
+    /// it (not SDF tiers, colour glyphs, synthetic bold or OS-rasterised
+    /// ones); the backend must be able to blend per channel.
+    LcdMode    lcd = LcdMode::off;
     /// Glyphs untouched for this many frames become eviction candidates.
     std::uint64_t glyph_ttl_frames = 600;
 };
@@ -1256,6 +1264,14 @@ class FontStack : public Shaper {
             return;
         c.smoothing = l.smoothing; c.cg_flattening = l.cg_flattening; c.cg_autohint = l.cg_autohint;
         c.oblique_fallback = l.oblique_fallback; c.merge_glyphs = l.merge_glyphs; c.centred = l.centred;
+        atlas_.drop_all();
+        clear_shape_cache();
+    }
+    /// Switch subpixel antialiasing on or off live (LcdMode): glyphs are
+    /// rasterised again, so call it between frames. A no-op when unchanged.
+    void set_lcd(LcdMode m) {
+        if (config_.lcd == m) return;
+        config_.lcd = m;
         atlas_.drop_all();
         clear_shape_cache();
     }
@@ -1982,7 +1998,7 @@ class FontStack : public Shaper {
         for (const auto& m : run) {
             const auto sp = split_pen(first_pen_x + m.pos.x, phases);
             const CachedGlyph* g = glyph(face_index, m.gid, size_px, weight, axes, italic, sp.phase, smoothing);
-            if (g == nullptr) return nullptr;
+            if (g == nullptr || g->is_lcd) return nullptr;   // merged runs are greyscale
             const int dx = static_cast<int>(sp.pixel - base.pixel);
             const int dy = static_cast<int>(std::lround(m.pos.y));
             pieces.push_back({g, dx, dy});
@@ -2082,6 +2098,10 @@ class FontStack : public Shaper {
         key.flags = use_sdf ? glyph_flags::sdf : glyph_flags::none;
         if (synth_italic) key.flags |= glyph_flags::synthetic_italic;
         if (synth_bold)   key.flags |= glyph_flags::synthetic_bold;
+        // Subpixel coverage: plain outline glyphs only.
+        const bool use_lcd = config_.lcd != LcdMode::off && !use_sdf && !synth_bold && !config_.native_raster &&
+                             !face.is_color() && !face.has_colr(gid);
+        if (use_lcd) key.flags |= glyph_flags::lcd | (config_.lcd == LcdMode::bgr ? glyph_flags::lcd_bgr : 0);
         key.flags |= glyph_flags::encode_phase(x_phase);
         key.flags |= glyph_flags::encode_smoothing(smoothing);
         // CoreGraphics' vertical autohint: only at integer device ppem 7-18
@@ -2270,6 +2290,10 @@ class FontStack : public Shaper {
             // lands in the coverage, where it belongs.
             const float dx = static_cast<float>(x_phase) / static_cast<float>(subpixel_phases_for(size_px));
             o.transform(Affine{1.0f, 0.0f, 0.0f, 1.0f, dx, 0.0f});
+        }
+        if (use_lcd) {
+            auto r = rasterize_lcd(o, config_.lcd == LcdMode::bgr);
+            return atlas_.insert(key, r.bitmap, r.offset, advance, scale, 0.0f, false, false, /*is_lcd=*/true);
         }
         auto r = rasterize(o, 1.0f, 1, config_.cg_flattening ? cg_glyph_flattening : 0.02f);   // exact to ~1/255: FreeType agrees within 0.1% ink (tools/ft_compare.cpp)
         if (synth_bold) {
@@ -3290,6 +3314,8 @@ class StackGlyphRenderer final : public render::GlyphRenderer {
             dl.glyph_native(dst, g.uv, st.color,
                             Vec4{tp.gamma_ratios[0], tp.gamma_ratios[1], tp.gamma_ratios[2], tp.gamma_ratios[3]},
                             tp.grayscale_contrast);
+        } else if (g.is_lcd) {
+            dl.glyph_lcd(dst, g.uv, st.color);
         } else {
             dl.glyph(dst, g.uv, st.color, false);
         }

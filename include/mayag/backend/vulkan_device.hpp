@@ -479,6 +479,9 @@ class VulkanDevice {
     /// the software reference) draws text: the device can view its target
     /// as UNORM. False: the linear-light coverage approximation.
     [[nodiscard]] bool encoded_text() const noexcept { return text_pipeline_ != nullptr; }
+    /// True when subpixel text (kernel::FLAG_GLYPH_LCD) can be drawn: the
+    /// encoded text pass exists and blends per channel (dual-source).
+    [[nodiscard]] bool lcd_text() const noexcept { return text_pipeline_ != nullptr && text_dual_; }
 
     /// Read back the image that was ACTUALLY PRESENTED, as RGBA8.
     ///
@@ -1296,6 +1299,7 @@ class VulkanDevice {
         MG_LOAD(GetPhysicalDeviceQueueFamilyProperties, "vkGetPhysicalDeviceQueueFamilyProperties");
         MG_LOAD(GetPhysicalDeviceMemoryProperties, "vkGetPhysicalDeviceMemoryProperties");
         MG_LOAD(GetPhysicalDeviceProperties, "vkGetPhysicalDeviceProperties");
+        MG_LOAD(GetPhysicalDeviceFeatures, "vkGetPhysicalDeviceFeatures");
         // Needed before device creation to decide whether zero-copy import
         // can be requested at all.
         MG_LOAD(EnumerateDeviceExtensionProperties, "vkEnumerateDeviceExtensionProperties");
@@ -1643,6 +1647,18 @@ class VulkanDevice {
             timeline_feature.timelineSemaphore = 1;
             dci.pNext = &timeline_feature;
         }
+        // Dual-source blending (a per-channel destination factor) is what
+        // subpixel text needs; ask for it only if the GPU has it.
+        vk::VkPhysicalDeviceFeatures features_on{};
+        if (api_->GetPhysicalDeviceFeatures != nullptr) {
+            vk::VkPhysicalDeviceFeatures have{};
+            api_->GetPhysicalDeviceFeatures(phys_, &have);
+            if (have.f[vk::feature_dual_src_blend] != 0) {
+                features_on.f[vk::feature_dual_src_blend] = 1;
+                dci.pEnabledFeatures = &features_on;
+                dual_src_ = true;
+            }
+        }
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = static_cast<std::uint32_t>(dev_exts.size());
@@ -1986,6 +2002,11 @@ class VulkanDevice {
                                               sizeof(render::spirv::vertex) / sizeof(std::uint32_t));
         vk::VkShaderModule frag = make_module(render::spirv::fragment,
                                               sizeof(render::spirv::fragment) / sizeof(std::uint32_t));
+        // Subpixel text's variant of the same program (two outputs); only
+        // when the device can blend with the second.
+        vk::VkShaderModule frag_dual = dual_src_
+            ? make_module(render::spirv::fragment_dual, sizeof(render::spirv::fragment_dual) / sizeof(std::uint32_t))
+            : nullptr;
         if (vert == nullptr || frag == nullptr) return false;
         std::array<vk::VkPipelineShaderStageCreateInfo, 2> stages{};
         stages[0].sType = vk::VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -2094,7 +2115,26 @@ class VulkanDevice {
                 vk::VkGraphicsPipelineCreateInfo tgp = gp;
                 tgp.pStages = tstages.data();
                 tgp.renderPass = text_render_pass_;
-                if (api_->CreateGraphicsPipelines(device_, nullptr, 1, &tgp, nullptr, &text_pipeline_) != vk::VK_SUCCESS) {
+                // Dual-source first: the destination keeps 1 - source1 per
+                // channel, which for ordinary (greyscale) text is the same
+                // 1 - alpha as before. Without it, the plain program.
+                bool made = false;
+                if (frag_dual != nullptr) {
+                    std::array<vk::VkPipelineShaderStageCreateInfo, 2> dstages = tstages;
+                    dstages[1].module = frag_dual;
+                    vk::VkPipelineColorBlendAttachmentState dcba = cba;
+                    dcba.dstColorBlendFactor = vk::VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
+                    dcba.dstAlphaBlendFactor = vk::VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+                    vk::VkPipelineColorBlendStateCreateInfo dcb = cb;
+                    dcb.pAttachments = &dcba;
+                    vk::VkGraphicsPipelineCreateInfo dgp = tgp;
+                    dgp.pStages = dstages.data();
+                    dgp.pColorBlendState = &dcb;
+                    made = api_->CreateGraphicsPipelines(device_, nullptr, 1, &dgp, nullptr, &text_pipeline_) == vk::VK_SUCCESS;
+                    text_dual_ = made;
+                    if (!made) text_pipeline_ = nullptr;
+                }
+                if (!made && api_->CreateGraphicsPipelines(device_, nullptr, 1, &tgp, nullptr, &text_pipeline_) != vk::VK_SUCCESS) {
                     text_pipeline_ = nullptr;
                     api_->DestroyRenderPass(device_, text_render_pass_, nullptr);
                     text_render_pass_ = nullptr;
@@ -2109,6 +2149,7 @@ class VulkanDevice {
         }
         api_->DestroyShaderModule(device_, vert, nullptr);
         api_->DestroyShaderModule(device_, frag, nullptr);
+        if (frag_dual != nullptr) api_->DestroyShaderModule(device_, frag_dual, nullptr);
         return r == vk::VK_SUCCESS;
     }
 
@@ -2874,6 +2915,8 @@ class VulkanDevice {
     vk::VkRenderPass text_render_pass_last_ = nullptr;
     vk::VkPipeline text_pipeline_ = nullptr;
     bool swapchain_mutable_ = false;
+    bool dual_src_ = false;    ///< dualSrcBlend was enabled on the device
+    bool text_dual_ = false;   ///< the text pipeline blends with source 1 (subpixel text)
     std::vector<vk::VkImageView> text_views_;
     std::vector<vk::VkFramebuffer> text_framebuffers_;
     vk::VkImageView off_text_view_ = nullptr;

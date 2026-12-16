@@ -134,6 +134,9 @@ inline constexpr u32 FLAG_GLYPH_SDF = 128u;
 /// DirectWrite's own grayscale blend corrects it (dwrite_text_alpha):
 /// params = the four gamma ratios, axis.x = grayscale enhanced contrast.
 inline constexpr u32 FLAG_GLYPH_DWRITE = 256u;
+/// Subpixel text: the atlas entry holds three texels per pixel (R, G, B
+/// coverage, already FIR-filtered), blended per channel.
+inline constexpr u32 FLAG_GLYPH_LCD = 512u;
 
 // ── instance reach ──────────────────────────────────────────────────────────
 // How far past its rect an instance can paint, in px: a 1 px antialiasing
@@ -387,6 +390,29 @@ inline constexpr u32 FLAG_GLYPH_DWRITE = 256u;
                 t};
 }
 
+/// encoded_text_source with a coverage per channel (lcd_coverage): the colour
+/// the GPU adds ("source 0" of a dual-source blend). The matching factor on
+/// the destination is 1 - lcd_text_alpha, per channel.
+[[nodiscard]] inline vec4 encoded_text_source_lcd(vec4 cov, vec4 premul_color) noexcept {
+    const f32 a = premul_color.w;
+    if (a <= 1e-6f) return vec4{0.0f, 0.0f, 0.0f, 0.0f};
+    const f32 tr = mg::clamp(cov.x * a, 0.0f, 1.0f);
+    const f32 tg = mg::clamp(cov.y * a, 0.0f, 1.0f);
+    const f32 tb = mg::clamp(cov.z * a, 0.0f, 1.0f);
+    return vec4{linear_to_srgb(mg::clamp(premul_color.x / a, 0.0f, 1.0f)) * tr,
+                linear_to_srgb(mg::clamp(premul_color.y / a, 0.0f, 1.0f)) * tg,
+                linear_to_srgb(mg::clamp(premul_color.z / a, 0.0f, 1.0f)) * tb,
+                mg::clamp(cov.w * a, 0.0f, 1.0f)};
+}
+
+/// Source 1 of that blend: how much of the destination each channel keeps is
+/// 1 minus this.
+[[nodiscard]] inline vec4 lcd_text_alpha(vec4 cov, vec4 premul_color) noexcept {
+    const f32 a = premul_color.w;
+    return vec4{mg::clamp(cov.x * a, 0.0f, 1.0f), mg::clamp(cov.y * a, 0.0f, 1.0f),
+                mg::clamp(cov.z * a, 0.0f, 1.0f), mg::clamp(cov.w * a, 0.0f, 1.0f)};
+}
+
 /// The same reshaping against the ACTUAL backdrop, when the painter knows
 /// it (`backdrop` = the opaque linear colour the text sits on, w = 1; w = 0
 /// means unknown and falls back to the black/white design backdrops). For a
@@ -623,6 +649,20 @@ struct Env {
     if (f.norm.x < 0.0f || f.norm.x > 1.0f || f.norm.y < 0.0f || f.norm.y > 1.0f) return 0.0f;
     if ((f.flags & FLAG_GLYPH_DWRITE) != 0u) return dwrite_text_alpha(raw, f.color, f.params, f.axis.x);
     return raw;
+}
+
+/// Subpixel text (FLAG_GLYPH_LCD). The entry holds three texels per pixel and
+/// the quad is on whole pixels, so at a fragment's centre the atlas's G
+/// texel is under `uv`, R one texel to the left and B one to the right
+/// (params.z = one texel's width in uv, set by the painter). Returns the
+/// three coverages and, in w, their mean. Like glyph_coverage, the quad's
+/// 1 px skirt is empty.
+[[nodiscard]] inline vec4 lcd_coverage(const Fragment& f, const Env& env) noexcept {
+    if (f.norm.x < 0.0f || f.norm.x > 1.0f || f.norm.y < 0.0f || f.norm.y > 1.0f) return vec4{0.0f, 0.0f, 0.0f, 0.0f};
+    const f32 r = env.atlas_r(env.ctx, vec2{f.uv.x - f.params.z, f.uv.y});
+    const f32 g = env.atlas_r(env.ctx, f.uv);
+    const f32 b = env.atlas_r(env.ctx, vec2{f.uv.x + f.params.z, f.uv.y});
+    return vec4{r, g, b, (r + g + b) * 0.33333334f};
 }
 
 /// Shade one fragment. THE function — every backend's inner loop ends here.

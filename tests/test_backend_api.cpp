@@ -383,8 +383,55 @@ static int check_glyph_plane_loop() {
     return bad;
 }
 
+// Subpixel glyphs: three texels per pixel, blended per channel. With equal
+// coverage in all three it is exactly the greyscale blend, and a coverage in
+// one channel moves only that channel.
+static int check_lcd_glyph() {
+    using namespace mayag;
+    int bad = 0;
+    PlaneSampler lcd, grey;
+    lcd.w = 24; lcd.h = 4; lcd.px.assign(24 * 4, 0);
+    grey.w = 8; grey.h = 4; grey.px.assign(8 * 4, 0);
+    std::uint32_t seed = 99;
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 8; ++x) {
+            seed = seed * 1664525u + 1013904223u;
+            const auto c = static_cast<std::uint8_t>(seed >> 24);
+            grey.px[static_cast<std::size_t>(y) * 8 + x] = c;
+            for (int k = 0; k < 3; ++k) lcd.px[static_cast<std::size_t>(y) * 24 + 3 * x + k] = c;
+        }
+    const Rect dst{3.0f, 2.0f, 8.0f, 4.0f};
+    for (const std::uint32_t ink : {0xffffffffu, 0x336699ffu, 0xc08040a0u}) {
+        DrawList a, b;
+        const Color<Srgb> col = rgb8(ink >> 24, (ink >> 16) & 255, (ink >> 8) & 255, ink & 255);
+        a.glyph_lcd(dst, Rect{0, 0, 1, 1}, col);
+        b.glyph(dst, Rect{0, 0, 1, 1}, col);
+        backend::Framebuffer fa{16, 10}, fb{16, 10};
+        fa.clear(rgba<0x20304fff>); fb.clear(rgba<0x20304fff>);
+        backend::Software::render(a, fa, &lcd);
+        backend::Software::render(b, fb, &grey);
+        if (fa.to_rgba8() != fb.to_rgba8()) { std::printf("  FAIL  lcd with equal channels differs from greyscale (ink %08x)\n", ink); ++bad; }
+    }
+    // One channel only: red coverage lights red alone.
+    std::fill(lcd.px.begin(), lcd.px.end(), std::uint8_t{0});
+    for (int y = 0; y < 4; ++y) for (int x = 0; x < 8; ++x) lcd.px[static_cast<std::size_t>(y) * 24 + 3 * x] = 255;
+    DrawList d;
+    d.glyph_lcd(dst, Rect{0, 0, 1, 1}, rgb8(255, 255, 255, 255));
+    backend::Framebuffer f{16, 10};
+    f.clear(rgba<0x000000ff>);
+    backend::Software::render(d, f, &lcd);
+    const auto px = f.to_rgba8();
+    const std::size_t at = (static_cast<std::size_t>(3) * 16 + 5) * 4;
+    if (!(px[at] == 255 && px[at + 1] == 0 && px[at + 2] == 0)) { std::printf("  FAIL  red coverage moved other channels (%d %d %d)\n", px[at], px[at + 1], px[at + 2]); ++bad; }
+    const std::size_t outside = (static_cast<std::size_t>(3) * 16 + 12) * 4;
+    if (px[outside] != 0) { std::printf("  FAIL  lcd quad painted outside its rect\n"); ++bad; }
+    std::printf("lcd glyph: per-channel blend, equal channels = greyscale: %s\n", bad == 0 ? "ok" : "DIFFERS");
+    return bad;
+}
+
 int main() {
     if (check_glyph_plane_loop() != 0) return 1;
+    if (check_lcd_glyph() != 0) return 1;
     if (check_metal_mirrors() != 0) return 1;
     if (check_transfer_functions() != 0) return 1;
     if (check_inset_shadow_skip() != 0) return 1;

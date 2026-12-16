@@ -541,6 +541,60 @@ void test_atlas() {
         check(stack.atlas().layout_epoch() == again, "the look it already has is a no-op");
     }
 
+    // Subpixel (LCD) coverage: three texels per pixel, ink-preserving against
+    // greyscale, BGR the mirror of RGB, and a software draw that is greyscale
+    // on a grey ramp's flat parts and coloured only along vertical edges.
+    {
+        stack.set_look(typo::TextLook::portable());
+        const auto gid = face->glyph_for('l');
+        const auto sum = [&](const typo::CachedGlyph* g, int per_px) {
+            double t = 0.0;
+            const auto& a = stack.atlas();
+            for (int y = 0; y < static_cast<int>(g->size.y); ++y)
+                for (int x = 0; x < static_cast<int>(g->size.x) * per_px; ++x)
+                    t += a.pixels()[static_cast<std::size_t>(static_cast<int>(g->atlas_rect.top()) + y) * static_cast<std::size_t>(a.width()) +
+                                    static_cast<std::size_t>(static_cast<int>(g->atlas_rect.left()) + x)];
+            return t / per_px;
+        };
+        const auto* grey = stack.glyph(0, gid, 17.0f);
+        check(!grey->is_lcd, "greyscale is the default");
+        const double grey_ink = sum(grey, 1);
+        const float grey_w = grey->size.x;
+        stack.set_lcd(typo::LcdMode::rgb);
+        const auto* lcd = stack.glyph(0, gid, 17.0f);
+        check(lcd != nullptr && lcd->is_lcd, "LCD mode rasterises subpixel entries");
+        check(static_cast<int>(lcd->atlas_rect.width()) == static_cast<int>(lcd->size.x) * 3,
+              "an LCD entry is three texels per pixel");
+        check(lcd->size.x >= grey_w - 2.0f && lcd->size.x <= grey_w + 2.0f, "the filter margin is a pixel at most");
+        const double lcd_ink = sum(lcd, 3);
+        check(std::abs(lcd_ink - grey_ink) / grey_ink < 0.01,
+              "the FIR filter keeps the ink (grey " + std::to_string(grey_ink) + ", lcd " + std::to_string(lcd_ink) + ")");
+
+        // Channel order: BGR is the same coverage with each pixel's triplet reversed.
+        const auto* bar = lcd;
+        const auto row = [&](const typo::CachedGlyph* g) {
+            std::vector<int> v;
+            const auto& a = stack.atlas();
+            const int y = static_cast<int>(g->atlas_rect.top()) + static_cast<int>(g->size.y) / 2;
+            for (int x = 0; x < static_cast<int>(g->size.x) * 3; ++x)
+                v.push_back(a.pixels()[static_cast<std::size_t>(y) * static_cast<std::size_t>(a.width()) +
+                                       static_cast<std::size_t>(static_cast<int>(g->atlas_rect.left()) + x)]);
+            return v;
+        };
+        const auto rgb_row = row(bar);
+        stack.set_lcd(typo::LcdMode::bgr);
+        const auto* bgr_g = stack.glyph(0, gid, 17.0f);
+        const auto bgr_row = row(bgr_g);
+        bool mirror = rgb_row.size() == bgr_row.size();
+        for (std::size_t p = 0; mirror && p + 2 < rgb_row.size(); p += 3)
+            mirror = rgb_row[p] == bgr_row[p + 2] && rgb_row[p + 1] == bgr_row[p + 1] && rgb_row[p + 2] == bgr_row[p];
+        check(mirror, "BGR is RGB with each pixel's channels reversed");
+        stack.set_lcd(typo::LcdMode::off);
+        check(!stack.glyph(0, gid, 17.0f)->is_lcd, "and back to greyscale");
+        stack.set_look(typo::TextLook::standard());
+        (void)stack.glyph(0, face->glyph_for('o'), 13.0f);
+    }
+
     // Different size, bitmap mode: a distinct entry.
     (void)stack.glyph(0, face->glyph_for('A'), 48.0f);
     check(stack.atlas().glyph_count() > count_after_first,

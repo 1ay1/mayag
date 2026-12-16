@@ -130,6 +130,8 @@ inline constexpr std::uint32_t inset             = kernel::FLAG_INSET;   ///< in
 inline constexpr std::uint32_t dashed            = kernel::FLAG_DASHED;
 /// This glyph's atlas entry is a distance field, not coverage.
 inline constexpr std::uint32_t glyph_sdf         = kernel::FLAG_GLYPH_SDF;
+/// Subpixel coverage: three texels per pixel (kernel::FLAG_GLYPH_LCD).
+inline constexpr std::uint32_t glyph_lcd         = kernel::FLAG_GLYPH_LCD;
 }  // namespace instance_flags
 
 /// A contiguous run of instances sharing render state.
@@ -521,6 +523,24 @@ class DrawList {
         i.params = {sdf_edge, sdf_grow, sdf ? uv_dx : 0.0f, sdf ? uv_dy : 0.0f};
         if (sdf) i.flags |= instance_flags::glyph_sdf;
         // Texture 0 for batching purposes: the atlas is already bound.
+        push(i, 0);
+    }
+
+    /// A subpixel glyph (FontStack LcdMode): `atlas_uv` spans three texels per
+    /// pixel of `dst` (R, G, B coverage), and the quad must sit on whole
+    /// pixels, as a coverage bitmap always does.
+    void glyph_lcd(const Rect& dst, const Rect& atlas_uv, Color<Srgb> c) {
+        Instance i{};
+        i.kind  = static_cast<std::uint32_t>(ShapeKind::glyph);
+        i.rect  = {dst.origin.x, dst.origin.y, dst.size.x, dst.size.y};
+        i.uv    = {atlas_uv.left(), atlas_uv.top(), atlas_uv.right(), atlas_uv.bottom()};
+        i.color = premultiplied(c);
+        i.color2 = backdrop_for(dst);
+        i.texture_slot = atlas_slot;
+        // params.z: one texel's width in uv (a pixel is three of them), so the
+        // kernel can read the neighbouring subpixels (kernel::lcd_coverage).
+        i.params = {0.0f, 0.0f, dst.size.x > 0.0f ? atlas_uv.width() / (3.0f * dst.size.x) : 0.0f, 0.0f};
+        i.flags |= kernel::FLAG_GLYPH_LCD;
         push(i, 0);
     }
 

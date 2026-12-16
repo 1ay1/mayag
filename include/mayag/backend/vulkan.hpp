@@ -177,7 +177,8 @@ enum { VK_VERTEX_INPUT_RATE_VERTEX = 0, VK_VERTEX_INPUT_RATE_INSTANCE = 1 };
 enum { VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP = 4 };
 enum { VK_POLYGON_MODE_FILL = 0, VK_CULL_MODE_NONE = 0, VK_FRONT_FACE_COUNTER_CLOCKWISE = 0 };
 enum { VK_BLEND_FACTOR_ONE = 1, VK_BLEND_FACTOR_ZERO = 0,
-       VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA = 7, VK_BLEND_OP_ADD = 0 };
+       VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA = 7, VK_BLEND_OP_ADD = 0,
+       VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR = 16, VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA = 18 };
 enum { VK_COLOR_COMPONENT_R_BIT = 1, VK_COLOR_COMPONENT_G_BIT = 2,
        VK_COLOR_COMPONENT_B_BIT = 4, VK_COLOR_COMPONENT_A_BIT = 8 };
 enum { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER = 1 };
@@ -240,6 +241,10 @@ struct VkDeviceCreateInfo {
     const char* const* ppEnabledLayerNames; std::uint32_t enabledExtensionCount;
     const char* const* ppEnabledExtensionNames; const void* pEnabledFeatures;
 };
+/// VkPhysicalDeviceFeatures: 55 VkBool32s in the spec's order; only
+/// dualSrcBlend (the 8th) is read or set here.
+struct VkPhysicalDeviceFeatures { Bool32 f[55]; };
+inline constexpr int feature_dual_src_blend = 7;
 struct VkMemoryType { Flags propertyFlags; std::uint32_t heapIndex; };
 struct VkMemoryHeap { DeviceSize size; Flags flags; };
 /// The leading fields of VkPhysicalDeviceProperties, padded to the full size
@@ -634,6 +639,7 @@ struct Api {
     void (*GetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice, std::uint32_t*, VkQueueFamilyProperties*) = nullptr;
     void (*GetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*) = nullptr;
     void (*GetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDevicePropertiesPrefix*) = nullptr;
+    void (*GetPhysicalDeviceFeatures)(VkPhysicalDevice, VkPhysicalDeviceFeatures*) = nullptr;
     VkResult (*CreateDevice)(VkPhysicalDevice, const VkDeviceCreateInfo*, const void*, VkDevice*) = nullptr;
     void (*DestroyDevice)(VkDevice, const void*) = nullptr;
     void (*GetDeviceQueue)(VkDevice, std::uint32_t, std::uint32_t, VkQueue*) = nullptr;

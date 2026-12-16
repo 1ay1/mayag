@@ -85,6 +85,10 @@ inline constexpr std::uint16_t cg_hinted  = 1 << 8;
 }
 /// Coverage came from the OS rasteriser (Windows: DirectWrite), not mayag's.
 inline constexpr std::uint16_t native = 1 << 12;
+/// Subpixel (LCD) coverage: the bitmap is three texels wide per pixel, one
+/// per colour channel (rasterize_lcd). `lcd_bgr` is the same for a BGR panel.
+inline constexpr std::uint16_t lcd     = 1 << 13;
+inline constexpr std::uint16_t lcd_bgr = 1 << 14;
 }  // namespace glyph_flags
 
 }  // namespace mayag::typo
@@ -132,6 +136,10 @@ struct CachedGlyph {
     /// True when the coverage came from the OS rasteriser (DirectWrite):
     /// it is composited with the OS's own alpha correction.
     bool  is_native = false;
+    /// True for subpixel coverage: the atlas holds three texels per pixel
+    /// (R, G, B coverage), so atlas_rect.width() is 3 * size.x. Everything
+    /// else about the entry (size, bearing) is in whole pixels.
+    bool  is_lcd = false;
 
     /// Last frame this glyph was drawn — drives LRU eviction. Bookkeeping,
     /// not what the glyph is: the atlas stamps it through a const handle.
@@ -346,8 +354,9 @@ class Atlas {
     const CachedGlyph* insert(const GlyphKey& key, const Bitmap& bmp,
                               Vec2 bearing, float advance,
                               float raster_scale, float spread, bool is_sdf,
-                              bool is_native = false) {
+                              bool is_native = false, bool is_lcd = false) {
         CachedGlyph g;
+        g.is_lcd       = is_lcd;
         g.bearing      = bearing;
         g.advance      = advance;
         g.raster_scale = raster_scale;
@@ -380,7 +389,7 @@ class Atlas {
 
         g.atlas_rect = Rect{static_cast<float>(x + gutter), static_cast<float>(y + gutter),
                             static_cast<float>(bmp.width), static_cast<float>(bmp.height)};
-        g.size = Vec2{static_cast<float>(bmp.width), static_cast<float>(bmp.height)};
+        g.size = Vec2{static_cast<float>(is_lcd ? bmp.width / 3 : bmp.width), static_cast<float>(bmp.height)};
         g.uv = Rect{g.atlas_rect.left()  / static_cast<float>(width_),
                     g.atlas_rect.top()   / static_cast<float>(height_),
                     g.atlas_rect.width() / static_cast<float>(width_),
@@ -600,12 +609,13 @@ class Atlas {
         constexpr int gutter = 1;
         for (auto& [k, g] : survivors) {
             if (g.size.x <= 0.0f || g.size.y <= 0.0f) { entries_.insert_or_assign(k, g); continue; }
-            const int gw = static_cast<int>(g.size.x) + gutter * 2;
+            const int tw = static_cast<int>(g.atlas_rect.width());   // texels (3 per pixel for LCD)
+            const int gw = tw + gutter * 2;
             const int gh = static_cast<int>(g.size.y) + gutter * 2;
             int nx = 0, ny = 0;
             if (!packer_.pack(gw, gh, nx, ny)) continue;
             const int sx0 = static_cast<int>(g.atlas_rect.left()), sy0 = static_cast<int>(g.atlas_rect.top());
-            const int cw = static_cast<int>(g.size.x);
+            const int cw = tw;
             for (int row = 0; row < static_cast<int>(g.size.y); ++row) {
                 const std::size_t src = static_cast<std::size_t>(sy0 + row) * old_w + sx0;
                 const std::size_t dst = static_cast<std::size_t>(ny + gutter + row) * width_ + (nx + gutter);
@@ -617,7 +627,7 @@ class Atlas {
                     std::memcpy(pixels_.data() + dst, old_pixels.data() + src, static_cast<std::size_t>(cw));
                 }
             }
-            g.atlas_rect = Rect{static_cast<float>(nx + gutter), static_cast<float>(ny + gutter), g.size.x, g.size.y};
+            g.atlas_rect = Rect{static_cast<float>(nx + gutter), static_cast<float>(ny + gutter), static_cast<float>(tw), g.size.y};
             g.uv = Rect{g.atlas_rect.left() / static_cast<float>(width_), g.atlas_rect.top() / static_cast<float>(height_),
                         g.atlas_rect.width() / static_cast<float>(width_), g.atlas_rect.height() / static_cast<float>(height_)};
             entries_.insert_or_assign(k, g);

@@ -1256,6 +1256,16 @@ class WaylandWindow {
     }
 #endif
 
+    /// Whether this window's renderer can blend subpixel text: the software
+    /// path always, the GPU path when it has dual-source blending.
+    [[nodiscard]] bool lcd_text() const noexcept {
+#if MAYAG_GPU_VULKAN
+        return !gpu_active_ || (gpu_ != nullptr && gpu_->lcd_text());
+#else
+        return true;
+#endif
+    }
+
     [[nodiscard]] bool gpu_on() const noexcept {
 #if MAYAG_GPU_VULKAN
         return gpu_active_;

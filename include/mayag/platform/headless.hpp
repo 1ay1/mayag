@@ -49,6 +49,9 @@ class Headless {
         return w;
     }
 
+    /// Renders on the CPU, which blends subpixel text per channel.
+    [[nodiscard]] static constexpr bool lcd_text() noexcept { return true; }
+
     void close() { open_ = false; }
     [[nodiscard]] bool is_open() const noexcept { return open_; }
 

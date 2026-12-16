@@ -260,6 +260,15 @@ struct SetTextLook {
 };
 using text_look = jaal::pure_fx<SetTextLook, "text_look">;
 
+/// Subpixel text: 0 greyscale (the default), 1 an RGB stripe, 2 BGR. Takes
+/// effect between frames, like SetTextLook. The host turns it off wherever
+/// the window's renderer cannot blend per channel (a GPU path without
+/// dual-source blending, Direct3D, Metal), and back on when it can.
+struct SetTextLcd {
+    std::uint8_t mode = 0;
+};
+using text_lcd = jaal::pure_fx<SetTextLcd, "text_lcd">;
+
 /// Every window effect, for a program that wants the whole set.
 template <class Msg>
 using window_cmd = jaal::Cmd<Msg, set_title, write_clipboard, set_fullscreen, set_cursor,

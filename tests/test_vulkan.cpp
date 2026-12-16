@@ -344,6 +344,52 @@ int main() {
         check(d.mean <= base.mean + 0.05, "coloured text matches the reference (mean)");
     }
 
+    // ── subpixel text: the GPU blends per channel as the CPU does ─────────
+    // Dual-source blending (source 1 = what each channel keeps). Black text
+    // on white is grey at every pixel in greyscale; with an LCD stripe its
+    // edges carry colour, and the GPU's must be the CPU's.
+    section("subpixel text");
+    if (!dev.lcd_text()) {
+        std::printf("  (this device cannot blend subpixel text: dual-source blending is off)\n");
+    } else {
+        const int W = 420, H = 150;
+        auto stack = typo::system::default_stack();
+        auto ui = v(
+            h(text<"Subpixel text on white"> | font(18) | fg(rgb<0x000000>)) | bg(rgb<0xFFFFFF>) | pad(6),
+            h(text<"Coloured, on a tint"> | font(18) | fg(rgb<0x0060FF>)) | bg(rgb<0xEFF1F5>) | pad(6),
+            h(text<"Light on dark: wWmM 0123"> | font(18) | fg(rgb<0xCBA6F7>)) | bg(rgb<0x1E1E2E>) | pad(6)
+        ) | gap(4) | pad(8) | width(420) | height(150);
+        Node n = ui.build();
+        typo::StackMeasurer measurer{*stack};
+        layout::layout_tree(n, {static_cast<float>(W), static_cast<float>(H)}, measurer);
+        const Diff grey = compare(dev, n, W, H, rgb<0x808080>, stack.get());
+        stack->set_lcd(typo::LcdMode::rgb);
+        const Diff lcd = compare(dev, n, W, H, rgb<0x808080>, stack.get());
+        std::printf("  greyscale: mean|d|=%.3f max=%d   lcd: mean|d|=%.3f max=%d over8=%.2f%%\n",
+                    grey.mean, grey.max, lcd.mean, lcd.max, lcd.frac_over8 * 100.0);
+        check(lcd.mean <= grey.mean + 0.05, "subpixel text matches the reference (mean)");
+        check(lcd.max <= grey.max + 6, "subpixel text adds no outlier pixels (max)");
+
+        // It really is subpixel: the first row of text carries colour.
+        DrawList dl;
+        render::PaintOptions po{};
+        po.clear_color = rgb<0xFFFFFF>;
+        typo::StackGlyphRenderer glyphs{*stack};
+        po.measurer = &measurer; po.glyphs = &glyphs;
+        render::paint(n, dl, po);
+        dev.sync_atlas(stack->atlas());
+        std::vector<std::uint8_t> px;
+        check(dev.render_offscreen(dl, W, H, rgb<0xFFFFFF>, px), "the GPU renders the frame");
+        int coloured = 0;
+        for (int y = 14; y < 40; ++y)
+            for (int x = 8; x < 200; ++x) {
+                const std::uint8_t* p = &px[(static_cast<std::size_t>(y) * W + x) * 4];
+                if (std::abs(p[0] - p[2]) > 24) ++coloured;
+            }
+        check(coloured > 40, "black text on white has coloured edges (" + std::to_string(coloured) + " pixels)");
+        stack->set_lcd(typo::LcdMode::off);
+    }
+
     // ── the pass planner keeps painter order ──────────────────────────────
     section("frame planner");
     {

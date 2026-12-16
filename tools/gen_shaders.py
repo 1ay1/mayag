@@ -310,7 +310,14 @@ layout(set = 0, binding = 1) uniform sampler2D u_color_atlas;
 layout(set = 0, binding = 2) uniform sampler2D u_capture;
 layout(set = 1, binding = 0) uniform sampler2D u_texture;   // one set per texture, bound per batch
 
+#ifdef MG_DUAL_SOURCE
+// The text pipeline's dual-source variant (subpixel text): source 1 is how
+// much of the destination each channel keeps, 1 - o_alpha.
+layout(location = 0, index = 0) out vec4 o_color;
+layout(location = 0, index = 1) out vec4 o_alpha;
+#else
 layout(location = 0) out vec4 o_color;
+#endif
 
 // Specialisation constant 0: this pipeline draws ONLY glyphs, into a UNORM
 // view of the sRGB colour target, so the fixed-function blend runs on the
@@ -366,9 +373,21 @@ void main() {
     f.flags  = v_meta.y;
 
     if (MG_TEXT_PASS) {
+#ifdef MG_DUAL_SOURCE
+        if ((f.flags & FLAG_GLYPH_LCD) != 0u) {
+            vec4 lc = lcd_coverage(f);
+            if (max(max(lc.x, lc.y), lc.z) <= 0.001) discard;
+            o_color = encoded_text_source_lcd(lc, f.color);
+            o_alpha = lcd_text_alpha(lc, f.color);
+            return;
+        }
+#endif
         float cov = glyph_coverage(f);
         if (cov <= 0.001) discard;
         o_color = encoded_text_source(cov, f.color);
+#ifdef MG_DUAL_SOURCE
+        o_alpha = vec4(o_color.w);
+#endif
         return;
     }
 
@@ -411,7 +430,7 @@ def emit_glsl():
 
 
 # ── SPIR-V ──────────────────────────────────────────────────────────────
-def compile_spirv(glslc, stage, code):
+def compile_spirv(glslc, stage, code, defines=()):
     with tempfile.NamedTemporaryFile("w", suffix="." + stage, delete=False,
                                      encoding="utf-8", newline="\n") as f:
         f.write(code)
@@ -419,7 +438,7 @@ def compile_spirv(glslc, stage, code):
     spv = path + ".spv"
     try:
         subprocess.check_call(
-            [glslc, "-O", "-fshader-stage=" + stage, path, "-o", spv],
+            [glslc, "-O", "-fshader-stage=" + stage] + ["-D" + d for d in defines] + [path, "-o", spv],
             stderr=subprocess.STDOUT)
     except subprocess.CalledProcessError:
         # Never let the diagnostic dump itself die on a locale codepage that
@@ -517,6 +536,7 @@ def main():
 
     vw = compile_spirv(glslc, "vert", vert)
     fw = compile_spirv(glslc, "frag", frag)
+    fd = compile_spirv(glslc, "frag", frag, ("MG_DUAL_SOURCE",))
 
     # HLSL for the Direct3D 11 backend, when SPIRV-Cross is available. When it
     # is not, the previously generated HLSL is kept (read back from the
@@ -568,6 +588,10 @@ namespace mayag::render::spirv {{
 {emit_array('vertex', vw)}
 
 {emit_array('fragment', fw)}
+
+/// The same program with the text pass writing two outputs (dual-source
+/// blending, for subpixel text).
+{emit_array('fragment_dual', fd)}
 
 }}  // namespace mayag::render::spirv
 """

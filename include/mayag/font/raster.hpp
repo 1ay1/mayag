@@ -285,6 +285,55 @@ inline void union_boundary(const std::vector<std::pair<Vec2, Vec2>>& in, int h,
 }
 
 // ════════════════════════════════════════════════════════════════════════
+// LCD (subpixel) coverage
+// ════════════════════════════════════════════════════════════════════════
+
+/// Rasterise an outline for an RGB-striped display: coverage at three times
+/// the horizontal resolution (one texel per subpixel), then FreeType's default
+/// 5-tap FIR (FT_LCD_FILTER_DEFAULT, 8 77 86 77 8 over 256) to spread each
+/// subpixel's ink over its neighbours, which is what keeps coloured fringes
+/// from showing. The bitmap's texel 3p + c is pixel p's channel c, in
+/// display order (`bgr` swaps the stripe), so a pixel's three coverages are
+/// three adjacent bytes. Its width is a multiple of three and `offset.x` is
+/// in whole PIXELS: the bitmap starts on a pixel boundary, with a pixel of
+/// margin the filter's reach needs. `outline` is in device pixels, y up, as
+/// rasterize() takes it with scale 1.
+[[nodiscard]] inline RasterResult rasterize_lcd(const Outline& outline, bool bgr = false, float tolerance = 0.02f) {
+    Outline wide = outline;
+    wide.transform(Affine{3.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f});
+    const RasterResult s = rasterize(wide, 1.0f, 1, tolerance);
+    RasterResult out;
+    if (s.bitmap.empty()) return out;
+
+    const auto floor_div = [](int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); };
+    const int x0 = static_cast<int>(s.offset.x);        // in subpixels, integral by rasterize()
+    constexpr int reach = 2;                           // FIR half-width
+    const int left  = floor_div(x0 - reach, 3);
+    const int right = -floor_div(-(x0 + s.bitmap.width + reach), 3);
+    const int pw = right - left;
+    out.bitmap = Bitmap{pw * 3, s.bitmap.height};
+    out.offset = Vec2{static_cast<float>(left), s.offset.y};
+
+    static constexpr int fir[5] = {8, 77, 86, 77, 8};
+    for (int y = 0; y < s.bitmap.height; ++y) {
+        const std::uint8_t* row = s.bitmap.pixels.data() + static_cast<std::size_t>(y) * s.bitmap.width;
+        std::uint8_t* dst = out.bitmap.pixels.data() + static_cast<std::size_t>(y) * out.bitmap.width;
+        for (int i = 0; i < pw * 3; ++i) {
+            const int c = 3 * left + i - x0;            // source index of this subpixel
+            int sum = 0;
+            for (int j = -reach; j <= reach; ++j) {
+                const int k = c + j;
+                if (k >= 0 && k < s.bitmap.width) sum += fir[j + reach] * row[k];
+            }
+            dst[i] = static_cast<std::uint8_t>(std::min(255, (sum + 128) >> 8));
+        }
+        if (bgr)
+            for (int p = 0; p < pw; ++p) std::swap(dst[3 * p], dst[3 * p + 2]);
+    }
+    return out;
+}
+
+// ════════════════════════════════════════════════════════════════════════
 // Signed distance field
 // ════════════════════════════════════════════════════════════════════════
 

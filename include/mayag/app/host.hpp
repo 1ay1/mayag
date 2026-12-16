@@ -354,6 +354,7 @@ class window_host {
         // Handler messages from this pump: into the kernel now. jaal folds
         // them on the very next turn (a message is pending), which draws.
         flush_handled(k);
+        sync_lcd();
         take_pastes(k);
         // Font families read on the font lane: into the stack now, and their
         // answers to the kernel -- which folds them on the very next turn. Not
@@ -771,6 +772,25 @@ class window_host {
         if (!cfg_.fonts) return;
         const auto before = cfg_.fonts->generation();
         cfg_.fonts->set_look(e.thin ? typo::TextLook::portable() : typo::TextLook::standard());
+        if (cfg_.fonts->generation() != before) { memos_.forget_all(); dirty_ = true; }
+    }
+    void handle(const SetTextLcd& e) {
+        lcd_want_ = e.mode == 1 ? typo::LcdMode::rgb : e.mode == 2 ? typo::LcdMode::bgr : typo::LcdMode::off;
+        sync_lcd();
+    }
+    /// Subpixel text is on when asked for AND this window's renderer can
+    /// blend it; checked every pump, because the renderer can change under
+    /// the app (the GPU path is adopted a moment after the first frame).
+    void sync_lcd() {
+        if (!cfg_.fonts || (lcd_want_ == typo::LcdMode::off && cfg_.fonts->config().lcd == typo::LcdMode::off)) return;
+        typo::LcdMode eff = lcd_want_;
+        if constexpr (requires { window_.lcd_text(); }) {
+            if (!window_.lcd_text()) eff = typo::LcdMode::off;
+        } else {
+            eff = typo::LcdMode::off;
+        }
+        const auto before = cfg_.fonts->generation();
+        cfg_.fonts->set_lcd(eff);
         if (cfg_.fonts->generation() != before) { memos_.forget_all(); dirty_ = true; }
     }
     void handle(const SetFullscreen& e) {
@@ -2366,6 +2386,7 @@ class window_host {
     // init()'s effects -- run while the kernel is being built -- obey it too.
     std::optional<jaal::kernel::pool> world_lane_;
     bool                world_lane_on_ = !platform::has<W, platform::cap::scripted>;
+    typo::LcdMode       lcd_want_ = typo::LcdMode::off;   ///< SetTextLcd's request; the window may refuse it
     std::uint64_t       world_posted_ = 0;
     // The clipboard lane: reads only (they may wait on a hung clipboard
     // owner), apart from the world lane so they can't hold up pty writes.
