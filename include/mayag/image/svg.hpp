@@ -23,8 +23,8 @@
 //     <style> rules on type / .class / #id selectors
 //     opacity / filters on the element as a whole (feGaussianBlur, feOffset, feFlood,
 //     feBlend, feComposite, feMerge, feColorMatrix, feComponentTransfer, feMorphology,
-//     feDropShadow)
-// Not yet: text, patterns, feTurbulence / lighting / feImage, CSS combinators.
+//     feDropShadow), <pattern> paint, markers
+// Not yet: text, feTurbulence / lighting / feImage, CSS combinators.
 // Malformed input renders what it can; nothing throws.
 
 #include "../core/geometry.hpp"
@@ -1444,6 +1444,7 @@ class Renderer {
     float tol_;
     std::map<std::string, const Element*, std::less<>> ids_;
     std::vector<const Element*> markers_;   ///< markers being drawn now
+    int pattern_depth_ = 0;
     const Element* isolated_ = nullptr;   ///< the element being drawn on its own layer (opacity / filter)
     std::vector<const Element*> masks_;   ///< the masks being drawn right now (a self-reference must not recurse)
 
@@ -1872,6 +1873,99 @@ class Renderer {
         return g.stops.back().c;
     }
 
+    /// The first of `e` and the patterns it href-chains to that has attribute `k`.
+    [[nodiscard]] const std::string* pattern_attr(const Element& e, std::string_view k) const {
+        const Element* cur = &e;
+        for (int i = 0; cur && i < 8; ++i) {
+            if (const auto* a = cur->attr(k)) return a;
+            const auto* h = cur->attr("href");
+            if (!h) h = cur->attr("xlink:href");
+            if (!h || h->empty() || (*h)[0] != '#') break;
+            const auto it = ids_.find(std::string_view(*h).substr(1));
+            cur = it != ids_.end() && it->second->name == "pattern" ? it->second : nullptr;
+        }
+        return nullptr;
+    }
+    [[nodiscard]] const Element* pattern_content(const Element& e) const {
+        const Element* cur = &e;
+        for (int i = 0; cur && i < 8; ++i) {
+            if (!cur->kids.empty()) return cur;
+            const auto* h = cur->attr("href");
+            if (!h) h = cur->attr("xlink:href");
+            if (!h || h->empty() || (*h)[0] != '#') break;
+            const auto it = ids_.find(std::string_view(*h).substr(1));
+            cur = it != ids_.end() && it->second->name == "pattern" ? it->second : nullptr;
+        }
+        return nullptr;
+    }
+
+    /// Paint through a <pattern>: its tile is drawn once into its own image at device
+    /// resolution, then repeated (bilinearly sampled) across the shape.
+    void fill_pattern(const Element& pat, const typo::Bitmap& cov, int x0, int y0, int x1, int y1, float alpha, const Affine& xf, const Rect& ub) {
+        if (pattern_depth_ > 3) return;
+        const auto* pu = pattern_attr(pat, "patternUnits");
+        const auto* pc = pattern_attr(pat, "patternContentUnits");
+        const bool obb = !(pu && *pu == "userSpaceOnUse");
+        const bool content_obb = pc && *pc == "objectBoundingBox";
+        const auto num = [&](const char* k, float dim, float dflt) {
+            const auto* v = pattern_attr(pat, k);
+            if (!v) return dflt;
+            if (obb) { Scanner sc{*v}; const auto n = sc.number(); return n ? (v->find('%') != std::string::npos ? *n / 100.0f : *n) : dflt; }
+            return length(*v, dim, dflt);
+        };
+        float px = num("x", ub.size.x, 0), py = num("y", ub.size.y, 0), pw = num("width", ub.size.x, 0), ph = num("height", ub.size.y, 0);
+        if (obb) { px = ub.origin.x + px * ub.size.x; py = ub.origin.y + py * ub.size.y; pw *= ub.size.x; ph *= ub.size.y; }
+        if (pw <= 0 || ph <= 0) return;
+        Affine pt = Affine::identity();
+        if (const auto* t = pattern_attr(pat, "patternTransform")) pt = transform_attr(*t);
+        const Affine cell = xf * pt * Affine::translation({px, py});   // pattern cell space -> device
+        const float sx = std::hypot(cell.a, cell.b), sy = std::hypot(cell.c, cell.d);
+        const int tw = std::clamp(static_cast<int>(std::ceil(pw * sx)), 1, 2048), th = std::clamp(static_cast<int>(std::ceil(ph * sy)), 1, 2048);
+        const Element* src = pattern_content(pat);
+        if (!src) return;
+        // content space -> tile pixels
+        Affine content = Affine::scaling({static_cast<float>(tw) / pw, static_cast<float>(th) / ph});
+        float cvw = pw, cvh = ph;
+        if (const auto* vb = pattern_attr(pat, "viewBox")) {
+            const auto b = numbers(*vb);
+            if (b.size() == 4 && b[2] > 0 && b[3] > 0) { content = content * fit_view(b, pw, ph, pattern_attr(pat, "preserveAspectRatio")); cvw = b[2]; cvh = b[3]; }
+        } else if (content_obb) {
+            content = content * Affine::scaling({ub.size.x, ub.size.y});
+        } else {
+            content = content * Affine::translation({-0.0f, -0.0f});
+        }
+        Canvas tile(tw, th);
+        Renderer sub(root_, tile, tol_);
+        sub.masks_ = masks_;
+        sub.markers_ = markers_;
+        sub.pattern_depth_ = pattern_depth_ + 1;
+        Style ps;
+        apply_style(ps, pat, std::sqrt((cvw * cvw + cvh * cvh) / 2));
+        sub.children(*src, content, ps, cvw, cvh, 8);
+        const Affine inv = cell.inverse();
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) {
+                const std::uint8_t c8 = cov.pixels[static_cast<std::size_t>(y - y0) * static_cast<std::size_t>(x1 - x0) + static_cast<std::size_t>(x - x0)];
+                if (!c8) continue;
+                const Vec2 q = inv.apply({static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f});
+                float u = std::fmod(q.x, pw), v = std::fmod(q.y, ph);
+                if (u < 0) u += pw;
+                if (v < 0) v += ph;
+                const float fx = u / pw * static_cast<float>(tw) - 0.5f, fy = v / ph * static_cast<float>(th) - 0.5f;
+                const int ix = static_cast<int>(std::floor(fx)), iy = static_cast<int>(std::floor(fy));
+                const float tx = fx - static_cast<float>(ix), ty = fy - static_cast<float>(iy);
+                float c[4] = {0, 0, 0, 0};
+                for (int k = 0; k < 4; ++k) {
+                    const int xx = (ix + (k & 1) + tw) % tw, yy = (iy + (k >> 1) + th) % th;   // wraps: the tile repeats
+                    const float wgt = ((k & 1) ? tx : 1 - tx) * ((k >> 1) ? ty : 1 - ty);
+                    const float* t = &tile.px[(static_cast<std::size_t>(yy) * tw + xx) * 4];
+                    for (int j = 0; j < 4; ++j) c[j] += t[j] * wgt;
+                }
+                const float m = alpha * static_cast<float>(c8) / 255.0f;
+                cv_.over(x, y, c[0] * m, c[1] * m, c[2] * m, c[3] * m);
+            }
+    }
+
     void fill(const std::vector<Poly>& polys, bool even_odd, const Paint& paint, float alpha, Affine xf, Rect ub) {
         if (alpha <= 0) return;
         // device bounds of the geometry, clipped to the canvas
@@ -1892,6 +1986,10 @@ class Renderer {
         Affine to_grad = Affine::identity();
         Rgba solid{};
         if (paint.kind == Paint::Kind::ref) {
+            if (const auto it = ids_.find(paint.ref); it != ids_.end() && it->second->name == "pattern") {
+                fill_pattern(*it->second, cov, x0, y0, x1, y1, alpha, xf, ub);
+                return;
+            }
             g = gradient(paint.ref);
             if (!g || g->stops.empty()) {
                 if (paint.c.a > 0) { g.reset(); solid = paint.c; }

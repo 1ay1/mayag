@@ -167,6 +167,13 @@ int main() {
             <path d="M5 15H55" stroke="#000" stroke-width="2" marker-start="url(#m)" marker-end="url(#m)"/></svg>)svg");
         check(near(at(mk, 5, 15), 255, 0, 0, 255) && near(at(mk, 55, 15), 255, 0, 0, 255) && near(at(mk, 30, 15), 0, 0, 0, 255), "marker-start and marker-end draw at the path's ends");
     }
+    std::printf("svg: patterns\n");
+    {
+        const auto im = imageio::render_svg(R"svg(<svg width="40" height="20"><defs><pattern id="p" width="10" height="10" patternUnits="userSpaceOnUse"><rect width="5" height="10" fill="#f00"/></pattern>
+            <pattern id="q" href="#p" x="2"/></defs><rect width="20" height="20" fill="url(#p)"/><rect x="20" width="20" height="20" fill="url(#q)"/></svg>)svg");
+        check(near(at(im, 2, 5), 255, 0, 0, 255) && at(im, 7, 5).a == 0 && near(at(im, 12, 5), 255, 0, 0, 255), "a pattern tiles across the shape");
+        check(near(at(im, 23, 5), 255, 0, 0, 255) && at(im, 21, 5).a == 0, "a pattern inherits its content through href");
+    }
     std::printf("svg: Emacs's own images render\n");
     {
         int rendered = 0, files = 0;
