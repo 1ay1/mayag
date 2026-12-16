@@ -565,13 +565,14 @@ template <ControlContext C>
     std::vector<Node> row;
     row.push_back((box() | width(o.inset_left)).build());
     row.push_back((h_list(std::move(cells)) | align(Align::center) | height(hgt) | min_size(0, 0) | clip).build());
-    row.push_back(spacer().build());
+    // the + sits against the last tab, as the pill / underline / flat strips have it
     if (o.new_button) {
         const auto nid = part_id(id, part_inc);
         const bool nh = c.hovered(nid);
         row.push_back((h(mono("+", nh ? ink : dim)) | height(hgt) | pad(0, fs * 0.8f) | center
                        | bg(nh ? mix(bar, ink, 0.06f) : bar.fade(0.0f)) | pointer_cursor | tooltip("new tab") | id_of(id, part_inc)).build());
     }
+    row.push_back(spacer().build());
     if (o.window_controls) row.push_back(window_controls(c, id, hgt, fs, bar));
     return (h(std::move(row)) | align(Align::center) | height(hgt) | width(pct(100)) | bg(bar)
             | inner_shadow(0.0f, mix(bar, ink, 0.08f), {0.0f, o.bottom ? 1.0f : -1.0f})
