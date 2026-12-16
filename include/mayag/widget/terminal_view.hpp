@@ -41,7 +41,8 @@ namespace mayag::dsl {
 namespace term_attr {
 inline constexpr std::uint16_t bold = 1 << 0, dim = 1 << 1, italic = 1 << 2, inverse = 1 << 3,
                                hidden = 1 << 4, strike = 1 << 5, overline = 1 << 6, link = 1 << 7,
-                               blink = 1 << 8;   ///< SGR 5/6: drawn only in TermViewOptions::text_blink_on
+                               blink = 1 << 8,   ///< SGR 5/6: drawn only in TermViewOptions::text_blink_on
+                               exact = 1 << 9;   ///< the foreground is a colour the program chose exactly (true colour, 256-colour cube): bold never brightens it
 }
 enum class TermUnderline : std::uint8_t { none, single, double_, curly, dotted, dashed };
 enum class TermCursorShape : std::uint8_t { block, beam, underscore };
@@ -100,7 +101,7 @@ struct TermTheme {
     std::uint32_t hint_bg = 0xE0AF68, hint_fg = 0x1A1B26, hint_typed_fg = 0x8C4351;
     std::uint32_t mark_prompt = 0x565F89, mark_ok = 0x9ECE6A, mark_error = 0xF7768E, mark_running = 0x7AA2F7;
     std::uint32_t link = 0x7DCFFF;
-    float         bold_brighten = 0.0f;   ///< >0: bold text is mixed this far toward white
+    float         bold_brighten = 0.0f;   ///< >0: bold text is mixed this far toward white (not cells flagged term_attr::exact)
     /// >1: every glyph reaches at least this contrast against the colour
     /// behind it (Ghostty's minimum-contrast). The hue stays; only its
     /// lightness moves, and only as far as it must -- a program's yellow on
@@ -329,7 +330,7 @@ template <ControlContext C>
                 const bool inv = (cell.flags & term_attr::inverse) != 0;
                 Color<Srgb> f = inv ? (cell.default_bg ? rgb_of(th.bg) : rgb_of(cell.bg))
                                     : (cell.default_fg ? rgb_of(th.fg) : rgb_of(cell.fg));
-                f = bright(f, (cell.flags & term_attr::bold) != 0);
+                f = bright(f, (cell.flags & term_attr::bold) != 0 && (cell.flags & term_attr::exact) == 0);
                 if (th.min_contrast > 1.0f && (cell.flags & term_attr::hidden) == 0) {
                     // against the cell's own background (inverse: its fg colour); the
                     // last pair is remembered -- a run's cells share both colours
