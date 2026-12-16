@@ -819,6 +819,7 @@ class Renderer {
     Canvas& cv_;
     float tol_;
     std::map<std::string, const Element*, std::less<>> ids_;
+    std::vector<const Element*> masks_;   ///< the masks being drawn right now (a self-reference must not recurse)
 
     void index(const Element& e) {
         if (const auto* id = e.attr("id")) ids_.emplace(*id, &e);
@@ -897,6 +898,8 @@ class Renderer {
         const Element* cp = ref_element(e.attr("clip-path"), "clipPath");
         const Element* mk = ref_element(e.attr("mask"), "mask");
         if (!cp && !mk) { node_inner(e, xf, std::move(st), vw, vh, depth); return; }
+        // a mask that (through its own content) names itself is an invalid reference: draw nothing
+        if (mk && std::find(masks_.begin(), masks_.end(), mk) != masks_.end()) return;
         Affine here = xf;   // the clip lives in the user space of the clipped element, its own transform included
         if (const auto* t = e.attr("transform")) here = xf * transform_attr(*t);
         std::vector<float> combined;
@@ -947,6 +950,8 @@ class Renderer {
     [[nodiscard]] std::vector<float> luminance_mask(const Element& mk, Affine xf, float vw, float vh, int depth) {
         Canvas layer(cv_.w, cv_.h);
         Renderer sub(root_, layer, tol_);
+        sub.masks_ = masks_;
+        sub.masks_.push_back(&mk);
         sub.children(mk, xf, Style{}, vw, vh, depth + 1);
         std::vector<float> m(static_cast<std::size_t>(cv_.w) * static_cast<std::size_t>(cv_.h));
         for (std::size_t i = 0; i < m.size(); ++i) {

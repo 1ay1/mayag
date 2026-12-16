@@ -120,6 +120,11 @@ int main() {
             <mask id="m"><rect width="40" height="20" fill="#fff"/><rect y="20" width="40" height="20" fill="#808080"/></mask></defs>
             <rect width="40" height="40" fill="#000" mask="url(#m)"/></svg>)svg");
         check(at(im4, 20, 10).a > 250 && std::abs(at(im4, 20, 30).a - 128) < 6, "mask: luminance becomes opacity");
+        // a mask whose content names the mask itself is an invalid reference, not a stack of 2^48 layers
+        const auto im5 = imageio::render_svg(R"svg(<svg width="40" height="40"><defs>
+            <mask id="m"><rect width="40" height="40" fill="#fff" mask="url(#m)"/><rect width="40" height="40" fill="#fff" mask="url(#m)"/></mask></defs>
+            <rect width="40" height="40" fill="#000" mask="url(#m)"/></svg>)svg");
+        check(im5.ok() && at(im5, 20, 20).a == 0, "a self-referencing mask terminates and draws nothing");
     }
     std::printf("svg: Emacs's own images render\n");
     {
