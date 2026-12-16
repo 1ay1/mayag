@@ -20,11 +20,12 @@
 //   * fill-rule, opacity / fill-opacity / stroke-opacity, stroke-width,
 //     -linecap, -linejoin, -miterlimit, -dasharray, -dashoffset, display /
 //     visibility, presentation attributes and style="" (inherited as CSS),
-//     <style> rules on type / .class / #id selectors
+//     <style> rules (type / .class / #id / [attr] / :first-child, descendant and child combinators)
 //     opacity / filters on the element as a whole (feGaussianBlur, feOffset, feFlood,
 //     feBlend, feComposite, feMerge, feColorMatrix, feComponentTransfer, feMorphology,
 //     feDropShadow), <pattern> paint, markers
-// Not yet: text, feTurbulence / lighting / feImage, CSS combinators.
+//     <text> / <tspan> through set_svg_text_shaper (svg_text.hpp: the system fonts)
+// Not yet: textPath, feTurbulence / lighting / feImage, adjacent-sibling CSS selectors.
 // Malformed input renders what it can; nothing throws.
 
 #include "../core/geometry.hpp"
@@ -39,14 +40,26 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace mayag::imageio {
+
+/// What <text> needs from a font engine. `shape` lays out one run of UTF-8 for `font` and
+/// returns its glyphs: each with its advance in pixels (kerning included) and its outline as
+/// SVG path data in pixels, origin at the pen, y down. Left empty, text is not drawn (see
+/// svg_text.hpp for one backed by the system fonts).
+struct SvgFont { std::string family; float size = 16; int weight = 400; bool italic = false; };
+struct SvgGlyph { float advance = 0; std::string d; };
+using SvgTextShaper = std::function<std::vector<SvgGlyph>(std::string_view utf8, const SvgFont&)>;
+[[nodiscard]] inline SvgTextShaper& svg_text_shaper() { static SvgTextShaper s; return s; }
+inline void set_svg_text_shaper(SvgTextShaper f) { svg_text_shaper() = std::move(f); }
 
 namespace svg_detail {
 
@@ -92,19 +105,74 @@ inline std::string unescape(std::string_view s) {
     return out;
 }
 
-/// A small CSS pass: <style> rules whose selectors are compounds of a type,
-/// `*`, `.class` and `#id` (comma lists too) are folded into each matching
-/// element's style="" — after presentation attributes, before its own style
-/// text — in specificity then source order. Combinators, attribute selectors,
-/// pseudo-classes and @-rules are skipped.
-struct CssRule {
+/// A small CSS pass: <style> rules are folded into each matching element's style="" —
+/// after presentation attributes, before its own style text — in specificity then source
+/// order. Selectors: type, `*`, `.class`, `#id`, `[attr]` / `[attr=value]`, `:first-child`,
+/// with descendant (space) and child (>) combinators, in comma lists. Other pseudo-classes
+/// (`:hover` ...) and @-rules never match.
+struct CssCompound {
     std::string tag;                       // empty = any
     std::string id;
     std::vector<std::string> classes;
+    std::vector<std::tuple<std::string, std::string, bool>> attrs;   // name, value, has a value
+    bool first_child = false;
+};
+
+struct CssRule {
+    std::vector<CssCompound> chain;        // leftmost first
+    std::vector<char> comb;                // comb[i] joins chain[i] and chain[i+1]: ' ' or '>'
     int spec = 0;
     std::size_t order = 0;
     std::string body;
 };
+
+[[nodiscard]] inline bool css_parse_selector(std::string_view one, CssRule& r) {
+    std::size_t i = 0;
+    const auto ws = [&] { while (i < one.size() && std::isspace(static_cast<unsigned char>(one[i]))) ++i; };
+    const auto ident = [&] {
+        const std::size_t a = i;
+        while (i < one.size() && !std::isspace(static_cast<unsigned char>(one[i])) && std::string_view(".#[]:>+~,").find(one[i]) == std::string_view::npos) ++i;
+        return std::string(one.substr(a, i - a));
+    };
+    ws();
+    char pending = 0;
+    while (i < one.size()) {
+        CssCompound c;
+        if (one[i] == '*') { ++i; } else if (one[i] != '.' && one[i] != '#' && one[i] != '[' && one[i] != ':') { c.tag = ident(); r.spec += 1; }
+        while (i < one.size() && !std::isspace(static_cast<unsigned char>(one[i])) && one[i] != '>') {
+            const char k = one[i];
+            if (k == '.') { ++i; c.classes.push_back(ident()); r.spec += 10; }
+            else if (k == '#') { ++i; c.id = ident(); r.spec += 100; }
+            else if (k == '[') {
+                const auto close = one.find(']', i);
+                if (close == std::string_view::npos) return false;
+                std::string_view in = one.substr(i + 1, close - i - 1);
+                i = close + 1;
+                const auto eq = in.find('=');
+                const auto strip = [](std::string_view v) {
+                    while (!v.empty() && (v.front() == '"' || v.front() == '\'' || v.front() == ' ')) v.remove_prefix(1);
+                    while (!v.empty() && (v.back() == '"' || v.back() == '\'' || v.back() == ' ')) v.remove_suffix(1);
+                    return std::string(v);
+                };
+                c.attrs.emplace_back(strip(in.substr(0, eq)), eq == std::string_view::npos ? std::string() : strip(in.substr(eq + 1)), eq != std::string_view::npos);
+                r.spec += 10;
+            } else if (k == ':') {
+                ++i;
+                if (i < one.size() && one[i] == ':') return false;   // pseudo-elements
+                const std::string n = ident();
+                if (n != "first-child") return false;
+                c.first_child = true;
+                r.spec += 10;
+            } else return false;   // + ~ and the like
+        }
+        r.chain.push_back(std::move(c));
+        ws();
+        if (i < one.size() && one[i] == '>') { pending = '>'; ++i; ws(); }
+        else if (i < one.size()) pending = ' ';
+        if (i < one.size()) r.comb.push_back(pending);
+    }
+    return !r.chain.empty() && r.comb.size() + 1 == r.chain.size();
+}
 
 inline void css_collect(std::string css, std::vector<CssRule>& out) {
     for (auto a = css.find("/*"); a != std::string::npos; a = css.find("/*")) {
@@ -126,54 +194,57 @@ inline void css_collect(std::string css, std::vector<CssRule>& out) {
         while (q <= sel.size()) {
             auto c = sel.find(',', q);
             if (c == std::string::npos) c = sel.size();
-            std::string one = sel.substr(q, c - q);
+            const std::string one = sel.substr(q, c - q);
             q = c + 1;
-            const auto f = one.find_first_not_of(" \t\r\n");
-            if (f == std::string::npos) continue;
-            one = one.substr(f, one.find_last_not_of(" \t\r\n") - f + 1);
-            if (one.find_first_of(" \t\r\n>+~[:") != std::string::npos) continue;
             CssRule r;
+            if (!css_parse_selector(one, r)) continue;
             r.body = body;
             r.order = out.size();
-            std::size_t i = 0;
-            auto ident = [&] {
-                const std::size_t a = i;
-                while (i < one.size() && one[i] != '.' && one[i] != '#') ++i;
-                return one.substr(a, i - a);
-            };
-            if (one[0] != '.' && one[0] != '#') { r.tag = ident(); if (r.tag == "*") r.tag.clear(); else r.spec += 1; }
-            while (i < one.size()) {
-                const char k = one[i++];
-                std::string n = ident();
-                if (k == '#') { r.id = n; r.spec += 100; }
-                else { r.classes.push_back(n); r.spec += 10; }
-            }
             out.push_back(std::move(r));
         }
     }
 }
 
-inline void css_apply(Element& e, const std::vector<CssRule>& rules) {
-    std::vector<const CssRule*> hit;
-    const auto* id = e.attr("id");
-    const auto* cl = e.attr("class");
-    std::vector<std::string> cls;
-    if (cl) {
-        std::size_t i = 0;
-        while (i < cl->size()) {
-            while (i < cl->size() && std::isspace(static_cast<unsigned char>((*cl)[i]))) ++i;
-            const auto a = i;
-            while (i < cl->size() && !std::isspace(static_cast<unsigned char>((*cl)[i]))) ++i;
-            if (i > a) cls.emplace_back(*cl, a, i - a);
+[[nodiscard]] inline bool css_match(const CssCompound& c, const Element& e, const Element* parent) {
+    if (!c.tag.empty() && c.tag != e.name) return false;
+    if (!c.id.empty()) { const auto* id = e.attr("id"); if (!id || *id != c.id) return false; }
+    if (!c.classes.empty()) {
+        const auto* cl = e.attr("class");
+        if (!cl) return false;
+        for (const auto& want : c.classes) {
+            bool found = false;
+            std::size_t i = 0;
+            while (i < cl->size() && !found) {
+                while (i < cl->size() && std::isspace(static_cast<unsigned char>((*cl)[i]))) ++i;
+                const auto a = i;
+                while (i < cl->size() && !std::isspace(static_cast<unsigned char>((*cl)[i]))) ++i;
+                found = i > a && cl->compare(a, i - a, want) == 0;
+            }
+            if (!found) return false;
         }
     }
-    for (const auto& r : rules) {
-        if (!r.tag.empty() && r.tag != e.name) continue;
-        if (!r.id.empty() && (!id || *id != r.id)) continue;
-        bool ok = true;
-        for (const auto& c : r.classes) ok = ok && std::find(cls.begin(), cls.end(), c) != cls.end();
-        if (ok) hit.push_back(&r);
+    for (const auto& [n, v, has] : c.attrs) {
+        const auto* a = e.attr(n);
+        if (!a || (has && *a != v)) return false;
     }
+    if (c.first_child && (!parent || parent->kids.empty() || parent->kids.front().get() != &e)) return false;
+    return true;
+}
+
+/// Does `chain[0..k]` match `e`, given `anc` (the ancestors, root first)?
+[[nodiscard]] inline bool css_chain(const CssRule& r, std::size_t k, const Element& e, const std::vector<const Element*>& anc, std::size_t depth) {
+    if (!css_match(r.chain[k], e, depth ? anc[depth - 1] : nullptr)) return false;
+    if (k == 0) return true;
+    if (r.comb[k - 1] == '>') return depth > 0 && css_chain(r, k - 1, *anc[depth - 1], anc, depth - 1);
+    for (std::size_t d = depth; d > 0; --d)
+        if (css_chain(r, k - 1, *anc[d - 1], anc, d - 1)) return true;
+    return false;
+}
+
+inline void css_apply(Element& e, const std::vector<CssRule>& rules, std::vector<const Element*>& anc) {
+    std::vector<const CssRule*> hit;
+    for (const auto& r : rules)
+        if (css_chain(r, r.chain.size() - 1, e, anc, anc.size())) hit.push_back(&r);
     if (!hit.empty()) {
         std::stable_sort(hit.begin(), hit.end(), [](const CssRule* a, const CssRule* b) { return a->spec < b->spec; });
         std::string merged;
@@ -182,7 +253,9 @@ inline void css_apply(Element& e, const std::vector<CssRule>& rules) {
             if (k == "style") { merged += v; v = std::move(merged); merged.clear(); break; }
         if (!merged.empty()) e.attrs.emplace_back("style", std::move(merged));
     }
-    for (auto& k : e.kids) css_apply(*k, rules);
+    anc.push_back(&e);
+    for (auto& k : e.kids) css_apply(*k, rules, anc);
+    anc.pop_back();
 }
 
 inline void css_sheets(const Element& e, std::vector<CssRule>& out) {
@@ -194,7 +267,9 @@ inline void css_sheets(const Element& e, std::vector<CssRule>& out) {
 inline void apply_css(Element& root) {
     std::vector<CssRule> rules;
     css_sheets(root, rules);
-    if (!rules.empty()) css_apply(root, rules);
+    if (rules.empty()) return;
+    std::vector<const Element*> anc;
+    css_apply(root, rules, anc);
 }
 
 /// A forgiving XML reader: elements and attributes; text, comments,
@@ -231,7 +306,18 @@ class XmlReader {
     // Read children until the matching close tag (or the end).
     void parse_children(Element& parent, int depth) {
         while (p_ < s_.size()) {
-            if (s_[p_] != '<') { const auto q = s_.find('<', p_); p_ = q == std::string_view::npos ? s_.size() : q; continue; }
+            if (s_[p_] != '<') {
+                const auto q = s_.find('<', p_);
+                const auto end = q == std::string_view::npos ? s_.size() : q;
+                if (parent.name == "text" || parent.name == "tspan" || parent.name == "textPath") {
+                    auto t = std::make_unique<Element>();
+                    t->name = "#text";
+                    t->attrs.emplace_back("#t", unescape(s_.substr(p_, end - p_)));
+                    parent.kids.push_back(std::move(t));
+                }
+                p_ = end;
+                continue;
+            }
             if (starts("<!--")) { skip_to("-->"); continue; }
             if (starts("<![CDATA[")) { skip_to("]]>"); continue; }
             if (starts("<?")) { skip_to("?>"); continue; }
@@ -692,6 +778,12 @@ struct Style {
     float dash_offset = 0;
     Rgba  current{0, 0, 0, 1};
     std::string marker_start, marker_mid, marker_end;   ///< url(#marker) values, inherited
+    std::string font_family = "sans-serif";
+    float font_size = 16;
+    int   font_weight = 400;
+    bool  italic = false;
+    int   anchor = 0;            ///< text-anchor: 0 start, 1 middle, 2 end
+    float letter_spacing = 0;
     bool  visible = true;
     bool  display = true;
 };
@@ -732,6 +824,36 @@ inline void apply_property(Style& s, std::string_view k, std::string_view v, flo
     else if (k == "stroke-linejoin") s.join = v == "round" ? Style::Join::round : v == "bevel" ? Style::Join::bevel : Style::Join::miter;
     else if (k == "stroke-dasharray") { s.dashes = v == "none" ? std::vector<float>{} : numbers(v); }
     else if (k == "stroke-dashoffset") s.dash_offset = length(v, pct_of, 0);
+    else if (k == "font-family") s.font_family = std::string(v);
+    else if (k == "font-size") {
+        Scanner sc{v};
+        const auto n = sc.number();
+        const auto unit = n ? v.substr(sc.p) : v;
+        if (!n) {
+            std::string_view t = v;
+            while (!t.empty() && t.front() == ' ') t.remove_prefix(1);
+            while (!t.empty() && t.back() == ' ') t.remove_suffix(1);
+            static constexpr std::pair<std::string_view, float> names[] = {{"xx-small", 9}, {"x-small", 10}, {"small", 13}, {"medium", 16}, {"large", 18}, {"x-large", 24}, {"xx-large", 32}};
+            for (const auto& [nm, px] : names) if (t == nm) s.font_size = px;
+            if (t == "larger") s.font_size *= 1.2f;
+            else if (t == "smaller") s.font_size /= 1.2f;
+        } else if (unit.starts_with("%")) s.font_size *= *n / 100.0f;
+        else if (unit.starts_with("em")) s.font_size *= *n;
+        else if (unit.starts_with("ex")) s.font_size *= *n / 2;
+        else s.font_size = length(v, s.font_size, s.font_size);
+        s.font_size = std::max(0.0f, s.font_size);
+    }
+    else if (k == "font-weight") {
+        std::string_view t = v;
+        while (!t.empty() && t.front() == ' ') t.remove_prefix(1);
+        if (t.starts_with("bold")) s.font_weight = t.starts_with("bolder") ? std::min(900, s.font_weight + 300) : 700;
+        else if (t.starts_with("normal")) s.font_weight = 400;
+        else if (t.starts_with("lighter")) s.font_weight = std::max(100, s.font_weight - 300);
+        else { Scanner sc{t}; if (const auto n = sc.number()) s.font_weight = std::clamp(static_cast<int>(*n), 1, 1000); }
+    }
+    else if (k == "font-style") { std::string_view t = v; while (!t.empty() && t.front() == ' ') t.remove_prefix(1); s.italic = t.starts_with("italic") || t.starts_with("oblique"); }
+    else if (k == "text-anchor") { std::string_view t = v; while (!t.empty() && t.front() == ' ') t.remove_prefix(1); s.anchor = t.starts_with("middle") ? 1 : t.starts_with("end") ? 2 : 0; }
+    else if (k == "letter-spacing") s.letter_spacing = length(v, s.font_size, 0);
     else if (k == "marker") s.marker_start = s.marker_mid = s.marker_end = std::string(v);
     else if (k == "marker-start") s.marker_start = std::string(v);
     else if (k == "marker-mid") s.marker_mid = std::string(v);
@@ -1594,7 +1716,7 @@ class Renderer {
         const std::string& n = e.name;
         if (n == "defs" || n == "linearGradient" || n == "radialGradient" || n == "symbol" || n == "clipPath" ||
             n == "mask" || n == "pattern" || n == "style" || n == "title" || n == "desc" || n == "metadata" ||
-            n == "marker" || n == "filter" || n == "text")
+            n == "marker" || n == "filter")
             return;
         const bool inside_layer = isolated_ == &e;   // we are the layer pass of this very element
         if (inside_layer) isolated_ = nullptr;
@@ -1669,15 +1791,160 @@ class Renderer {
             return;
         }
         if (n == "image") { image(e, xf, st, vw, vh); return; }
+        if (n == "text") { if (st.visible) draw_text(e, xf, st, vw, vh); return; }
         if (!st.visible) return;
 
         // shapes: geometry in user space, flattened in device space
         PathBuilder pb(xf, tol_);
-        Rect ub{};   // the user-space bounding box (gradients in objectBoundingBox units)
         if (!build_shape(e, pb, vw, vh)) return;
         Flat flat = pb.take();
         if (flat.polys.empty()) return;
         const bool markable = n == "path" || n == "line" || n == "polyline" || n == "polygon";
+        paint_flat(flat, st, xf);
+        if (markable && (!st.marker_start.empty() || !st.marker_mid.empty() || !st.marker_end.empty()))
+            markers(pb.marks(), st, xf, vw, vh, depth);
+    }
+
+    // ── text ────────────────────────────────────────────────────────────────
+    struct TFrame { std::size_t base; std::vector<float> x, y, dx, dy; bool has_x = false, has_y = false; };
+    struct TPlaced { std::string d; Vec2 pos; Style st; };
+    struct TChunk { std::size_t first = 0, last = 0; float x0 = 0, x1 = 0; int anchor = 0; };
+    struct TState {
+        float x = 0, y = 0;
+        std::size_t idx = 0;           ///< characters consumed so far (the index per-character lists use)
+        bool started = false, prev_space = false;
+        std::vector<TFrame> frames;
+        std::vector<TPlaced> out;
+        std::vector<TChunk> chunks;
+    };
+
+    [[nodiscard]] static std::vector<float> text_list(const Element& e, const char* k, float em) {
+        std::vector<float> out;
+        const auto* v = e.attr(k);
+        if (!v) return out;
+        std::size_t i = 0;
+        while (i < v->size()) {
+            while (i < v->size() && ((*v)[i] == ' ' || (*v)[i] == ',' || (*v)[i] == '\n' || (*v)[i] == '\t')) ++i;
+            const std::size_t a = i;
+            while (i < v->size() && (*v)[i] != ' ' && (*v)[i] != ',' && (*v)[i] != '\n' && (*v)[i] != '\t') ++i;
+            if (i > a) {
+                const std::string_view tok = std::string_view(*v).substr(a, i - a);
+                Scanner sc{tok};
+                const auto n = sc.number();
+                const auto unit = n ? tok.substr(sc.p) : tok;
+                out.push_back(!n ? 0.0f : unit.starts_with("em") ? *n * em : unit.starts_with("ex") ? *n * em / 2 : length(tok, 0, 0));
+            }
+        }
+        return out;
+    }
+
+    /// Position-list lookup for the character `idx`: the innermost element that gives one wins.
+    [[nodiscard]] static std::optional<float> text_pos(const std::vector<TFrame>& fr, std::size_t idx, std::vector<float> TFrame::*list) {
+        for (auto it = fr.rbegin(); it != fr.rend(); ++it) {
+            const auto& l = (*it).*list;
+            if (idx >= it->base && idx - it->base < l.size()) return l[idx - it->base];
+        }
+        return std::nullopt;
+    }
+
+    void text_flush(TState& ts, std::string& run, const Style& st) {
+        if (run.empty()) return;
+        const auto& shaper = svg_text_shaper();
+        if (shaper && st.font_size > 0) {
+            const auto glyphs = shaper(run, SvgFont{st.font_family, st.font_size, st.font_weight, st.italic});
+            for (const auto& g : glyphs) {
+                if (!g.d.empty()) ts.out.push_back(TPlaced{g.d, Vec2{ts.x, ts.y}, st});
+                ts.x += g.advance + st.letter_spacing;
+            }
+        }
+        run.clear();
+    }
+
+    void text_walk(const Element& e, Style st, TState& ts, float vw, float vh, int depth) {
+        if (depth > 16) return;
+        apply_style(st, e, std::sqrt((vw * vw + vh * vh) / 2));
+        if (!st.display) return;
+        TFrame fr{ts.idx, text_list(e, "x", st.font_size), text_list(e, "y", st.font_size), text_list(e, "dx", st.font_size), text_list(e, "dy", st.font_size)};
+        ts.frames.push_back(std::move(fr));
+        std::string run;
+        for (const auto& kp : e.kids) {
+            const Element& k = *kp;
+            if (k.name == "tspan" || k.name == "a") {
+                text_flush(ts, run, st);
+                text_walk(k, st, ts, vw, vh, depth + 1);
+                continue;
+            }
+            if (k.name != "#text") continue;
+            const std::string* rawp = k.attr("#t");
+            if (!rawp) continue;
+            const std::string& raw = *rawp;
+            for (std::size_t i = 0; i < raw.size();) {
+                // one code point
+                const unsigned char c0 = static_cast<unsigned char>(raw[i]);
+                const std::size_t len = c0 < 0x80 ? 1 : c0 >= 0xF0 ? 4 : c0 >= 0xE0 ? 3 : c0 >= 0xC0 ? 2 : 1;
+                const std::string ch = raw.substr(i, len);
+                i += len;
+                if (ch == " " || ch == "\n" || ch == "\t" || ch == "\r") {
+                    if (ts.prev_space || !ts.started) continue;   // collapsed
+                    ts.prev_space = true;
+                } else {
+                    ts.prev_space = false;
+                    ts.started = true;
+                }
+                const std::string put = ch == "\n" || ch == "\t" || ch == "\r" ? std::string(" ") : ch;
+                const auto ax = text_pos(ts.frames, ts.idx, &TFrame::x), ay = text_pos(ts.frames, ts.idx, &TFrame::y);
+                const auto dx = text_pos(ts.frames, ts.idx, &TFrame::dx), dy = text_pos(ts.frames, ts.idx, &TFrame::dy);
+                if (ax || ay || dx || dy || ts.chunks.empty()) {
+                    text_flush(ts, run, st);   // a character with its own position starts a new run
+                    if (ax || ay || ts.chunks.empty()) {
+                        if (!ts.chunks.empty()) ts.chunks.back().x1 = ts.x;
+                        if (ax) ts.x = *ax;
+                        if (ay) ts.y = *ay;
+                        TChunk ch2;
+                        ch2.first = ts.out.size();
+                        ch2.x0 = ts.x;
+                        ch2.anchor = st.anchor;
+                        ts.chunks.push_back(ch2);
+                    }
+                    if (dx) ts.x += *dx;
+                    if (dy) ts.y += *dy;
+                }
+                run += put;
+                ++ts.idx;
+                // keep a char-by-char pace only where lists exist; otherwise the run keeps growing
+                if (text_pos(ts.frames, ts.idx, &TFrame::x) || text_pos(ts.frames, ts.idx, &TFrame::y) || text_pos(ts.frames, ts.idx, &TFrame::dx) || text_pos(ts.frames, ts.idx, &TFrame::dy))
+                    text_flush(ts, run, st);
+            }
+        }
+        text_flush(ts, run, st);
+        ts.frames.pop_back();
+    }
+
+    /// <text>: laid out in user space (chunks anchored per text-anchor), each glyph filled
+    /// and stroked like a path. Needs set_svg_text_shaper; without one nothing is drawn.
+    void draw_text(const Element& e, const Affine& xf, const Style& st, float vw, float vh) {
+        if (!svg_text_shaper()) return;
+        TState ts;
+        text_walk(e, st, ts, vw, vh, 0);
+        if (ts.chunks.empty()) return;
+        ts.chunks.back().x1 = ts.x;
+        for (std::size_t c = 0; c < ts.chunks.size(); ++c) {
+            ts.chunks[c].last = c + 1 < ts.chunks.size() ? ts.chunks[c + 1].first : ts.out.size();
+            const float w = ts.chunks[c].x1 - ts.chunks[c].x0;
+            const float shift = ts.chunks[c].anchor == 1 ? -w / 2 : ts.chunks[c].anchor == 2 ? -w : 0;
+            for (std::size_t i = ts.chunks[c].first; i < ts.chunks[c].last; ++i) ts.out[i].pos.x += shift;
+        }
+        for (const auto& g : ts.out) {
+            PathBuilder pb(xf * Affine::translation(g.pos), tol_);
+            path_data(g.d, pb);
+            paint_flat(pb.take(), g.st, xf * Affine::translation(g.pos));
+        }
+    }
+
+    /// Fill and stroke geometry already flattened to device space, per `st`.
+    void paint_flat(const Flat& flat, const Style& st, const Affine& xf) {
+        if (flat.polys.empty()) return;
+        Rect ub{};   // the user-space bounding box (gradients in objectBoundingBox units)
         // user-space bounds, from the device points mapped back
         {
             const Affine inv = xf.inverse();
@@ -1707,8 +1974,6 @@ class Renderer {
             const float thin = st.stroke_width * scale < 0.35f ? st.stroke_width * scale / 0.35f : 1.0f;
             fill(outline, false, st.stroke, st.stroke_opacity * st.opacity * thin, xf, ub);
         }
-        if (markable && (!st.marker_start.empty() || !st.marker_mid.empty() || !st.marker_end.empty()))
-            markers(pb.marks(), st, xf, vw, vh, depth);
     }
 
     /// marker-start / -mid / -end: the marker's content drawn at the path's vertices,
@@ -1972,6 +2237,8 @@ class Renderer {
         float l = 1e30f, t = 1e30f, r = -1e30f, b = -1e30f;
         for (const auto& p : polys)
             for (const Vec2 q : p) { l = std::min(l, q.x); r = std::max(r, q.x); t = std::min(t, q.y); b = std::max(b, q.y); }
+        if (!(l <= r) || !(t <= b)) return;   // no points (or NaN)
+        l = std::clamp(l, -1e7f, 1e7f); r = std::clamp(r, -1e7f, 1e7f); t = std::clamp(t, -1e7f, 1e7f); b = std::clamp(b, -1e7f, 1e7f);
         const int x0 = std::max(0, static_cast<int>(std::floor(l))), y0 = std::max(0, static_cast<int>(std::floor(t)));
         const int x1 = std::min(cv_.w, static_cast<int>(std::ceil(r)) + 1), y1 = std::min(cv_.h, static_cast<int>(std::ceil(b)) + 1);
         if (x1 <= x0 || y1 <= y0) return;

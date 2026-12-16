@@ -13,6 +13,7 @@
 //   clang++ -std=gnu++2c -O1 -Iinclude -Ithird_party/jaal/include -framework AppKit -framework CoreGraphics \
 //       -framework CoreFoundation tools/svg_compare.mm -o /tmp/svg_compare
 #include <mayag/image/svg.hpp>
+#include <mayag/image/svg_text.hpp>
 
 #import <AppKit/AppKit.h>
 
@@ -55,6 +56,7 @@ void over_white(const std::uint8_t* p, bool premul, int out[3]) {
 
 int main(int argc, char** argv) {
     @autoreleasepool {
+        mayag::imageio::use_system_svg_fonts();
         const int target = std::getenv("SVG_PX") ? std::atoi(std::getenv("SVG_PX")) : 64;
         const bool dump = std::getenv("SVG_DUMP") != nullptr;
         double all_sum = 0; long all_px = 0, all_big = 0; int files = 0, skipped = 0;

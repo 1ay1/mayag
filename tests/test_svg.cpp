@@ -174,6 +174,37 @@ int main() {
         check(near(at(im, 2, 5), 255, 0, 0, 255) && at(im, 7, 5).a == 0 && near(at(im, 12, 5), 255, 0, 0, 255), "a pattern tiles across the shape");
         check(near(at(im, 23, 5), 255, 0, 0, 255) && at(im, 21, 5).a == 0, "a pattern inherits its content through href");
     }
+    std::printf("svg: text\n");
+    {
+        // a stand-in font: every character is a 10px-advance, 8x8 box sitting on the baseline
+        imageio::set_svg_text_shaper([](std::string_view run, const imageio::SvgFont& f) {
+            std::vector<imageio::SvgGlyph> out;
+            for (std::size_t i = 0; i < run.size(); ++i) out.push_back({10.0f, run[i] == ' ' ? std::string() : "M0 0H8V-8H0Z"});
+            (void)f;
+            return out;
+        });
+        const auto im = imageio::render_svg(R"svg(<svg width="100" height="40">
+            <text x="10" y="20" fill="#f00">ab</text>
+            <text x="90" y="40" text-anchor="end" fill="#00f">a<tspan fill="#0f0" dx="5">b</tspan></text></svg>)svg");
+        check(near(at(im, 14, 16), 255, 0, 0, 255) && near(at(im, 24, 16), 255, 0, 0, 255) && at(im, 19, 16).a == 0, "text: glyphs at the pen, advancing");
+        check(at(im, 14, 24).a == 0, "text: the baseline is y, glyphs sit above it");
+        // end-anchored: the run's right edge (a + dx 5 + b = 25) lands on x=90
+        check(near(at(im, 69, 36), 0, 0, 255, 255) && near(at(im, 84, 36), 0, 255, 0, 255), "text-anchor end with a tspan and dx");
+        imageio::set_svg_text_shaper(nullptr);
+        const auto none = imageio::render_svg(R"svg(<svg width="10" height="10"><text x="0" y="8">a</text></svg>)svg");
+        check(none.ok() && at(none, 4, 4).a == 0, "no shaper installed: text is skipped, not an error");
+    }
+    std::printf("svg: CSS combinators\n");
+    {
+        const auto im = imageio::render_svg(R"svg(<svg width="50" height="10"><style>
+            g rect { fill: #f00 } g > .k { fill: #0f0 } rect[data-x] { fill: #00f } .f > rect:first-child { fill: #ff0 } g:hover rect { fill: #000 }
+            </style><rect width="10" height="10"/>
+            <g class="f"><rect x="40" width="10" height="10"/></g><g><rect x="10" width="10" height="10"/><g><rect class="k" x="20" width="10" height="10"/><rect data-x="1" x="30" width="10" height="10"/></g></g></svg>)svg");
+        check(near(at(im, 45, 5), 255, 255, 0, 255), ":first-child");
+        check(near(at(im, 15, 5), 255, 0, 0, 255), "descendant combinator");
+        check(near(at(im, 25, 5), 0, 255, 0, 255), "child combinator, and the more specific rule wins");
+        check(near(at(im, 35, 5), 0, 0, 255, 255), "attribute selector");
+    }
     std::printf("svg: Emacs's own images render\n");
     {
         int rendered = 0, files = 0;
@@ -205,6 +236,25 @@ int main() {
             (void)imageio::render_svg(s, 32, 32);
         }
         check(true, "400 corrupted documents survived");
+        const std::string rich = R"svg(<svg viewBox="0 0 20 20"><style>.a{fill:red;opacity:.5} #p{stroke:blue}</style><defs>
+            <filter id="f"><feGaussianBlur stdDeviation="2"/><feOffset dx="1"/><feColorMatrix type="saturate" values="0"/><feMorphology radius="1"/><feComposite operator="arithmetic" k1="1"/></filter>
+            <marker id="m" markerWidth="3" markerHeight="3" orient="auto"><path d="M0 0L3 1.5L0 3z"/></marker>
+            <pattern id="t" width="4" height="4" patternUnits="userSpaceOnUse"><circle r="1" cx="2" cy="2"/></pattern></defs>
+            <g filter="url(#f)" class="a"><path id="p" d="M2 2 L10 3 A4 4 0 0 1 15 15" marker-mid="url(#m)" marker-end="url(#m)" fill="url(#t)"/></g>
+            <text x="1 2 3" y="9" dx="1" text-anchor="middle">hi <tspan>there</tspan></text></svg>)svg";
+        imageio::set_svg_text_shaper([](std::string_view run, const imageio::SvgFont&) {
+            std::vector<imageio::SvgGlyph> out;
+            for (std::size_t i = 0; i < run.size(); ++i) out.push_back({5.0f, "M0 0H4V-4H0Z"});
+            return out;
+        });
+        for (int i = 0; i < 600; ++i) {
+            std::string s = rich;
+            for (int k = 0; k < 8; ++k) s[rng() % s.size()] = static_cast<char>(32 + rng() % 95);
+            if (i % 4 == 0) s.resize(rng() % s.size());
+            (void)imageio::render_svg(s, 40, 40);
+        }
+        imageio::set_svg_text_shaper(nullptr);
+        check(imageio::render_svg(rich, 40, 40).ok(), "600 corrupted filter / marker / pattern / text documents survived");
     }
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
