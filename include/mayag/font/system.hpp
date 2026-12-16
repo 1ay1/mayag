@@ -29,6 +29,7 @@
 #include <cctype>
 #include <chrono>
 #include <thread>
+#include <tuple>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -263,6 +264,11 @@ struct FontEntry {
     /// letters, so for scripts that need contextual forms such a face must
     /// lose to one that has them.
     ScriptSet     shapes = 0;
+    /// Every codepoint the cmap maps, as sorted merged inclusive [lo, hi]
+    /// runs. The script probes above say which SCRIPTS a face draws; this says
+    /// exactly which CODEPOINTS, so the stack can be completed (a currency
+    /// sign only Rockwell has) without opening a single font file.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> cover;
 
     [[nodiscard]] bool can_shape(Script s) const noexcept { return (shapes & script_bit(s)) != 0; }
 
@@ -396,12 +402,20 @@ using EnvLookup = const char* (*)(const char*);
             e.scripts |= script_bit(Script::emoji);
         }
         e.shapes = shapeable_scripts(*parsed, e.scripts);
+        e.cover  = parsed->cmap().runs();
 
         // Monospace: compare a wide glyph against a narrow one. `post`'s
         // isFixedPitch flag exists but is wrong often enough to be useless.
         const std::uint16_t gi = parsed->glyph_for('i');
         const std::uint16_t gm = parsed->glyph_for('M');
         e.monospace = gi != 0 && gm != 0 && parsed->advance(gi) == parsed->advance(gm);
+
+        // Apple's LastResort.otf is a 2 KB stub: its cmap claims every
+        // codepoint, but no glyph has an outline (CoreText draws the real
+        // one from private tables). Indexed, it became the face of last
+        // resort and every codepoint no installed font has drew as NOTHING,
+        // instead of the primary face's .notdef box.
+        if (e.family == ".LastResort" || e.family == "LastResort") continue;
 
         // A face that covers no known script and has no colour glyphs is a
         // subsetted or icon-only artefact — keeping it would only add noise to
@@ -428,7 +442,7 @@ namespace detail {
 // directory's mtime is unchanged. MAYAG_FONT_CACHE=0 turns it off.
 
 inline constexpr std::uint32_t kCacheMagic = 0x4D464331;   // "MFC1"
-inline constexpr std::uint32_t kCacheVersion = 3;          // 2: + shapes, 3: morx shapes
+inline constexpr std::uint32_t kCacheVersion = 5;          // 2: + shapes, 3: morx shapes, 4: no LastResort stub, 5: + cover
 
 [[nodiscard]] inline std::int64_t mtime_ns(const std::filesystem::path& p) {
     std::error_code ec;
@@ -593,6 +607,13 @@ class CacheReader {
         e.glyphs = static_cast<std::uint16_t>(r.u32());
         e.scripts = r.u64();
         e.shapes = r.u64();
+        const std::uint32_t nr = r.u32();
+        if (!r.ok() || nr > 200'000) return false;
+        e.cover.reserve(nr);
+        for (std::uint32_t k = 0; k < nr && r.ok(); ++k) {
+            const std::uint32_t lo = r.u32(), hi = r.u32();
+            e.cover.emplace_back(lo, hi);
+        }
         entries.push_back(std::move(e));
     }
     if (!r.ok()) return false;
@@ -615,6 +636,8 @@ inline void save_cache(const std::string& path,
         w.u32(e.glyphs);
         w.u64(e.scripts);
         w.u64(e.shapes);
+        w.u32(static_cast<std::uint32_t>(e.cover.size()));
+        for (const auto& [lo, hi] : e.cover) { w.u32(lo); w.u32(hi); }
     }
     // Write to a temp file and rename, so a crash or a parallel launch never
     // leaves a half-written cache behind.
@@ -1277,12 +1300,68 @@ namespace detail {
         }
     }
 
+    // 3c. COMPLETE the chain. Every step above routes by SCRIPT (one probe
+    //     letter) or by a fixed list of ranges, so a codepoint a font has but
+    //     the script routing never asked for -- the Cherokee letters only DIN
+    //     Condensed carries, a currency sign only Rockwell has -- reached no
+    //     face and drew as nothing. Each entry's cmap is indexed (`cover`), so
+    //     this needs no file opened to find out: mark what the chain serves,
+    //     then add every face that serves something it doesn't, plainest cut
+    //     first, until nothing installed can add a character.
+    {
+        constexpr std::uint32_t kMax = 0x110000;
+        std::vector<std::uint64_t> have(kMax / 64, 0);
+        const auto bit = [&](std::uint32_t c) { return (have[c >> 6] >> (c & 63)) & 1u; };
+        const auto mark = [&](std::uint32_t lo, std::uint32_t hi) {
+            for (std::uint32_t c = lo; c <= hi && c < kMax; ++c) have[c >> 6] |= std::uint64_t{1} << (c & 63);
+        };
+        for (std::size_t i = 0; i < stack->face_count(); ++i) {
+            const Face* f = stack->face_at(i);
+            if (f == nullptr) continue;
+            const bool lim = stack->limited(i);
+            for (const auto& [lo, hi] : f->file().cmap().runs()) {
+                if (!lim) { mark(lo, hi); continue; }
+                for (std::uint32_t c = lo; c <= hi && c < kMax; ++c) if (stack->serves(i, c)) mark(c, c);
+            }
+        }
+        // what is worth drawing: assigned characters, not controls or private use
+        const auto wanted = [](std::uint32_t c) {
+            if (!lastresort::tofu_wanted(c)) return false;
+            const auto g = ucd::general_category(c);
+            return g != ucd::GeneralCategory::Cn && g != ucd::GeneralCategory::Co && g != ucd::GeneralCategory::Cs;
+        };
+        const auto gains = [&](const FontEntry& e) {
+            for (const auto& [lo, hi] : e.cover)
+                for (std::uint32_t c = lo; c <= hi && c < kMax; ++c)
+                    if (!bit(c) && wanted(c)) return true;
+            return false;
+        };
+        std::vector<const FontEntry*> pool;
+        for (const auto& e : db.entries()) if ((e.outlines || e.color) && !e.cover.empty()) pool.push_back(&e);
+        std::stable_sort(pool.begin(), pool.end(), [](const FontEntry* a, const FontEntry* b) {
+            const auto key = [](const FontEntry* e) {
+                return std::tuple{e->italic, std::abs(static_cast<int>(e->weight) - 400) / 100, !e->monospace, e->glyphs};
+            };
+            return key(a) < key(b);
+        });
+        for (const FontEntry* e : pool) {
+            if (already(e) || !gains(*e)) continue;
+            if (!add_entry(e)) continue;
+            for (const auto& [lo, hi] : e->cover) mark(lo, hi);
+        }
+    }
+
     // 4. A guaranteed non-empty result. On a machine with no usable fonts at
     //    all — a stripped container, a broken image — fall back to the
     //    embedded last-resort face so text still lays out and the app runs.
     if (stack->empty()) {
         if (auto face = last_resort_face()) stack->add(std::move(face));
     }
+
+    // 5. Then the end of the chain, always: a labelled box for any codepoint
+    //    no installed font draws. Nothing is ever blank -- an unsupported
+    //    script shows what it IS ("134/XX" is U+134xx) instead of vanishing.
+    if (auto tofu = lastresort::tofu_face()) stack->add(std::move(tofu));
 
     return stack;
 }

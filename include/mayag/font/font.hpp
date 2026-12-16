@@ -1178,6 +1178,11 @@ class FontStack : public Shaper {
         clear_shape_cache();
     }
 
+    /// True when face `i` serves only a limited set of codepoints (add_limited).
+    [[nodiscard]] bool limited(std::size_t i) const noexcept {
+        return i < limits_.size() && !limits_[i].empty();
+    }
+
     /// True when face `i` maps `cp` and is allowed to serve it.
     [[nodiscard]] bool serves(std::size_t i, char32_t cp) const noexcept {
         if (i < limits_.size() && !limits_[i].empty()) {
@@ -1862,6 +1867,9 @@ class FontStack : public Shaper {
         const Face::BitmapBox ebox = face.bitmap_box(emoji_pt);
         const bool emoji_box = ebox.scale != 1.0f || ebox.bottom != 0.0f;
         const auto fi8 = static_cast<std::uint8_t>(num::min<std::size_t>(face_idx, 255));
+        // The tofu face (last_resort.hpp) draws a labelled box for what no font
+        // has; the glyph is visible, but it is still a missing character.
+        const bool tofu = face.family() == "mayag Tofu";
         for (std::size_t k = 0; k < b.len(); ++k) {
             const auto& gi = b.info[k];
             const auto& gp = b.pos[k];
@@ -1869,7 +1877,7 @@ class FontStack : public Shaper {
             g.glyph_id = gi.gid;
             g.cluster = gi.cluster;
             g.face_index = fi8;
-            g.missing = gi.gid == 0 && !ot::is_default_ignorable(gi);
+            g.missing = (gi.gid == 0 || tofu) && !ot::is_default_ignorable(gi);
             g.advance = gp.x_advance * scale;
             g.offset = Vec2{gp.x_offset * scale, -gp.y_offset * scale};   // y-up font units -> y-down px
             if (emoji_box && gp.x_advance != 0.0f) {

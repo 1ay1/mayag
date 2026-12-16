@@ -321,6 +321,8 @@ class CharMap {
         /// format 4 needs per-range id-delta/id-range semantics; we flatten
         /// those into explicit glyph lists when the range is not contiguous.
         bool          contiguous = true;
+        /// format 13 (many-to-one): every codepoint in the range is ONE glyph.
+        bool          fixed = false;
     };
 
     [[nodiscard]] std::uint16_t lookup(std::uint32_t codepoint) const noexcept {
@@ -334,6 +336,7 @@ class CharMap {
         --it;
         if (codepoint > it->end_code) return 0;
 
+        if (it->fixed) return static_cast<std::uint16_t>(it->start_glyph);
         if (it->contiguous) {
             return static_cast<std::uint16_t>(it->start_glyph + (codepoint - it->start_code));
         }
@@ -342,6 +345,12 @@ class CharMap {
     }
 
     [[nodiscard]] bool empty() const noexcept { return dense_.empty() && ranges_.empty(); }
+
+    /// True when the map is a (3,0) symbol subtable: ASCII lives at 0xF000+.
+    /// Only then is that retry right -- a Unicode font with icons in the
+    /// private use area (a Nerd Font, the tofu face) must not answer 'A' with
+    /// the glyph at U+F041.
+    [[nodiscard]] bool is_symbol() const noexcept { return symbol_; }
 
     /// Every codepoint this map can resolve. Used for coverage queries when
     /// building a fallback chain.
@@ -358,6 +367,54 @@ class CharMap {
         return out;
     }
 
+    /// The sorted ranges (the dense BMP-Latin array overlaps their first
+    /// entries): coverage walks use these instead of probing every codepoint.
+    [[nodiscard]] const std::vector<Range>& ranges() const noexcept { return ranges_; }
+
+    /// The covered codepoints as sorted, merged, inclusive [lo, hi] runs --
+    /// exact (a sparse range's holes are holes), and far smaller than a list
+    /// of codepoints: the form a coverage index stores.
+    [[nodiscard]] std::vector<std::pair<std::uint32_t, std::uint32_t>> runs() const {
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> out;
+        const auto put = [&](std::uint32_t lo, std::uint32_t hi) {
+            if (!out.empty() && lo <= out.back().second + 1) out.back().second = std::max(out.back().second, hi);
+            else out.emplace_back(lo, hi);
+        };
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> raw;
+        for (std::uint32_t c = 0; c < dense_.size() && ranges_.empty(); ++c)
+            if (dense_[c] != 0) raw.emplace_back(c, c);
+        for (const auto& r : ranges_) {
+            const std::uint32_t span = r.end_code - r.start_code;
+            const bool whole = r.fixed ? r.start_glyph != 0
+                             : r.contiguous && r.start_glyph != 0 && r.start_glyph + span <= 0xFFFFu;
+            if (whole) { raw.emplace_back(r.start_code, r.end_code); continue; }
+            if (span > 0x1FFFF) continue;   // hostile
+            std::uint32_t lo = 0;
+            bool open = false;
+            for (std::uint32_t c = r.start_code; c <= r.end_code; ++c) {
+                const bool on = lookup(c) != 0;
+                if (on && !open) { lo = c; open = true; }
+                if (!on && open) { raw.emplace_back(lo, c - 1); open = false; }
+            }
+            if (open) raw.emplace_back(lo, r.end_code);
+        }
+        std::sort(raw.begin(), raw.end());
+        for (const auto& [lo, hi] : raw) put(lo, hi);
+        return out;
+    }
+
+    /// True when `lookup` is non-zero somewhere in [lo, hi].
+    [[nodiscard]] bool covers_any(std::uint32_t lo, std::uint32_t hi) const noexcept {
+        for (const auto& r : ranges_) {
+            if (r.end_code < lo) continue;
+            if (r.start_code > hi) break;
+            for (std::uint32_t c = std::max(lo, r.start_code); c <= std::min(hi, r.end_code); ++c)
+                if (lookup(c) != 0) return true;
+        }
+        for (std::uint32_t c = lo; c <= hi && c < dense_.size(); ++c) if (dense_[c] != 0) return true;
+        return false;
+    }
+
     /// Parse the best available subtable from a `cmap` table.
     [[nodiscard]] static CharMap parse(Reader r, std::size_t cmap_offset);
 
@@ -365,7 +422,7 @@ class CharMap {
     static CharMap parse_format0(Reader& r, std::size_t off);
     static CharMap parse_format4(Reader& r, std::size_t off);
     static CharMap parse_format6(Reader& r, std::size_t off);
-    static CharMap parse_format12(Reader& r, std::size_t off);
+    static CharMap parse_format12(Reader& r, std::size_t off, bool many_to_one = false);
 
     /// Codepoints below this get an O(1) array. 0x300 covers Latin, Latin-1
     /// Supplement, Latin Extended-A/B, IPA, and combining diacriticals —
@@ -375,6 +432,7 @@ class CharMap {
     std::vector<std::uint16_t> dense_;    ///< index = codepoint
     std::vector<Range>         ranges_;   ///< sorted by start_code
     std::vector<std::uint16_t> sparse_;   ///< glyph ids for non-contiguous ranges
+    bool                       symbol_ = false;   ///< a (3,0) subtable
 };
 
 inline CharMap CharMap::parse_format0(Reader& r, std::size_t off) {
@@ -467,7 +525,7 @@ inline CharMap CharMap::parse_format6(Reader& r, std::size_t off) {
     return m;
 }
 
-inline CharMap CharMap::parse_format12(Reader& r, std::size_t off) {
+inline CharMap CharMap::parse_format12(Reader& r, std::size_t off, bool many_to_one) {
     // Segmented coverage for the full Unicode range — the format any font
     // with emoji, CJK extensions, or historic scripts will use.
     CharMap m;
@@ -489,9 +547,9 @@ inline CharMap CharMap::parse_format12(Reader& r, std::size_t off) {
         const std::uint32_t gid   = r.u32_at(g + 8);
         if (start > end) continue;
 
-        m.ranges_.push_back(Range{start, end, gid, true});
+        m.ranges_.push_back(Range{start, end, gid, true, many_to_one});
         for (std::uint32_t c = start; c <= end && c < dense_limit; ++c) {
-            m.dense_[c] = static_cast<std::uint16_t>(gid + (c - start));
+            m.dense_[c] = static_cast<std::uint16_t>(many_to_one ? gid : gid + (c - start));
         }
     }
 
@@ -532,14 +590,17 @@ inline CharMap CharMap::parse(Reader r, std::size_t cmap_offset) {
 
     if (best.score < 0) return {};
 
+    CharMap m;
     switch (r.u16_at(best.offset)) {
-        case 0:  return parse_format0(r, best.offset);
-        case 4:  return parse_format4(r, best.offset);
-        case 6:  return parse_format6(r, best.offset);
-        case 12:
-        case 13: return parse_format12(r, best.offset);
+        case 0:  m = parse_format0(r, best.offset); break;
+        case 4:  m = parse_format4(r, best.offset); break;
+        case 6:  m = parse_format6(r, best.offset); break;
+        case 12: m = parse_format12(r, best.offset); break;
+        case 13: m = parse_format12(r, best.offset, true); break;
         default: return {};
     }
+    m.symbol_ = best.score == 60;
+    return m;
 }
 
 // ════════════════════════════════════════════════════════════════════════
@@ -761,7 +822,7 @@ class FontFile {
         if (g != 0) return g;
         // Symbol fonts (platform 3, encoding 0) map ASCII into the private
         // use area at 0xF000. Retrying there is what makes icon fonts work.
-        if (codepoint < 0x100) return cmap_.lookup(0xF000 + codepoint);
+        if (codepoint < 0x100 && cmap_.is_symbol()) return cmap_.lookup(0xF000 + codepoint);
         return 0;
     }
 

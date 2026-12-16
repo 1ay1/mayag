@@ -33,6 +33,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <vector>
@@ -300,48 +301,13 @@ struct Table { std::uint32_t tag; std::vector<std::uint8_t> data; };
     return out;
 }
 
-/// The full byte-image of the last-resort font. Built once.
-[[nodiscard]] inline std::vector<std::uint8_t> build_font_bytes() {
-    // Glyph 0 is .notdef (a hollow box). Then a run of printable ASCII.
-    constexpr char first = 0x20, last = 0x7E;
-    const int printable = last - first + 1;
-    const std::uint16_t num_glyphs = static_cast<std::uint16_t>(1 + printable);
-
-    // ── glyf + loca ──────────────────────────────────────────────────────
-    std::vector<std::uint8_t> glyf;
-    std::vector<std::uint32_t> loca;   // offsets into glyf (byte offsets)
-
-    auto append_glyph = [&](const std::vector<Contour>& contours) {
-        loca.push_back(static_cast<std::uint32_t>(glyf.size()));
-        GlyfEntry g = build_glyf(contours);
-        // pad glyph to even length (TrueType requirement for short loca /2)
-        while ((g.bytes.size() & 1) != 0) g.bytes.push_back(0);
-        glyf.insert(glyf.end(), g.bytes.begin(), g.bytes.end());
-    };
-
-    // .notdef: an open rectangle.
-    {
-        const int x0 = 80, x1 = ADVANCE - 80, y0 = -DESCENT + 40, y1 = ASCENT - 40;
-        Contour outer{{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}};
-        const int t = STROKE_HALF;
-        Contour inner{{{x0 + t, y0 + t}, {x0 + t, y1 - t},
-                       {x1 - t, y1 - t}, {x1 - t, y0 + t}}};   // reverse winding
-        append_glyph({outer, inner});
-    }
-
-    int max_pts = 8, max_contours = 2;
-    for (char ch = first; ch <= last; ++ch) {
-        const StrokeGlyph sg = stroke_for(ch);
-        std::vector<Contour> contours;
-        for (std::uint8_t i = 0; i < sg.count; ++i) contours.push_back(stroke_quad(sg.segs[i]));
-        int pts = 0;
-        for (const auto& c : contours) pts += static_cast<int>(c.pts.size());
-        max_pts      = pts > max_pts ? pts : max_pts;
-        max_contours = static_cast<int>(contours.size()) > max_contours
-                           ? static_cast<int>(contours.size()) : max_contours;
-        append_glyph(contours);
-    }
-    loca.push_back(static_cast<std::uint32_t>(glyf.size()));   // end sentinel
+/// Everything after the glyphs: the tables around `glyf` and `cmap`, joined
+/// into one sfnt. Shared by the ASCII last-resort face and the tofu face.
+[[nodiscard]] inline std::vector<std::uint8_t> finish_font(std::vector<std::uint8_t> glyf,
+                                                           std::vector<std::uint32_t> loca,
+                                                           std::uint16_t num_glyphs, int max_pts, int max_contours,
+                                                           std::vector<std::uint8_t> cmap, const std::string& family,
+                                                           std::uint32_t first, std::uint32_t last) {
 
     // loca: use long format (offsets are byte offsets) for simplicity.
     std::vector<std::uint8_t> loca_bytes;
@@ -393,46 +359,12 @@ struct Table { std::uint32_t tag; std::vector<std::uint8_t> data; };
     std::vector<std::uint8_t> hmtx;
     for (std::uint16_t i = 0; i < num_glyphs; ++i) { put16(hmtx, ADVANCE); puti16(hmtx, 0); }
 
-    // ── cmap (format 4, one segment covering the printable ASCII run) ─────
-    std::vector<std::uint8_t> cmap;
-    put16(cmap, 0);        // version
-    put16(cmap, 1);        // numTables
-    put16(cmap, 3);        // platformID = Windows
-    put16(cmap, 1);        // encodingID = Unicode BMP
-    put32(cmap, 12);       // offset to subtable
-    // subtable format 4
-    std::vector<std::uint8_t> sub;
-    const std::uint16_t segs = 2;                 // one real + terminator
-    put16(sub, 4);                                // format
-    put16(sub, 0);                                // length (patched below)
-    put16(sub, 0);                                // language
-    put16(sub, segs * 2);                         // segCountX2
-    std::uint16_t sr = 2, es = 0;
-    while (sr * 2u <= segs) { sr <<= 1; ++es; }
-    put16(sub, static_cast<std::uint16_t>(sr));   // searchRange
-    put16(sub, es);                               // entrySelector
-    put16(sub, static_cast<std::uint16_t>(segs * 2 - sr));   // rangeShift
-    // endCode[]
-    put16(sub, static_cast<std::uint16_t>(last)); put16(sub, 0xFFFF);
-    put16(sub, 0);                                // reservedPad
-    // startCode[]
-    put16(sub, static_cast<std::uint16_t>(first)); put16(sub, 0xFFFF);
-    // idDelta[]: gid = char - first + 1 => delta = 1 - first
-    puti16(sub, 1 - first); put16(sub, 1);
-    // idRangeOffset[]
-    put16(sub, 0); put16(sub, 0);
-    // patch length
-    const std::uint16_t sub_len = static_cast<std::uint16_t>(sub.size());
-    sub[2] = static_cast<std::uint8_t>((sub_len >> 8) & 0xFF);
-    sub[3] = static_cast<std::uint8_t>(sub_len & 0xFF);
-    cmap.insert(cmap.end(), sub.begin(), sub.end());
-
     // ── name (minimal: family + subfamily + full) ────────────────────────
-    auto name_table = [] {
+    auto name_table = [&family] {
         struct NameRec { std::uint16_t id; std::string val; };
         const std::vector<NameRec> names = {
-            {1, "mayag Last Resort"}, {2, "Regular"},
-            {4, "mayag Last Resort"}, {6, "mayagLastResort"},
+            {1, family}, {2, "Regular"},
+            {4, family}, {6, "mayagLastResort"},
         };
         std::vector<std::uint8_t> strs;
         struct Entry { std::uint16_t id, off, len; };
@@ -478,8 +410,8 @@ struct Table { std::uint32_t tag; std::vector<std::uint8_t> data; };
     put32(os2, 0); put32(os2, 0); put32(os2, 0); put32(os2, 0);   // unicode ranges
     put32(os2, 0x6D617961);    // achVendID 'maya'
     put16(os2, 0x0040);        // fsSelection = regular
-    put16(os2, static_cast<std::uint16_t>(first));   // usFirstCharIndex
-    put16(os2, static_cast<std::uint16_t>(last));    // usLastCharIndex
+    put16(os2, static_cast<std::uint16_t>(std::min<std::uint32_t>(first, 0xFFFF)));   // usFirstCharIndex
+    put16(os2, static_cast<std::uint16_t>(std::min<std::uint32_t>(last, 0xFFFF)));    // usLastCharIndex
     puti16(os2, ASCENT); puti16(os2, -DESCENT); puti16(os2, 90);  // typo asc/desc/gap
     put16(os2, ASCENT); put16(os2, DESCENT);         // win ascent/descent
     put32(os2, 0); put32(os2, 0);                    // code page ranges
@@ -500,6 +432,219 @@ struct Table { std::uint32_t tag; std::vector<std::uint8_t> data; };
     });
 }
 
+
+
+/// The full byte-image of the last-resort font. Built once.
+[[nodiscard]] inline std::vector<std::uint8_t> build_font_bytes() {
+    // Glyph 0 is .notdef (a hollow box). Then a run of printable ASCII.
+    constexpr char first = 0x20, last = 0x7E;
+    const int printable = last - first + 1;
+    const std::uint16_t num_glyphs = static_cast<std::uint16_t>(1 + printable);
+
+    // ── glyf + loca ──────────────────────────────────────────────────────
+    std::vector<std::uint8_t> glyf;
+    std::vector<std::uint32_t> loca;   // offsets into glyf (byte offsets)
+
+    auto append_glyph = [&](const std::vector<Contour>& contours) {
+        loca.push_back(static_cast<std::uint32_t>(glyf.size()));
+        GlyfEntry g = build_glyf(contours);
+        // pad glyph to even length (TrueType requirement for short loca /2)
+        while ((g.bytes.size() & 1) != 0) g.bytes.push_back(0);
+        glyf.insert(glyf.end(), g.bytes.begin(), g.bytes.end());
+    };
+
+    // .notdef: an open rectangle.
+    {
+        const int x0 = 80, x1 = ADVANCE - 80, y0 = -DESCENT + 40, y1 = ASCENT - 40;
+        Contour outer{{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}};
+        const int t = STROKE_HALF;
+        Contour inner{{{x0 + t, y0 + t}, {x0 + t, y1 - t},
+                       {x1 - t, y1 - t}, {x1 - t, y0 + t}}};   // reverse winding
+        append_glyph({outer, inner});
+    }
+
+    int max_pts = 8, max_contours = 2;
+    for (char ch = first; ch <= last; ++ch) {
+        const StrokeGlyph sg = stroke_for(ch);
+        std::vector<Contour> contours;
+        for (std::uint8_t i = 0; i < sg.count; ++i) contours.push_back(stroke_quad(sg.segs[i]));
+        int pts = 0;
+        for (const auto& c : contours) pts += static_cast<int>(c.pts.size());
+        max_pts      = pts > max_pts ? pts : max_pts;
+        max_contours = static_cast<int>(contours.size()) > max_contours
+                           ? static_cast<int>(contours.size()) : max_contours;
+        append_glyph(contours);
+    }
+    loca.push_back(static_cast<std::uint32_t>(glyf.size()));   // end sentinel
+
+    // ── cmap (format 4, one segment covering the printable ASCII run) ─────
+    std::vector<std::uint8_t> cmap;
+    put16(cmap, 0);        // version
+    put16(cmap, 1);        // numTables
+    put16(cmap, 3);        // platformID = Windows
+    put16(cmap, 1);        // encodingID = Unicode BMP
+    put32(cmap, 12);       // offset to subtable
+    std::vector<std::uint8_t> sub;
+    const std::uint16_t segs = 2;                 // one real + terminator
+    put16(sub, 4);                                // format
+    put16(sub, 0);                                // length (patched below)
+    put16(sub, 0);                                // language
+    put16(sub, segs * 2);                         // segCountX2
+    std::uint16_t sr = 2, es = 0;
+    while (sr * 2u <= segs) { sr <<= 1; ++es; }
+    put16(sub, static_cast<std::uint16_t>(sr));   // searchRange
+    put16(sub, es);                               // entrySelector
+    put16(sub, static_cast<std::uint16_t>(segs * 2 - sr));   // rangeShift
+    put16(sub, static_cast<std::uint16_t>(last)); put16(sub, 0xFFFF);    // endCode[]
+    put16(sub, 0);                                // reservedPad
+    put16(sub, static_cast<std::uint16_t>(first)); put16(sub, 0xFFFF);   // startCode[]
+    puti16(sub, 1 - first); put16(sub, 1);        // idDelta[]: gid = char - first + 1
+    put16(sub, 0); put16(sub, 0);                 // idRangeOffset[]
+    const std::uint16_t sub_len = static_cast<std::uint16_t>(sub.size());
+    sub[2] = static_cast<std::uint8_t>((sub_len >> 8) & 0xFF);
+    sub[3] = static_cast<std::uint8_t>(sub_len & 0xFF);
+    cmap.insert(cmap.end(), sub.begin(), sub.end());
+
+    return finish_font(std::move(glyf), std::move(loca), num_glyphs, max_pts, max_contours, std::move(cmap),
+                       "mayag Last Resort", static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(last));
+}
+
+// ── the tofu face ────────────────────────────────────────────────────────
+//
+// The ASCII face above only keeps a font-less machine legible. This one is
+// the end of every real chain: a codepoint no installed font draws still
+// gets a visible, identifying glyph instead of a blank (Apple's own answer is
+// the LastResort font, a box per Unicode block; Firefox draws the hex code).
+//
+// One glyph per 256-codepoint ROW -- about 4,350 of them, not 1.1 million --
+// shows the row's hex number over "XX": a box reading "134 / XX" IS U+134xx.
+// The digits are the stroke alphabet above, scaled into the box. The cmap is
+// format 13 (many codepoints to one glyph).
+
+/// A stroke glyph scaled into the font-unit rectangle [x0,x1]x[y0,y1] (y up).
+inline void add_scaled(std::vector<Contour>& out, char ch, int x0, int y0, int x1, int y1, int half) {
+    using namespace grid;
+    const StrokeGlyph sg = stroke_for(ch);
+    const auto px = [&](float x) { return x0 + static_cast<int>((x - L) / (R - L) * static_cast<float>(x1 - x0) + 0.5f); };
+    const auto py = [&](float y) { return y1 - static_cast<int>((y - T) / (B - T) * static_cast<float>(y1 - y0) + 0.5f); };
+    for (std::uint8_t i = 0; i < sg.count; ++i) {
+        const Seg& s = sg.segs[i];
+        const Pt a{px(s.x0), py(s.y0)}, b{px(s.x1), py(s.y1)};
+        double dx = b.x - a.x, dy = b.y - a.y;
+        const double len = std::sqrt(dx * dx + dy * dy);
+        if (len < 1.0) { dx = 1.0; dy = 0.0; } else { dx /= len; dy /= len; }
+        const double qx = -dy * half, qy = dx * half;
+        out.push_back(Contour{{{static_cast<int>(a.x + qx), static_cast<int>(a.y + qy)},
+                               {static_cast<int>(b.x + qx), static_cast<int>(b.y + qy)},
+                               {static_cast<int>(b.x - qx), static_cast<int>(b.y - qy)},
+                               {static_cast<int>(a.x - qx), static_cast<int>(a.y - qy)}}});
+    }
+}
+
+}  // namespace detail
+
+/// Whether the tofu face draws `c`: everything that is a character and
+/// should be SEEN. Controls, surrogates, spaces and the default-ignorables
+/// (joiners, variation selectors, bidi marks, tags) draw nothing, by design.
+[[nodiscard]] constexpr bool tofu_wanted(char32_t c) noexcept {
+    if (c >= 0xD800 && c <= 0xDFFF) return false;
+    if (c < 0x20 || (c >= 0x7F && c < 0xA0)) return false;
+    if (c == 0x20 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 ||
+        c == 0x202F || c == 0x205F || c == 0x3000) return false;
+    if (c == 0xAD || c == 0x34F || c == 0x61C || c == 0x115F || c == 0x1160 || c == 0x17B4 || c == 0x17B5 ||
+        (c >= 0x180B && c <= 0x180F) || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) ||
+        (c >= 0x2060 && c <= 0x206F) || c == 0x3164 || (c >= 0xFE00 && c <= 0xFE0F) || c == 0xFEFF ||
+        c == 0xFFA0 || (c >= 0xFFF0 && c <= 0xFFF8) || (c >= 0x1BCA0 && c <= 0x1BCA3) ||
+        (c >= 0x1D173 && c <= 0x1D17A) || (c >= 0xE0000 && c <= 0xE0FFF)) return false;
+    return c <= 0x10FFFF;
+}
+
+namespace detail {
+
+[[nodiscard]] inline std::vector<std::uint8_t> build_tofu_bytes() {
+    constexpr std::uint32_t rows = 0x1100;
+    std::vector<std::uint8_t> glyf;
+    std::vector<std::uint32_t> loca;
+    int max_pts = 8, max_contours = 2;
+    const auto append = [&](const std::vector<Contour>& cs) {
+        loca.push_back(static_cast<std::uint32_t>(glyf.size()));
+        GlyfEntry g = build_glyf(cs);
+        while ((g.bytes.size() & 1) != 0) g.bytes.push_back(0);
+        glyf.insert(glyf.end(), g.bytes.begin(), g.bytes.end());
+        int pts = 0;
+        for (const auto& c : cs) pts += static_cast<int>(c.pts.size());
+        max_pts = std::max(max_pts, pts);
+        max_contours = std::max(max_contours, static_cast<int>(cs.size()));
+    };
+    const int x0 = 70, x1 = ADVANCE - 70, y0 = -DESCENT + 60, y1 = ASCENT - 20, t = 26;
+    const auto frame = [&] {
+        std::vector<Contour> cs;
+        cs.push_back(Contour{{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}});
+        cs.push_back(Contour{{{x0 + t, y0 + t}, {x0 + t, y1 - t}, {x1 - t, y1 - t}, {x1 - t, y0 + t}}});
+        return cs;
+    };
+    append(frame());   // gid 0: .notdef
+
+    std::vector<std::uint32_t> gid_of_row(rows, 0);
+    std::uint16_t next = 1;
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        bool any = false;
+        for (std::uint32_t c = r << 8; c < (r << 8) + 256 && !any; ++c) any = tofu_wanted(c);
+        if (!any) continue;
+        gid_of_row[r] = next++;
+        char hex[16];
+        const int n = std::snprintf(hex, sizeof hex, "%02X", static_cast<unsigned>(r));
+        std::string text{hex, hex + n};
+        text += "XX";
+        // two lines, the first the longer half: "134"/"XX", "04"/"XX"
+        const std::size_t cut = (text.size() + 1) / 2;
+        const std::string line[2] = {text.substr(0, cut), text.substr(cut)};
+        std::vector<Contour> cs = frame();
+        const int ix0 = x0 + t + 22, ix1 = x1 - t - 22;
+        const int top = y1 - t - 40, bot = y0 + t + 40, mid = (top + bot) / 2;
+        for (int ln = 0; ln < 2; ++ln) {
+            const int ya = ln == 0 ? mid + 26 : bot, yb = ln == 0 ? top : mid - 26;
+            const int cnt = static_cast<int>(line[ln].size());
+            const int w = (ix1 - ix0) / std::max(cnt, 1);
+            const int cw = std::min(w - 14, 150);                       // a digit's width
+            const int band = yb - ya, h = std::min(band, cw * 26 / 10);  // not stretched past a tall, narrow digit
+            const int cy = (ya + yb) / 2;
+            const int lx = ix0 + ((ix1 - ix0) - cnt * w) / 2 + (w - cw) / 2;
+            for (int k = 0; k < cnt; ++k)
+                add_scaled(cs, line[ln][static_cast<std::size_t>(k)], lx + k * w, cy - h / 2, lx + k * w + cw, cy + h / 2, 11);
+        }
+        append(cs);
+    }
+    loca.push_back(static_cast<std::uint32_t>(glyf.size()));
+    const std::uint16_t num_glyphs = next;
+
+    // cmap, format 13: a group per run of wanted codepoints inside one row
+    struct Group { std::uint32_t lo, hi, gid; };
+    std::vector<Group> groups;
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        if (gid_of_row[r] == 0) continue;
+        std::uint32_t lo = 0;
+        bool open = false;
+        for (std::uint32_t c = r << 8; c <= (r << 8) + 256; ++c) {
+            const bool on = c < (r << 8) + 256 && tofu_wanted(c);
+            if (on && !open) { lo = c; open = true; }
+            if (!on && open) { groups.push_back({lo, c - 1, gid_of_row[r]}); open = false; }
+        }
+    }
+    std::vector<std::uint8_t> cmap;
+    put16(cmap, 0); put16(cmap, 1);            // version, numTables
+    put16(cmap, 3); put16(cmap, 10);           // Windows, UCS-4
+    put32(cmap, 12);
+    put16(cmap, 13); put16(cmap, 0);           // format 13
+    put32(cmap, 16 + 12 * static_cast<std::uint32_t>(groups.size()));
+    put32(cmap, 0);
+    put32(cmap, static_cast<std::uint32_t>(groups.size()));
+    for (const auto& g : groups) { put32(cmap, g.lo); put32(cmap, g.hi); put32(cmap, g.gid); }
+
+    return finish_font(std::move(glyf), std::move(loca), num_glyphs, max_pts, max_contours, std::move(cmap),
+                       "mayag Tofu", 0x20, 0xFFFF);
+}
+
 }  // namespace detail
 
 /// The synthesized bytes, built once. Handy for tests and for shipping as a
@@ -513,6 +658,14 @@ struct Table { std::uint32_t tag; std::vector<std::uint8_t> data; };
 /// only guarantee that `default_stack()` is non-empty on a font-less machine.
 [[nodiscard]] inline std::shared_ptr<Face> face() {
     return Face::from_memory(font_bytes(), 0, nullptr);
+}
+
+/// The face that closes every chain: a labelled box for any codepoint no
+/// installed font draws (see tofu_wanted). Built once; each call shares the
+/// bytes.
+[[nodiscard]] inline std::shared_ptr<Face> tofu_face() {
+    static const std::vector<std::uint8_t> bytes = detail::build_tofu_bytes();
+    return Face::from_memory(bytes, 0, nullptr);
 }
 
 }  // namespace mayag::typo::lastresort

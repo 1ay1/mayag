@@ -313,12 +313,65 @@ void test_every_os_table() {
               d::font_directories() == d::font_directories(target::os, d::real_env),
           "this build reads its own OS's rows");
 }
+void test_tofu() {
+    section("tofu: nothing a character is ever blank");
+    auto tofu = lastresort::tofu_face();
+    check(tofu != nullptr, "the tofu face parses back (cmap format 13)");
+    if (!tofu) return;
+    check(tofu->glyph_for(0x13400) != 0 && tofu->glyph_for(0x20000) != 0 && tofu->glyph_for(0x10FFFD) != 0 &&
+              tofu->glyph_for(0xE000) != 0 && tofu->glyph_for(0x378) != 0,
+          "hieroglyphs, CJK Ext B, plane 16, private use and unassigned all map");
+    check(tofu->glyph_for(0x13400) == tofu->glyph_for(0x134FF) && tofu->glyph_for(0x13400) != tofu->glyph_for(0x13500),
+          "one glyph per 256-codepoint row, each its own");
+    check(tofu->glyph_for('\n') == 0 && tofu->glyph_for(0x200D) == 0 && tofu->glyph_for(0xFE0F) == 0 &&
+              tofu->glyph_for(0xD800) == 0 && tofu->glyph_for(' ') == 0,
+          "controls, joiners, variation selectors, surrogates and spaces stay invisible");
+    check(!tofu->outline(tofu->glyph_for(0x13400)).empty() && !tofu->outline(tofu->glyph_for(0x2A700)).empty(),
+          "a row's glyph has real outlines (the box and its hex)");
+
+    // every wanted codepoint gets a glyph
+    int unmapped = 0;
+    for (char32_t c = 0; c <= 0x10FFFF; ++c)
+        if (lastresort::tofu_wanted(c) && tofu->glyph_for(c) == 0) ++unmapped;
+    check(unmapped == 0, "every codepoint tofu_wanted() names is mapped");
+
+    // format 13 is many-to-one: the parser must not treat it as format 12
+    check(tofu->glyph_for(0x13401) == tofu->glyph_for(0x13400), "format 13 maps a range to ONE glyph");
+
+    // through a real default stack: no assigned character is unserved
+    auto stack = system::default_stack();
+    int blank = 0, tofud = 0;
+    for (char32_t c : {U'A', U'\u00e9', U'\u4e2d', U'\u2603', U'\U00013400', U'\U00020000', U'\U0002A700', U'\U0001FBF0'}) {
+        const auto [fi, gid] = stack->resolve(c);
+        if (gid == 0) ++blank;
+        else if (stack->face_at(fi)->family() == "mayag Tofu") ++tofud;
+    }
+    check(blank == 0, "the default stack resolves every probe character (a font or the tofu)");
+    (void)tofud;
+}
+
+void test_coverage_index() {
+    section("coverage index: every cmap, exactly");
+    const auto& db = system::Database::instance();
+    int checked = 0, wrong = 0;
+    for (const auto& e : db.entries()) {
+        if (e.cover.empty() || checked >= 12) continue;
+        auto face = Face::from_file(e.path, e.face_index);
+        if (!face) continue;
+        ++checked;
+        for (const auto& [lo, hi] : e.cover)
+            if (face->glyph_for(lo) == 0 || face->glyph_for(hi) == 0) ++wrong;
+    }
+    check(checked > 0 && wrong == 0, "every indexed run starts and ends on a mapped codepoint");
+}
 }  // namespace
 
 int main() {
     std::printf("mayag font discovery\n====================\n");
     test_every_os_table();
     test_last_resort();
+    test_tofu();
+    test_coverage_index();
     test_color_fonts_load();
     test_color_emoji_renders();
     test_coverage_routing();
