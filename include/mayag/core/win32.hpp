@@ -35,9 +35,12 @@
 // Key::hyper Key::__int64. Include it now, once, with the rpc.h it needs
 // (WIN32_LEAN_AND_MEAN leaves that out) and while the SDK's own IN / OUT /
 // near / far still stand; it is include-guarded, so the COM headers parsed
-// later do not define them again. Both are taken back below.
+// later do not define them again. Both are taken back below -- after the
+// COM base headers that still spell types with them (wtypesbase.h's
+// `hyper *pData`), included here once so they are parsed while it stands.
 #  include <rpc.h>
 #  include <rpcndr.h>
+#  include <ole2.h>
 #  undef small
 #  undef hyper
 #  undef near
