@@ -595,6 +595,36 @@ void test_atlas() {
         (void)stack.glyph(0, face->glyph_for('o'), 13.0f);
     }
 
+    // LCD entries survive atlas growth and repacking: a small atlas forced to
+    // repack many times still hands back exactly the pixels a roomy one does.
+    {
+        typo::FontStack tight{typo::FontConfig{.atlas_size = 128, .lcd = typo::LcdMode::rgb}};
+        typo::FontStack roomy{typo::FontConfig{.atlas_size = 2048, .lcd = typo::LcdMode::rgb}};
+        tight.add(face); roomy.add(face);
+        const auto ink = [](typo::FontStack& s, const typo::CachedGlyph* g) {
+            std::vector<std::uint8_t> v;
+            const auto& a = s.atlas();
+            const int w = static_cast<int>(g->atlas_rect.width()), h = static_cast<int>(g->atlas_rect.height());
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x)
+                    v.push_back(a.pixels()[static_cast<std::size_t>(static_cast<int>(g->atlas_rect.top()) + y) * static_cast<std::size_t>(a.width()) +
+                                           static_cast<std::size_t>(static_cast<int>(g->atlas_rect.left()) + x)]);
+            return v;
+        };
+        int bad = 0, n = 0;
+        for (int round = 0; round < 3; ++round)
+            for (float size : {9.0f, 12.0f, 15.0f, 21.0f, 30.0f})
+                for (char c = 'A'; c <= 'z'; ++c) {
+                    const auto gid = face->glyph_for(static_cast<std::uint32_t>(c));
+                    const auto* a = tight.glyph(0, gid, size);
+                    const auto* b = roomy.glyph(0, gid, size);
+                    ++n;
+                    if (a == nullptr || b == nullptr || a->size.x != b->size.x || a->size.y != b->size.y || ink(tight, a) != ink(roomy, b))
+                        ++bad;
+                }
+        check(bad == 0, "LCD glyphs keep their pixels through atlas growth and repacking (" + std::to_string(n) + " glyphs)");
+    }
+
     // Different size, bitmap mode: a distinct entry.
     (void)stack.glyph(0, face->glyph_for('A'), 48.0f);
     check(stack.atlas().glyph_count() > count_after_first,
