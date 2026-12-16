@@ -1042,7 +1042,10 @@ function(mayag_pch_variant name)
     add_custom_command(
         OUTPUT ${code}
         COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_OBJECTS:mayag_pch_${name}> ${pch_copy}
-        COMMAND ${CMAKE_CXX_COMPILER_LAUNCHER} ${CMAKE_CXX_COMPILER} ${opt} -c ${pch_copy} -o ${code}
+        # -mno-constructor-aliases: the PCH's code is weak_odr, and for that
+        # clang makes each complete constructor an ALIAS of the base one,
+        # which LLVM never inlines through (every Vec2{x, y} became a call)
+        COMMAND ${CMAKE_CXX_COMPILER_LAUNCHER} ${CMAKE_CXX_COMPILER} ${opt} -Xclang -mno-constructor-aliases -c ${pch_copy} -o ${code}
         DEPENDS mayag_pch_${name} $<TARGET_OBJECTS:mayag_pch_${name}>
         COMMENT "mayag: compiling the shared PCH's code (${name})"
         VERBATIM)

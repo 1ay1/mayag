@@ -593,6 +593,30 @@ class Software {
         const int ix1 = has_interior ? static_cast<int>(interior.right())  : 0;
         const int iy1 = has_interior ? static_cast<int>(interior.bottom()) : 0;
 
+        // ── inset shadow: its middle is empty ───────────────────────────
+        //
+        // An inner shadow darkens only a band along the shape's inside edge;
+        // deeper than blur + corner radius past the shadow box's edge, the
+        // kernel's 1 - shadow_coverage is exactly 0. A panel-sized inner
+        // shadow evaluated two rounded-box fields for every pixel of that
+        // nothing (a third of a pane drag's raster time), so skip it whole.
+        int hx0 = 0, hy0 = 0, hx1 = 0, hy1 = 0;
+        if (kind == ShapeKind::shadow && (inst.flags & instance_flags::inset) != 0u) {
+            const float r = num::max(num::max(inst.radii.x, inst.radii.y), num::max(inst.radii.z, inst.radii.w));
+            const float m = num::max(inst.params.x, 0.01f) + r + 1.0f;   // blur, the corner, a pixel to spare
+            const float bx = num::max(half.x - inst.params.y, 0.0f) - m, by = num::max(half.y - inst.params.y, 0.0f) - m;
+            const float cx = center.x + inst.params.z, cy = center.y + inst.params.w;
+            if (bx > 1.0f && by > 1.0f) {
+                const Rect h = Rect::from_bounds({cx - bx, cy - by}, {cx + bx, cy + by}).intersect(bounds);
+                if (!h.empty()) {
+                    hx0 = static_cast<int>(std::ceil(h.left()));
+                    hy0 = static_cast<int>(std::ceil(h.top()));
+                    hx1 = static_cast<int>(std::floor(h.right()));
+                    hy1 = static_cast<int>(std::floor(h.bottom()));
+                }
+            }
+        }
+
         // ── colour glyph (emoji) ────────────────────────────────────────
         //
         // Sample the RGBA colour-glyph atlas per pixel and blend it verbatim:
@@ -679,8 +703,13 @@ class Software {
 
         for (int y = y0; y < y1; ++y) {
             const bool interior_row = has_interior && y >= iy0 && y < iy1;
+            const bool hollow_row = y >= hy0 && y < hy1 && hx1 > hx0;
 
             for (int x = x0; x < x1; ++x) {
+                if (hollow_row && x == hx0) {   // nothing to draw in there
+                    x = hx1 - 1;
+                    continue;
+                }
                 if (interior_row && x >= ix0 && x < ix1) {
                     // Fully covered: blend once, then skip the whole span.
                     for (; x < ix1; ++x) fb.blend(x, y, inst.color, 1.0f);

@@ -288,9 +288,58 @@ static int check_transfer_functions() {
     return bad;
 }
 
+// The software rasteriser skips an inner shadow's hollow middle (where the
+// kernel's coverage is exactly 0). Pixel for pixel, it must draw what the
+// kernel evaluated everywhere draws -- offsets, spreads, blurs, corners,
+// fractional rects.
+static int check_inset_shadow_skip() {
+    namespace k = mayag::kernel;
+    using namespace mayag;
+    int bad = 0, cases = 0;
+    for (const float blur : {0.0f, 1.5f, 6.0f, 20.0f})
+        for (const float spread : {0.0f, 3.0f})
+            for (const float r : {0.0f, 4.5f, 12.0f})
+                for (const Vec2 off : {Vec2{0.0f, 0.0f}, Vec2{3.0f, -7.5f}})
+                    for (const Rect rc : {Rect{10.0f, 12.0f, 200.0f, 120.0f}, Rect{7.3f, 5.6f, 151.4f, 97.9f}, Rect{-30.0f, -20.0f, 300.0f, 200.0f}}) {
+                        ++cases;
+                        DrawList dl;
+                        dl.shadow(rc, Shadow{.offset = off, .blur = blur, .spread = spread, .color = rgba<0x102030c0>, .inset = true}, Corners{r});
+                        backend::Framebuffer got{240, 160}, want{240, 160};
+                        got.clear(rgba<0xf0e0d0ff>);
+                        want.clear(rgba<0xf0e0d0ff>);
+                        backend::Software::render(dl, got);
+                        const Instance& in = dl.instances().front();
+                        const Rect s{in.rect.x, in.rect.y, in.rect.z, in.rect.w};
+                        for (int y = 0; y < 160; ++y)
+                            for (int x = 0; x < 240; ++x) {
+                                const Vec2 p{static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f};
+                                k::Fragment f;
+                                f.local = p - s.center();
+                                f.frag = p;
+                                f.half = s.half();
+                                f.radii = in.radii;
+                                f.axis = in.axis;
+                                f.params = in.params;
+                                f.px = 1.0f;
+                                f.kind = in.kind;
+                                f.flags = in.flags;
+                                const float cov = k::shape_coverage(f);
+                                if (cov > 0.001f) want.blend(x, y, in.color, cov);
+                            }
+                        if (got.to_rgba8() != want.to_rgba8()) {
+                            std::printf("  FAIL  inset shadow skip differs: blur %g spread %g r %g off %g,%g rect %g,%g %gx%g\n", blur, spread, r,
+                                        off.x, off.y, rc.origin.x, rc.origin.y, rc.size.x, rc.size.y);
+                            ++bad;
+                        }
+                    }
+    std::printf("inset shadow: the skipped middle draws what the kernel draws (%d cases): %s\n", cases, bad == 0 ? "ok" : "DIFFERS");
+    return bad;
+}
+
 int main() {
     if (check_metal_mirrors() != 0) return 1;
     if (check_transfer_functions() != 0) return 1;
+    if (check_inset_shadow_skip() != 0) return 1;
     check_gpu_bringup();
     check_capability_types();
     std::printf("mayag backend boundary\n======================\n");

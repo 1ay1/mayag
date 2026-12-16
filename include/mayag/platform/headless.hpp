@@ -87,6 +87,31 @@ class Headless {
         const auto st = backend::Tiled::render(dl, fb_, sampler_, &backend::shared_pool(), clear);
         tiles_total_ += static_cast<std::uint64_t>(st.tiles);
         tiles_reused_ += static_cast<std::uint64_t>(st.tiles_reused);
+        // MAYAG_DRAW_STATS=N: every N frames, what the frame drew per shape
+        // kind -- instances, their pixel area, how many have round corners
+        static const int stats_every = [] { const char* v = std::getenv("MAYAG_DRAW_STATS"); return v ? std::atoi(v) : 0; }();
+        static std::uint64_t stats_seen = 0;
+        if (stats_every > 0 && st.tiles - st.tiles_reused > st.tiles / 2 && ++stats_seen % static_cast<std::uint64_t>(stats_every) == 0) {
+            struct K { long n = 0, round = 0; double area = 0; long big = 0, mid = 0, small = 0; double big_a = 0, mid_a = 0; };
+            K by[32]{};
+            for (const auto& in : dl.instances()) {
+                K& k = by[in.kind & 31u];
+                ++k.n;
+                const double a = static_cast<double>(in.rect.z) * static_cast<double>(in.rect.w);
+                k.area += a;
+                if (a >= 50000) { ++k.big; k.big_a += a; } else if (a >= 2000) { ++k.mid; k.mid_a += a; } else ++k.small;
+                if (in.radii.x > 0 || in.radii.y > 0 || in.radii.z > 0 || in.radii.w > 0) ++k.round;
+            }
+            std::string s;
+            for (int i = 0; i < 32; ++i)
+                if (by[i].n) s += "  kind " + std::to_string(i) + ": " + std::to_string(by[i].n) + " instances, " +
+                                  std::to_string(static_cast<long>(by[i].area)) + " px, " + std::to_string(by[i].round) + " rounded; " +
+                                  std::to_string(by[i].big) + " big (" + std::to_string(static_cast<long>(by[i].big_a)) + " px), " +
+                                  std::to_string(by[i].mid) + " mid (" + std::to_string(static_cast<long>(by[i].mid_a)) + " px), " +
+                                  std::to_string(by[i].small) + " small\n";
+            ::mayag::diag::say("mayag draw stats, frame %llu (%d/%d tiles shaded)\n%s", static_cast<unsigned long long>(frames_presented_),
+                               st.tiles - st.tiles_reused, st.tiles, s.c_str());
+        }
         // MAYAG_VERIFY_DAMAGE=1: every frame drawn into the reused buffer is
         // checked against the same frame drawn from scratch. Any difference
         // is a damage-tracking bug, reported with the frame number.
