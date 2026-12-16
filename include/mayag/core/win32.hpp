@@ -26,6 +26,16 @@
 #    define NOMINMAX 1
 #  endif
 #  include <windows.h>
+// rpcndr.h (every COM header -- d3d11, dwrite -- includes it) has `#define
+// small char` and `#define hyper __int64`: Tier::small became Tier::char and
+// Key::hyper Key::__int64. Include it now, once, with the rpc.h it needs
+// (WIN32_LEAN_AND_MEAN leaves that out) and while the SDK's own IN / OUT /
+// near / far still stand; it is include-guarded, so the COM headers parsed
+// later do not define them again. Both are taken back below.
+#  include <rpc.h>
+#  include <rpcndr.h>
+#  undef small
+#  undef hyper
 #  undef near
 #  undef far
 // ...but the SDK spells them through FAR / NEAR (minwindef.h: `#define FAR
@@ -41,11 +51,4 @@
 #  undef IN
 #  undef OUT
 #  undef OPTIONAL
-// rpcndr.h (every COM header -- d3d11, dwrite -- includes it) has `#define
-// small char` and `#define hyper __int64`: Tier::small became Tier::char and
-// Key::hyper Key::__int64. Include it now, once (it is include-guarded, so
-// the COM headers parsed later do not define them again), and take both back.
-#  include <rpcndr.h>
-#  undef small
-#  undef hyper
 #endif
