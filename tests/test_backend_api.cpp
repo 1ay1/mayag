@@ -336,7 +336,55 @@ static int check_inset_shadow_skip() {
     return bad;
 }
 
+// The bitmap-glyph loop reads the coverage plane itself when the sampler
+// exposes one; that must draw exactly what the per-pixel virtual `sample`
+// draws, for any plane, any uv window, fractional placement and ink.
+namespace {
+struct PlaneSampler final : mayag::backend::CoverageSampler {
+    std::vector<std::uint8_t> px; int w = 0, h = 0; bool expose = true;
+    float sample(std::uint32_t, float u, float v) const override {
+        const float fx = mayag::num::clamp(u * static_cast<float>(w) - 0.5f, 0.0f, static_cast<float>(w - 1));
+        const float fy = mayag::num::clamp(v * static_cast<float>(h) - 0.5f, 0.0f, static_cast<float>(h - 1));
+        const int x0 = static_cast<int>(fx), y0 = static_cast<int>(fy);
+        const int x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
+        const float tx = fx - static_cast<float>(x0), ty = fy - static_cast<float>(y0);
+        const auto at = [&](int x, int y) { return static_cast<float>(px[static_cast<std::size_t>(y) * w + x]) / 255.0f; };
+        return mayag::num::lerp(mayag::num::lerp(at(x0, y0), at(x1, y0), tx), mayag::num::lerp(at(x0, y1), at(x1, y1), tx), ty);
+    }
+    Plane coverage_plane(std::uint32_t) const override { return expose ? Plane{px.data(), w, h} : Plane{}; }
+};
+}  // namespace
+
+static int check_glyph_plane_loop() {
+    using namespace mayag;
+    PlaneSampler s;
+    s.w = 64; s.h = 48;
+    s.px.resize(64 * 48);
+    std::uint32_t seed = 12345;
+    for (std::size_t i = 0; i < s.px.size(); ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        s.px[i] = (seed >> 24) % 3 == 0 ? static_cast<std::uint8_t>(seed >> 16) : 0;   // sparse, like a glyph's quad
+    }
+    int bad = 0, cases = 0;
+    for (const Rect dst : {Rect{10.0f, 12.0f, 9.0f, 17.0f}, Rect{20.3f, 5.6f, 8.7f, 15.2f}, Rect{-3.0f, -2.0f, 30.0f, 20.0f}, Rect{50.5f, 40.5f, 40.0f, 30.0f}})
+        for (const Rect uv : {Rect{0.0f, 0.0f, 1.0f, 1.0f}, Rect{0.1f, 0.2f, 0.3f, 0.4f}, Rect{0.5f, 0.5f, 0.125f, 0.25f}})
+            for (const std::uint32_t ink : {0xffffffffu, 0x336699ffu, 0xc08040a0u, 0x00000040u}) {
+                ++cases;
+                DrawList dl;
+                dl.glyph(dst, uv, rgb8(ink >> 24, (ink >> 16) & 255, (ink >> 8) & 255, ink & 255));
+                backend::Framebuffer a{96, 80}, b{96, 80};
+                a.clear(rgba<0x20304fff>);
+                b.clear(rgba<0x20304fff>);
+                s.expose = true;  backend::Software::render(dl, a, &s);
+                s.expose = false; backend::Software::render(dl, b, &s);
+                if (a.to_rgba8() != b.to_rgba8()) { std::printf("  FAIL  glyph plane loop differs (case %d)\n", cases); ++bad; }
+            }
+    std::printf("glyph loop: the plane read draws what the virtual sample draws (%d cases): %s\n", cases, bad == 0 ? "ok" : "DIFFERS");
+    return bad;
+}
+
 int main() {
+    if (check_glyph_plane_loop() != 0) return 1;
     if (check_metal_mirrors() != 0) return 1;
     if (check_transfer_functions() != 0) return 1;
     if (check_inset_shadow_skip() != 0) return 1;

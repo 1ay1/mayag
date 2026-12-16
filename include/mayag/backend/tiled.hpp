@@ -571,6 +571,11 @@ class AtlasViewSampler final : public CoverageSampler {
         return b.blend(px);
     }
 
+    [[nodiscard]] Plane coverage_plane(std::uint32_t) const override {
+        if (v_.coverage == nullptr || v_.width <= 0 || v_.height <= 0) return {};
+        return Plane{v_.coverage, v_.width, v_.height};
+    }
+
     [[nodiscard]] Vec4 sample_rgba(std::uint32_t, float u, float v) const override {
         if (!v_.has_color || v_.color == nullptr) return Vec4{1, 1, 1, 0};
         Bilinear b{v_, u, v};

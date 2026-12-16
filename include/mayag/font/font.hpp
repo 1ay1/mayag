@@ -3325,6 +3325,12 @@ class StackSampler final : public backend::CoverageSampler {
         return stack_->atlas().sample(u, v);
     }
 
+    [[nodiscard]] Plane coverage_plane(std::uint32_t) const override {
+        const auto& a = stack_->atlas();
+        if (a.pixels().empty()) return {};
+        return Plane{a.pixels().data(), a.width(), a.height()};
+    }
+
     /// Colour-glyph atlas texel, for `color_glyph` instances (emoji). Straight
     /// RGBA; the renderer premultiplies and blends it verbatim.
     [[nodiscard]] Vec4 sample_rgba(std::uint32_t, float u, float v) const override {

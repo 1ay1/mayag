@@ -100,14 +100,6 @@ struct hash<mayag::typo::GlyphKey> {
 
 namespace mayag::typo {
 
-/// b / 255.0f for every byte, to the bit: the atlas sampler reads four
-/// bytes per sampled pixel and a table load beats a divide.
-inline constexpr std::array<float, 256> byte_unit = [] {
-    std::array<float, 256> t{};
-    for (std::size_t i = 0; i < t.size(); ++i) t[i] = static_cast<float>(i) / 255.0f;
-    return t;
-}();
-
 // ════════════════════════════════════════════════════════════════════════
 // Cached glyph
 // ════════════════════════════════════════════════════════════════════════
@@ -478,8 +470,8 @@ class Atlas {
 
         const std::uint8_t* r0 = pixels_.data() + static_cast<std::size_t>(y0) * width_;
         const std::uint8_t* r1 = pixels_.data() + static_cast<std::size_t>(y1) * width_;
-        return num::lerp(num::lerp(byte_unit[r0[x0]], byte_unit[r0[x1]], tx),
-                         num::lerp(byte_unit[r1[x0]], byte_unit[r1[x1]], tx), ty);
+        return num::lerp(num::lerp(num::byte_unit[r0[x0]], num::byte_unit[r0[x1]], tx),
+                         num::lerp(num::byte_unit[r1[x0]], num::byte_unit[r1[x1]], tx), ty);
     }
 
     /// Drop glyphs untouched for `max_age` frames. Called opportunistically;

@@ -12,6 +12,7 @@
 // over the domain the UI layer uses, and each is exact on the special values
 // (0, 1, inf, nan) that a naive Newton iteration gets wrong.
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <concepts>
@@ -21,6 +22,14 @@
 namespace mayag::num {
 
 // ── constants ───────────────────────────────────────────────────────────
+
+/// b / 255.0f for every byte, to the bit: samplers read four texels per
+/// pixel and a table load beats a divide.
+inline constexpr std::array<float, 256> byte_unit = [] {
+    std::array<float, 256> t{};
+    for (unsigned i = 0; i < t.size(); ++i) t[i] = static_cast<float>(i) / 255.0f;
+    return t;
+}();
 
 inline constexpr float pi      = 3.14159265358979323846f;
 inline constexpr float tau     = 6.28318530717958647692f;

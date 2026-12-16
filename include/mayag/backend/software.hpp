@@ -346,6 +346,17 @@ class CoverageSampler {
     /// Coverage of texture `slot` at normalised (u,v).
     [[nodiscard]] virtual float sample(std::uint32_t slot, float u, float v) const = 0;
 
+    /// The R8 coverage plane behind `sample`, when it is a plain byte bitmap
+    /// read with the bilinear filter in `bilinear_coverage`. A sampler that
+    /// returns one lets the glyph loop do that filter itself, hoisting
+    /// everything that is constant along a row; the default (no plane) keeps
+    /// the per-pixel virtual `sample`.
+    struct Plane {
+        const std::uint8_t* px = nullptr;
+        int w = 0, h = 0;
+    };
+    [[nodiscard]] virtual Plane coverage_plane(std::uint32_t /*slot*/) const { return {}; }
+
     /// RGBA of a COLOUR-glyph atlas at normalised (u,v), straight (not
     /// premultiplied). Only `color_glyph` instances call this; the default
     /// returns opaque white so a sampler that has no colour atlas degrades to
@@ -466,6 +477,9 @@ class ImageStore final : public CoverageSampler {
     // ── CoverageSampler ─────────────────────────────────────────────
     [[nodiscard]] float sample(std::uint32_t slot, float u, float v) const override {
         return glyphs_ != nullptr ? glyphs_->sample(slot, u, v) : 0.0f;
+    }
+    [[nodiscard]] Plane coverage_plane(std::uint32_t slot) const override {
+        return glyphs_ != nullptr ? glyphs_->coverage_plane(slot) : Plane{};
     }
     [[nodiscard]] Vec4 sample_rgba(std::uint32_t slot, float u, float v) const override {
         return glyphs_ != nullptr ? glyphs_->sample_rgba(slot, u, v)
@@ -738,11 +752,43 @@ class Software {
             const detail::SrgbFloatTables& lut = srgb_lut();
             const float left = center.x - half.x, top = center.y - half.y;
             const float w2 = half.x * 2.0f, h2 = half.y * 2.0f;
+            // `sample` is a bilinear read of a byte plane. When the sampler
+            // exposes the plane, do the same read here: the row's two source
+            // rows and weight are computed once, an all-empty 2x2 (most of a
+            // glyph's quad) is skipped before any arithmetic, and the rest is
+            // the identical float maths, so the pixels do not change.
+            const CoverageSampler::Plane pl = sampler->coverage_plane(inst.texture_slot);
+            const bool plane = pl.px != nullptr && pl.w > 0 && pl.h > 0;
             for (int y = y0; y < y1; ++y) {
                 const float py = static_cast<float>(y) + 0.5f;
                 const float ny = (py - top) / h2;
                 if (ny < 0.0f || ny > 1.0f) continue;
                 const float v = num::lerp(inst.uv.y, inst.uv.w, num::saturate(ny));
+                if (plane) {
+                    const float fy = num::clamp(v * static_cast<float>(pl.h) - 0.5f, 0.0f,
+                                                static_cast<float>(pl.h - 1));
+                    const int iy0 = static_cast<int>(fy);
+                    const int iy1 = std::min(iy0 + 1, pl.h - 1);
+                    const float ty = fy - static_cast<float>(iy0);
+                    const std::uint8_t* r0 = pl.px + static_cast<std::size_t>(iy0) * pl.w;
+                    const std::uint8_t* r1 = pl.px + static_cast<std::size_t>(iy1) * pl.w;
+                    for (int x = x0; x < x1; ++x) {
+                        const float nx = (static_cast<float>(x) + 0.5f - left) / w2;
+                        if (nx < 0.0f || nx > 1.0f) continue;
+                        const float u = num::lerp(inst.uv.x, inst.uv.z, num::saturate(nx));
+                        const float fx = num::clamp(u * static_cast<float>(pl.w) - 0.5f, 0.0f,
+                                                    static_cast<float>(pl.w - 1));
+                        const int ix0 = static_cast<int>(fx);
+                        const int ix1 = std::min(ix0 + 1, pl.w - 1);
+                        if ((r0[ix0] | r0[ix1] | r1[ix0] | r1[ix1]) == 0) continue;
+                        const float tx = fx - static_cast<float>(ix0);
+                        const float cov = num::lerp(num::lerp(num::byte_unit[r0[ix0]], num::byte_unit[r0[ix1]], tx),
+                                                    num::lerp(num::byte_unit[r1[ix0]], num::byte_unit[r1[ix1]], tx), ty);
+                        if (cov <= 0.001f) continue;
+                        fb.blend_text(x, y, ink, cov, lut);
+                    }
+                    continue;
+                }
                 for (int x = x0; x < x1; ++x) {
                     const float nx = (static_cast<float>(x) + 0.5f - left) / w2;
                     if (nx < 0.0f || nx > 1.0f) continue;
