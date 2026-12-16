@@ -21,7 +21,10 @@
 //     -linecap, -linejoin, -miterlimit, -dasharray, -dashoffset, display /
 //     visibility, presentation attributes and style="" (inherited as CSS),
 //     <style> rules on type / .class / #id selectors
-// Not yet: text, filters, patterns, CSS combinators.
+//     opacity / filters on the element as a whole (feGaussianBlur, feOffset, feFlood,
+//     feBlend, feComposite, feMerge, feColorMatrix, feComponentTransfer, feMorphology,
+//     feDropShadow)
+// Not yet: text, patterns, feTurbulence / lighting / feImage, CSS combinators.
 // Malformed input renders what it can; nothing throws.
 
 #include "../core/geometry.hpp"
@@ -453,20 +456,50 @@ struct Flat {
 
 /// Builds device-space polylines from path commands under a transform,
 /// flattening curves to `tol` device pixels.
+/// A path vertex for markers: where it is and the tangent going in / out, in user space.
+struct Mark {
+    Vec2 pos{}, in{}, out{};
+    bool has_in = false, has_out = false;
+};
+
 class PathBuilder {
   public:
     PathBuilder(Affine xf, float tol) : xf_(xf), tol_(tol) {}
-    void move(Vec2 p) { finish(false); cur_ = start_ = p; out_.polys.push_back({xf_.apply(p)}); open_ = true; }
-    void line(Vec2 p) { ensure(); cur_ = p; out_.polys.back().push_back(xf_.apply(p)); }
+    void move(Vec2 p) {
+        finish(false); cur_ = start_ = p; out_.polys.push_back({xf_.apply(p)}); open_ = true;
+        sub_first_ = marks_.size();
+        marks_.push_back(Mark{p, {}, {}, false, false});
+    }
+    void line(Vec2 p) { ensure(); seg_mark(p - cur_, p - cur_, p); cur_ = p; out_.polys.back().push_back(xf_.apply(p)); }
     void cubic(Vec2 c1, Vec2 c2, Vec2 p) {
         ensure();
+        if (rec_) {
+            Vec2 t0 = c1 - cur_, t1 = p - c2;
+            if (t0 == Vec2{}) t0 = c2 - cur_;
+            if (t0 == Vec2{}) t0 = p - cur_;
+            if (t1 == Vec2{}) t1 = p - c1;
+            if (t1 == Vec2{}) t1 = p - cur_;
+            seg_mark(t0, t1, p);
+        }
         const Vec2 a = xf_.apply(cur_), b = xf_.apply(c1), c = xf_.apply(c2), d = xf_.apply(p);
         const int n = std::clamp(typo::detail::cubic_steps(a, b, c, d, tol_), 1, 256);
         for (int i = 1; i <= n; ++i) out_.polys.back().push_back(typo::detail::cubic_at(a, b, c, d, static_cast<float>(i) / static_cast<float>(n)));
         cur_ = p;
     }
     void quad(Vec2 c, Vec2 p) { cubic(cur_ + (c - cur_) * (2.0f / 3.0f), p + (c - p) * (2.0f / 3.0f), p); }
-    void close() { if (open_) { if (cur_ != start_) line(start_); finish(true); cur_ = start_; } }
+    void close() {
+        if (open_) {
+            if (cur_ != start_) line(start_);
+            // the subpath's last and first vertex are the same point: each sees the other's tangent
+            if (sub_first_ < marks_.size() && marks_.size() > sub_first_ + 1) {
+                Mark& f = marks_[sub_first_];
+                Mark& l = marks_.back();
+                if (l.has_in) { f.in = l.in; f.has_in = true; }
+                if (f.has_out) { l.out = f.out; l.has_out = true; }
+            }
+            finish(true); cur_ = start_;
+        }
+    }
     /// SVG elliptical arc (F.6.5 endpoint -> centre parameterization).
     void arc(float rx, float ry, float rot_deg, bool large, bool sweep, Vec2 p) {
         const Vec2 p0 = cur_;
@@ -496,20 +529,44 @@ class PathBuilder {
         const float step = dt / static_cast<float>(segs);
         const float k = 4.0f / 3.0f * std::tan(step / 4);
         float t = t1;
+        // one vertex for the whole arc, not one per cubic piece
+        Vec2 first_t{}, last_t{};
+        rec_ = false;
         for (int i = 0; i < segs; ++i) {
             const float c1 = std::cos(t), s1 = std::sin(t), c2 = std::cos(t + step), s2 = std::sin(t + step);
             const auto pt = [&](float ex, float ey) { return Vec2{cx + rx * ex * cs - ry * ey * sn, cy + rx * ex * sn + ry * ey * cs}; };
             const Vec2 q1 = pt(c1 - k * s1, s1 + k * c1), q2 = pt(c2 + k * s2, s2 - k * c2);
             const Vec2 end = i == segs - 1 ? p : pt(c2, s2);
+            if (i == 0) first_t = q1 == p0 ? q2 - p0 : q1 - p0;
+            if (i == segs - 1) last_t = end == q2 ? end - q1 : end - q2;
             cubic(q1, q2, end);
             t += step;
+        }
+        rec_ = true;
+        if (first_t == Vec2{}) first_t = p - p0;
+        if (last_t == Vec2{}) last_t = p - p0;
+        if (!marks_.empty()) {
+            // the cubics ran with recording off: add the arc's single vertex
+            marks_.back().out = first_t; marks_.back().has_out = true;
+            marks_.push_back(Mark{p, last_t, {}, true, false});
         }
     }
     [[nodiscard]] Vec2 cur() const { return cur_; }
     Flat take() { finish(false); return std::move(out_); }
+    [[nodiscard]] const std::vector<Mark>& marks() const { return marks_; }
 
   private:
-    void ensure() { if (!open_) { out_.polys.push_back({xf_.apply(cur_)}); start_ = cur_; open_ = true; } }
+    void ensure() {
+        if (!open_) {
+            out_.polys.push_back({xf_.apply(cur_)}); start_ = cur_; open_ = true;
+            sub_first_ = marks_.size();
+            marks_.push_back(Mark{cur_, {}, {}, false, false});
+        }
+    }
+    void seg_mark(Vec2 t0, Vec2 t1, Vec2 p) {
+        if (!marks_.empty()) { marks_.back().out = t0; marks_.back().has_out = true; }
+        marks_.push_back(Mark{p, t1, {}, true, false});
+    }
     void finish(bool closed) {
         if (open_) { out_.closed.push_back(closed); open_ = false; }
     }
@@ -518,6 +575,9 @@ class PathBuilder {
     Flat out_;
     Vec2 cur_{}, start_{};
     bool open_ = false;
+    bool rec_ = true;
+    std::size_t sub_first_ = 0;
+    std::vector<Mark> marks_;
 };
 
 inline void path_data(std::string_view d, PathBuilder& pb) {
@@ -631,6 +691,7 @@ struct Style {
     std::vector<float> dashes;
     float dash_offset = 0;
     Rgba  current{0, 0, 0, 1};
+    std::string marker_start, marker_mid, marker_end;   ///< url(#marker) values, inherited
     bool  visible = true;
     bool  display = true;
 };
@@ -671,6 +732,10 @@ inline void apply_property(Style& s, std::string_view k, std::string_view v, flo
     else if (k == "stroke-linejoin") s.join = v == "round" ? Style::Join::round : v == "bevel" ? Style::Join::bevel : Style::Join::miter;
     else if (k == "stroke-dasharray") { s.dashes = v == "none" ? std::vector<float>{} : numbers(v); }
     else if (k == "stroke-dashoffset") s.dash_offset = length(v, pct_of, 0);
+    else if (k == "marker") s.marker_start = s.marker_mid = s.marker_end = std::string(v);
+    else if (k == "marker-start") s.marker_start = std::string(v);
+    else if (k == "marker-mid") s.marker_mid = std::string(v);
+    else if (k == "marker-end") s.marker_end = std::string(v);
     else if (k == "visibility") s.visible = v == "visible";
     else if (k == "display") s.display = v != "none";
 }
@@ -700,12 +765,23 @@ inline void apply_style(Style& s, const Element& e, float pct_of) {
     float o = 1;
     Style tmp;
     if (const auto* a = e.attr("opacity")) { apply_property(tmp, "opacity", *a, 0); o = tmp.opacity; }
-    if (const auto* st = e.attr("style")) {
-        const auto at = st->find("opacity:");
-        if (at != std::string::npos && (at == 0 || (*st)[at - 1] == ';' || (*st)[at - 1] == ' ')) {
-            Style t2;
-            apply_property(t2, "opacity", std::string_view(*st).substr(at + 8, st->find(';', at) - at - 8), 0);
-            o *= t2.opacity;
+    if (const auto* st = e.attr("style")) {   // the last `opacity` declaration wins (not fill-opacity)
+        std::string_view all = *st;
+        while (!all.empty()) {
+            const auto semi = all.find(';');
+            const auto decl = all.substr(0, semi);
+            if (const auto colon = decl.find(':'); colon != std::string_view::npos) {
+                std::string_view k = decl.substr(0, colon);
+                while (!k.empty() && std::isspace(static_cast<unsigned char>(k.front()))) k.remove_prefix(1);
+                while (!k.empty() && std::isspace(static_cast<unsigned char>(k.back()))) k.remove_suffix(1);
+                if (k == "opacity") {
+                    Style t2;
+                    apply_property(t2, "opacity", decl.substr(colon + 1), 0);
+                    o = t2.opacity;
+                }
+            }
+            if (semi == std::string_view::npos) break;
+            all.remove_prefix(semi + 1);
         }
     }
     return o;
@@ -920,6 +996,437 @@ struct Canvas {
     }
 };
 
+
+// ── filters ─────────────────────────────────────────────────────────────────
+/// A property as CSS would resolve it on this element: the last style="" declaration,
+/// else the presentation attribute; empty if neither names it.
+[[nodiscard]] inline std::string css_prop(const Element& e, std::string_view key) {
+    std::string out;
+    if (const auto* a = e.attr(key)) out = *a;
+    if (const auto* st = e.attr("style")) {
+        std::string_view all = *st;
+        while (!all.empty()) {
+            const auto semi = all.find(';');
+            const auto decl = all.substr(0, semi);
+            if (const auto colon = decl.find(':'); colon != std::string_view::npos) {
+                std::string_view k = decl.substr(0, colon), v = decl.substr(colon + 1);
+                while (!k.empty() && std::isspace(static_cast<unsigned char>(k.front()))) k.remove_prefix(1);
+                while (!k.empty() && std::isspace(static_cast<unsigned char>(k.back()))) k.remove_suffix(1);
+                while (!v.empty() && std::isspace(static_cast<unsigned char>(v.front()))) v.remove_prefix(1);
+                while (!v.empty() && std::isspace(static_cast<unsigned char>(v.back()))) v.remove_suffix(1);
+                if (k == key) out = std::string(v);
+            }
+            if (semi == std::string_view::npos) break;
+            all.remove_prefix(semi + 1);
+        }
+    }
+    return out;
+}
+
+/// An RGBA float image, premultiplied, in sRGB or linear light.
+struct FImage {
+    std::vector<float> px;
+    bool lin = false;
+};
+
+[[nodiscard]] inline float srgb_to_lin(float c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); }
+[[nodiscard]] inline float lin_to_srgb(float c) { return c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f; }
+
+inline void filter_space(FImage& im, bool lin) {
+    if (im.lin == lin) return;
+    for (std::size_t i = 0; i + 3 < im.px.size(); i += 4) {
+        const float a = im.px[i + 3];
+        if (a <= 0) continue;
+        for (int k = 0; k < 3; ++k) {
+            const float c = std::clamp(im.px[i + k] / a, 0.0f, 1.0f);
+            im.px[i + k] = (lin ? srgb_to_lin(c) : lin_to_srgb(c)) * a;
+        }
+    }
+    im.lin = lin;
+}
+
+/// out[i] = mean of in[i+lo .. i+hi] (zero outside), four channels, one line.
+inline void box_line(const std::vector<float>& in, std::vector<float>& out, std::vector<float>& pre, int n, int lo, int hi) {
+    pre.assign(static_cast<std::size_t>(n + 1) * 4, 0.0f);
+    for (int i = 0; i < n; ++i)
+        for (int c = 0; c < 4; ++c) pre[static_cast<std::size_t>(i + 1) * 4 + c] = pre[static_cast<std::size_t>(i) * 4 + c] + in[static_cast<std::size_t>(i) * 4 + c];
+    const float inv = 1.0f / static_cast<float>(hi - lo + 1);
+    for (int i = 0; i < n; ++i) {
+        const int a = std::clamp(i + lo, 0, n), b = std::clamp(i + hi + 1, 0, n);
+        for (int c = 0; c < 4; ++c) out[static_cast<std::size_t>(i) * 4 + c] = (pre[static_cast<std::size_t>(b) * 4 + c] - pre[static_cast<std::size_t>(a) * 4 + c]) * inv;
+    }
+}
+
+/// Gaussian blur along one axis: a true kernel for small sigma, the spec's three box
+/// blurs (which approximate it to within a fraction of a level) for large.
+inline void blur_axis(std::vector<float>& px, int w, int h, bool horizontal, float sigma) {
+    if (!(sigma > 0.0f)) return;
+    const int n = horizontal ? w : h, lines = horizontal ? h : w;
+    std::vector<float> line(static_cast<std::size_t>(n) * 4), tmp(line.size()), pre;
+    std::vector<float> kernel;
+    int radius = 0;
+    int d = 0;
+    if (sigma < 2.0f) {
+        radius = static_cast<int>(std::ceil(sigma * 3.0f));
+        float sum = 0;
+        for (int i = -radius; i <= radius; ++i) { kernel.push_back(std::exp(-static_cast<float>(i * i) / (2 * sigma * sigma))); sum += kernel.back(); }
+        for (auto& k : kernel) k /= sum;
+    } else {
+        d = static_cast<int>(std::floor(sigma * 3.0f * std::sqrt(2.0f * 3.14159265f) / 4.0f + 0.5f));
+    }
+    for (int l = 0; l < lines; ++l) {
+        for (int i = 0; i < n; ++i) {
+            const std::size_t at = horizontal ? (static_cast<std::size_t>(l) * w + i) * 4 : (static_cast<std::size_t>(i) * w + l) * 4;
+            for (int c = 0; c < 4; ++c) line[static_cast<std::size_t>(i) * 4 + c] = px[at + c];
+        }
+        if (d == 0) {
+            for (int i = 0; i < n; ++i)
+                for (int c = 0; c < 4; ++c) {
+                    float acc = 0;
+                    for (int k = -radius; k <= radius; ++k) {
+                        const int j = i + k;
+                        if (j >= 0 && j < n) acc += line[static_cast<std::size_t>(j) * 4 + c] * kernel[static_cast<std::size_t>(k + radius)];
+                    }
+                    tmp[static_cast<std::size_t>(i) * 4 + c] = acc;
+                }
+            line.swap(tmp);
+        } else if (d % 2) {
+            for (int pass = 0; pass < 3; ++pass) { box_line(line, tmp, pre, n, -d / 2, d / 2); line.swap(tmp); }
+        } else {
+            box_line(line, tmp, pre, n, -d / 2, d / 2 - 1); line.swap(tmp);
+            box_line(line, tmp, pre, n, -d / 2 + 1, d / 2); line.swap(tmp);
+            box_line(line, tmp, pre, n, -d / 2, d / 2); line.swap(tmp);
+        }
+        for (int i = 0; i < n; ++i) {
+            const std::size_t at = horizontal ? (static_cast<std::size_t>(l) * w + i) * 4 : (static_cast<std::size_t>(i) * w + l) * 4;
+            for (int c = 0; c < 4; ++c) px[at + c] = line[static_cast<std::size_t>(i) * 4 + c];
+        }
+    }
+}
+
+/// Run `f`'s primitives over `layer` (the element drawn on its own, premultiplied sRGB) in place.
+/// Geometry is handled in device space: user-space lengths scale by the transform's axis scales.
+inline void apply_filter(const Element& f, std::vector<float>& layer, int W, int H, const Affine& xf, float vw, float vh) {
+    const std::size_t N = static_cast<std::size_t>(W) * H;
+    // device bbox of what was drawn (stands in for the geometry's bounding box)
+    int bx0 = W, by0 = H, bx1 = -1, by1 = -1;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x)
+            if (layer[(static_cast<std::size_t>(y) * W + x) * 4 + 3] > 0.002f) { bx0 = std::min(bx0, x); bx1 = std::max(bx1, x); by0 = std::min(by0, y); by1 = std::max(by1, y); }
+    const bool has_box = bx1 >= 0;
+    const float bbx = has_box ? static_cast<float>(bx0) : 0, bby = has_box ? static_cast<float>(by0) : 0;
+    const float bbw = has_box ? static_cast<float>(bx1 + 1 - bx0) : 0, bbh = has_box ? static_cast<float>(by1 + 1 - by0) : 0;
+    const float sx = std::hypot(xf.a, xf.b), sy = std::hypot(xf.c, xf.d);
+
+    struct Rect { float x0, y0, x1, y1; };
+    const auto frac = [](const std::string* v, float dflt) -> float {
+        if (!v) return dflt;
+        Scanner sc{*v};
+        const auto n = sc.number();
+        if (!n) return dflt;
+        return v->find('%') != std::string::npos ? *n / 100.0f : *n;
+    };
+    const bool f_obb = !(f.attr("filterUnits") && *f.attr("filterUnits") == "userSpaceOnUse");
+    const bool p_obb = f.attr("primitiveUnits") && *f.attr("primitiveUnits") == "objectBoundingBox";
+    const auto user_rect = [&](float x, float y, float w, float h) {
+        const Vec2 a = xf.apply({x, y}), b = xf.apply({x + w, y}), c = xf.apply({x, y + h}), d = xf.apply({x + w, y + h});
+        return Rect{std::min({a.x, b.x, c.x, d.x}), std::min({a.y, b.y, c.y, d.y}), std::max({a.x, b.x, c.x, d.x}), std::max({a.y, b.y, c.y, d.y})};
+    };
+    Rect region;
+    if (f_obb) {
+        const float fx = frac(f.attr("x"), -0.1f), fy = frac(f.attr("y"), -0.1f), fw = frac(f.attr("width"), 1.2f), fh = frac(f.attr("height"), 1.2f);
+        region = {bbx + fx * bbw, bby + fy * bbh, bbx + (fx + fw) * bbw, bby + (fy + fh) * bbh};
+    } else {
+        const auto lenv = [&](const char* k, float pct, float dflt) { const auto* v = f.attr(k); return v ? length(*v, pct, dflt) : dflt; };
+        region = user_rect(lenv("x", vw, -0.1f * vw), lenv("y", vh, -0.1f * vh), lenv("width", vw, 1.2f * vw), lenv("height", vh, 1.2f * vh));
+    }
+    region = {std::max(region.x0, 0.0f), std::max(region.y0, 0.0f), std::min(region.x1, static_cast<float>(W)), std::min(region.y1, static_cast<float>(H))};
+    const auto clip_to = [&](FImage& im, const Rect& r) {
+        const int x0 = std::clamp(static_cast<int>(std::lround(r.x0)), 0, W), x1 = std::clamp(static_cast<int>(std::lround(r.x1)), 0, W);
+        const int y0 = std::clamp(static_cast<int>(std::lround(r.y0)), 0, H), y1 = std::clamp(static_cast<int>(std::lround(r.y1)), 0, H);
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x)
+                if (x < x0 || x >= x1 || y < y0 || y >= y1)
+                    for (int c = 0; c < 4; ++c) im.px[(static_cast<std::size_t>(y) * W + x) * 4 + c] = 0;
+    };
+
+    FImage source;
+    source.px = layer;
+    std::map<std::string, FImage, std::less<>> results;
+    FImage last = source;
+    bool have_last = false;
+    const std::string f_space = css_prop(f, "color-interpolation-filters");
+
+    const auto fetch = [&](const std::string* name) -> FImage {
+        if (name) {
+            if (*name == "SourceGraphic") return source;
+            if (*name == "SourceAlpha") {
+                FImage a = source;
+                for (std::size_t i = 0; i < N; ++i) { a.px[i * 4] = a.px[i * 4 + 1] = a.px[i * 4 + 2] = 0; }
+                return a;
+            }
+            if (*name == "BackgroundImage" || *name == "BackgroundAlpha" || *name == "FillPaint" || *name == "StrokePaint") {
+                FImage e; e.px.assign(N * 4, 0.0f); return e;
+            }
+            if (const auto it = results.find(*name); it != results.end()) return it->second;
+        }
+        return have_last ? last : source;
+    };
+    const auto blank = [&](bool lin) { FImage e; e.px.assign(N * 4, 0.0f); e.lin = lin; return e; };
+
+    for (const auto& kp : f.kids) {
+        const Element& p = *kp;
+        if (p.name.compare(0, 2, "fe") != 0) continue;
+        std::string sp = css_prop(p, "color-interpolation-filters");
+        if (sp.empty() || sp == "auto") sp = f_space;
+        const bool lin = sp != "sRGB";
+        FImage in1 = fetch(p.attr("in"));
+        FImage in2 = fetch(p.attr("in2"));
+        const auto want = [&](FImage& im) { filter_space(im, lin); };
+        // number lists, in device units
+        const auto nums = [&](const char* k) { const auto* v = p.attr(k); return v ? numbers(*v) : std::vector<float>{}; };
+        const auto numd = [&](const char* k, float dflt) { const auto* v = p.attr(k); if (!v) return dflt; Scanner sc{*v}; const auto n = sc.number(); return n ? *n : dflt; };
+        const auto dev_x = [&](float v) { return p_obb ? v * bbw : v * sx; };
+        const auto dev_y = [&](float v) { return p_obb ? v * bbh : v * sy; };
+        FImage out;
+        const std::string& n = p.name;
+        if (n == "feGaussianBlur" || n == "feDropShadow") {
+            want(in1);
+            auto sd = nums("stdDeviation");
+            if (sd.empty()) sd = {n == "feDropShadow" ? 2.0f : 0.0f};
+            const float bx = dev_x(std::max(0.0f, sd[0])), by = dev_y(std::max(0.0f, sd.size() > 1 ? sd[1] : sd[0]));
+            FImage src = in1;
+            if (n == "feDropShadow") for (std::size_t i = 0; i < N; ++i) src.px[i * 4] = src.px[i * 4 + 1] = src.px[i * 4 + 2] = 0;
+            if (bx > 0 || by > 0) { blur_axis(src.px, W, H, true, bx); blur_axis(src.px, W, H, false, by); }
+            else if (n == "feGaussianBlur") src = blank(lin);   // 0,0 disables the effect
+            if (n == "feGaussianBlur") out = std::move(src);
+            else {
+                const float ox = p_obb ? numd("dx", 2) * bbw : numd("dx", 2) * sx, oy = p_obb ? numd("dy", 2) * bbh : numd("dy", 2) * sy;
+                Rgba fc{0, 0, 0, 1};
+                const std::string fcs = css_prop(p, "flood-color");
+                if (!fcs.empty()) if (auto c = colour(fcs, Rgba{0, 0, 0, 1})) fc = *c;
+                const std::string fos = css_prop(p, "flood-opacity");
+                float fo = 1;
+                if (!fos.empty()) { Scanner sc{fos}; if (auto v = sc.number()) fo = std::clamp(*v, 0.0f, 1.0f); }
+                fo *= fc.a;
+                const float r = lin ? srgb_to_lin(fc.r) : fc.r, g = lin ? srgb_to_lin(fc.g) : fc.g, b = lin ? srgb_to_lin(fc.b) : fc.b;
+                out = blank(lin);
+                for (int y = 0; y < H; ++y)
+                    for (int x = 0; x < W; ++x) {
+                        // shadow alpha sampled bilinearly at (x-ox, y-oy)
+                        const float fx = static_cast<float>(x) - ox, fy = static_cast<float>(y) - oy;
+                        const int x0 = static_cast<int>(std::floor(fx)), y0 = static_cast<int>(std::floor(fy));
+                        const float tx = fx - static_cast<float>(x0), ty = fy - static_cast<float>(y0);
+                        const auto at = [&](int xx, int yy) { return xx < 0 || yy < 0 || xx >= W || yy >= H ? 0.0f : src.px[(static_cast<std::size_t>(yy) * W + xx) * 4 + 3]; };
+                        const float a = (at(x0, y0) * (1 - tx) + at(x0 + 1, y0) * tx) * (1 - ty) + (at(x0, y0 + 1) * (1 - tx) + at(x0 + 1, y0 + 1) * tx) * ty;
+                        const float sa = a * fo;
+                        float* o = &out.px[(static_cast<std::size_t>(y) * W + x) * 4];
+                        const float* s = &in1.px[(static_cast<std::size_t>(y) * W + x) * 4];
+                        const float k = 1 - s[3];
+                        o[0] = s[0] + r * sa * k; o[1] = s[1] + g * sa * k; o[2] = s[2] + b * sa * k; o[3] = s[3] + sa * k;
+                    }
+            }
+        } else if (n == "feOffset") {
+            want(in1);
+            const float ox = p_obb ? numd("dx", 0) * bbw : numd("dx", 0) * sx, oy = p_obb ? numd("dy", 0) * bbh : numd("dy", 0) * sy;
+            // (dx,dy) is a user-space vector: rotate it with the transform
+            Vec2 v{ox, oy};
+            if (!p_obb) v = xf.apply_vector({numd("dx", 0), numd("dy", 0)});
+            out = blank(lin);
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    const float fx = static_cast<float>(x) - v.x, fy = static_cast<float>(y) - v.y;
+                    const int x0 = static_cast<int>(std::floor(fx)), y0 = static_cast<int>(std::floor(fy));
+                    const float tx = fx - static_cast<float>(x0), ty = fy - static_cast<float>(y0);
+                    for (int c = 0; c < 4; ++c) {
+                        const auto at = [&](int xx, int yy) { return xx < 0 || yy < 0 || xx >= W || yy >= H ? 0.0f : in1.px[(static_cast<std::size_t>(yy) * W + xx) * 4 + c]; };
+                        out.px[(static_cast<std::size_t>(y) * W + x) * 4 + c] = (at(x0, y0) * (1 - tx) + at(x0 + 1, y0) * tx) * (1 - ty) + (at(x0, y0 + 1) * (1 - tx) + at(x0 + 1, y0 + 1) * tx) * ty;
+                    }
+                }
+        } else if (n == "feFlood") {
+            Rgba fc{0, 0, 0, 1};
+            const std::string fcs = css_prop(p, "flood-color");
+            if (!fcs.empty()) if (auto c = colour(fcs, Rgba{0, 0, 0, 1})) fc = *c;
+            const std::string fos = css_prop(p, "flood-opacity");
+            float fo = 1;
+            if (!fos.empty()) { Scanner sc{fos}; if (auto v = sc.number()) fo = std::clamp(*v, 0.0f, 1.0f); }
+            const float a = fo * fc.a;
+            const float r = lin ? srgb_to_lin(fc.r) : fc.r, g = lin ? srgb_to_lin(fc.g) : fc.g, b = lin ? srgb_to_lin(fc.b) : fc.b;
+            out = blank(lin);
+            for (std::size_t i = 0; i < N; ++i) { out.px[i * 4] = r * a; out.px[i * 4 + 1] = g * a; out.px[i * 4 + 2] = b * a; out.px[i * 4 + 3] = a; }
+        } else if (n == "feMerge") {
+            out = blank(lin);
+            for (const auto& mk : p.kids) {
+                if (mk->name != "feMergeNode") continue;
+                FImage m = fetch(mk->attr("in"));
+                want(m);
+                for (std::size_t i = 0; i < N; ++i) {
+                    const float k = 1 - m.px[i * 4 + 3];
+                    for (int c = 0; c < 4; ++c) out.px[i * 4 + c] = m.px[i * 4 + c] + out.px[i * 4 + c] * k;
+                }
+            }
+        } else if (n == "feBlend") {
+            want(in1); want(in2);
+            const std::string* mode = p.attr("mode");
+            const std::string m = mode ? *mode : "normal";
+            out = blank(lin);
+            for (std::size_t i = 0; i < N; ++i) {
+                const float* a = &in1.px[i * 4];   // top
+                const float* b = &in2.px[i * 4];   // bottom
+                for (int c = 0; c < 3; ++c) {
+                    const float ca = a[c], cb = b[c], qa = a[3], qb = b[3];
+                    float r;
+                    if (m == "multiply") r = (1 - qa) * cb + (1 - qb) * ca + ca * cb;
+                    else if (m == "screen") r = cb + ca - ca * cb;
+                    else if (m == "darken") r = std::min((1 - qa) * cb + ca, (1 - qb) * ca + cb);
+                    else if (m == "lighten") r = std::max((1 - qa) * cb + ca, (1 - qb) * ca + cb);
+                    else r = (1 - qa) * cb + ca;
+                    out.px[i * 4 + c] = r;
+                }
+                out.px[i * 4 + 3] = 1 - (1 - a[3]) * (1 - b[3]);
+            }
+        } else if (n == "feComposite") {
+            want(in1); want(in2);
+            const std::string* opv = p.attr("operator");
+            const std::string op = opv ? *opv : "over";
+            const float k1 = numd("k1", 0), k2 = numd("k2", 0), k3 = numd("k3", 0), k4 = numd("k4", 0);
+            out = blank(lin);
+            for (std::size_t i = 0; i < N; ++i) {
+                const float* a = &in1.px[i * 4];
+                const float* b = &in2.px[i * 4];
+                float* o = &out.px[i * 4];
+                for (int c = 0; c < 4; ++c) {
+                    const float qa = a[3], qb = b[3];
+                    if (op == "in") o[c] = a[c] * qb;
+                    else if (op == "out") o[c] = a[c] * (1 - qb);
+                    else if (op == "atop") o[c] = a[c] * qb + b[c] * (1 - qa);
+                    else if (op == "xor") o[c] = a[c] * (1 - qb) + b[c] * (1 - qa);
+                    else if (op == "arithmetic") o[c] = std::clamp(k1 * a[c] * b[c] + k2 * a[c] + k3 * b[c] + k4, 0.0f, 1.0f);
+                    else o[c] = a[c] + b[c] * (1 - qa);
+                }
+                for (int c = 0; c < 3; ++c) o[c] = std::min(o[c], o[3]);
+            }
+        } else if (n == "feColorMatrix") {
+            want(in1);
+            const std::string* tv = p.attr("type");
+            const std::string type = tv ? *tv : "matrix";
+            auto vals = nums("values");
+            std::array<float, 20> m{1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0};
+            if (type == "matrix" && vals.size() == 20) std::copy(vals.begin(), vals.end(), m.begin());
+            else if (type == "saturate") {
+                const float s = vals.empty() ? 1.0f : vals[0];
+                m = {0.213f + 0.787f * s, 0.715f - 0.715f * s, 0.072f - 0.072f * s, 0, 0,
+                     0.213f - 0.213f * s, 0.715f + 0.285f * s, 0.072f - 0.072f * s, 0, 0,
+                     0.213f - 0.213f * s, 0.715f - 0.715f * s, 0.072f + 0.928f * s, 0, 0, 0, 0, 0, 1, 0};
+            } else if (type == "hueRotate") {
+                const float ang = (vals.empty() ? 0.0f : vals[0]) * 3.14159265f / 180.0f, c = std::cos(ang), sn = std::sin(ang);
+                m = {0.213f + c * 0.787f - sn * 0.213f, 0.715f - c * 0.715f - sn * 0.715f, 0.072f - c * 0.072f + sn * 0.928f, 0, 0,
+                     0.213f - c * 0.213f + sn * 0.143f, 0.715f + c * 0.285f + sn * 0.140f, 0.072f - c * 0.072f - sn * 0.283f, 0, 0,
+                     0.213f - c * 0.213f - sn * 0.787f, 0.715f - c * 0.715f + sn * 0.715f, 0.072f + c * 0.928f + sn * 0.072f, 0, 0, 0, 0, 0, 1, 0};
+            } else if (type == "luminanceToAlpha") {
+                m = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.2125f, 0.7154f, 0.0721f, 0, 0};
+            }
+            out = blank(lin);
+            for (std::size_t i = 0; i < N; ++i) {
+                const float a = in1.px[i * 4 + 3];
+                const float rgba[4] = {a > 0 ? in1.px[i * 4] / a : 0, a > 0 ? in1.px[i * 4 + 1] / a : 0, a > 0 ? in1.px[i * 4 + 2] / a : 0, a};
+                float r[4];
+                for (int c = 0; c < 4; ++c)
+                    r[c] = std::clamp(m[c * 5] * rgba[0] + m[c * 5 + 1] * rgba[1] + m[c * 5 + 2] * rgba[2] + m[c * 5 + 3] * rgba[3] + m[c * 5 + 4], 0.0f, 1.0f);
+                out.px[i * 4] = r[0] * r[3]; out.px[i * 4 + 1] = r[1] * r[3]; out.px[i * 4 + 2] = r[2] * r[3]; out.px[i * 4 + 3] = r[3];
+            }
+        } else if (n == "feComponentTransfer") {
+            want(in1);
+            out = blank(lin);
+            const Element* fn[4] = {nullptr, nullptr, nullptr, nullptr};
+            for (const auto& k : p.kids) {
+                if (k->name == "feFuncR") fn[0] = k.get();
+                else if (k->name == "feFuncG") fn[1] = k.get();
+                else if (k->name == "feFuncB") fn[2] = k.get();
+                else if (k->name == "feFuncA") fn[3] = k.get();
+            }
+            const auto transfer = [](const Element* e, float v) {
+                if (!e) return v;
+                const std::string* t = e->attr("type");
+                if (!t) return v;
+                const auto num = [&](const char* k, float d) { const auto* a = e->attr(k); if (!a) return d; Scanner sc{*a}; const auto q = sc.number(); return q ? *q : d; };
+                if (*t == "linear") return num("slope", 1) * v + num("intercept", 0);
+                if (*t == "gamma") return num("amplitude", 1) * std::pow(v, num("exponent", 1)) + num("offset", 0);
+                const auto* tv = e->attr("tableValues");
+                const auto tab = tv ? numbers(*tv) : std::vector<float>{};
+                if (tab.empty()) return v;
+                const std::size_t nn = tab.size();
+                if (*t == "table") {
+                    if (nn == 1) return tab[0];
+                    const float pos = v * static_cast<float>(nn - 1);
+                    const std::size_t k = std::min(static_cast<std::size_t>(pos), nn - 2);
+                    return tab[k] + (pos - static_cast<float>(k)) * (tab[k + 1] - tab[k]);
+                }
+                if (*t == "discrete") return tab[std::min(static_cast<std::size_t>(v * static_cast<float>(nn)), nn - 1)];
+                return v;
+            };
+            for (std::size_t i = 0; i < N; ++i) {
+                const float a = in1.px[i * 4 + 3];
+                float c[4] = {a > 0 ? in1.px[i * 4] / a : 0, a > 0 ? in1.px[i * 4 + 1] / a : 0, a > 0 ? in1.px[i * 4 + 2] / a : 0, a};
+                for (int k = 0; k < 4; ++k) c[k] = std::clamp(transfer(fn[k], c[k]), 0.0f, 1.0f);
+                out.px[i * 4] = c[0] * c[3]; out.px[i * 4 + 1] = c[1] * c[3]; out.px[i * 4 + 2] = c[2] * c[3]; out.px[i * 4 + 3] = c[3];
+            }
+        } else if (n == "feMorphology") {
+            want(in1);
+            const auto rv = nums("radius");
+            const std::string* ov = p.attr("operator");
+            const bool dilate = ov && *ov == "dilate";
+            const int rx = static_cast<int>(std::lround(dev_x(rv.empty() ? 0.0f : std::max(0.0f, rv[0])))), ry = static_cast<int>(std::lround(dev_y(rv.empty() ? 0.0f : std::max(0.0f, rv.size() > 1 ? rv[1] : rv[0]))));
+            FImage a = in1;
+            for (int pass = 0; pass < 2; ++pass) {
+                const int r = pass == 0 ? rx : ry;
+                FImage b = a;
+                for (int y = 0; y < H; ++y)
+                    for (int x = 0; x < W; ++x)
+                        for (int c = 0; c < 4; ++c) {
+                            float v = dilate ? 0.0f : 1.0f;
+                            for (int k = -r; k <= r; ++k) {
+                                const int xx = pass == 0 ? x + k : x, yy = pass == 0 ? y : y + k;
+                                const float q = xx < 0 || yy < 0 || xx >= W || yy >= H ? 0.0f : a.px[(static_cast<std::size_t>(yy) * W + xx) * 4 + c];
+                                v = dilate ? std::max(v, q) : std::min(v, q);
+                            }
+                            b.px[(static_cast<std::size_t>(y) * W + x) * 4 + c] = v;
+                        }
+                a = std::move(b);
+            }
+            out = std::move(a);
+        } else {
+            out = in1;   // not implemented (feTurbulence, lighting, feImage ...): pass the input through
+        }
+        // the primitive subregion
+        if (p.attr("x") || p.attr("y") || p.attr("width") || p.attr("height")) {
+            Rect r = region;
+            if (p_obb) {
+                if (p.attr("x")) r.x0 = bbx + frac(p.attr("x"), 0) * bbw;
+                if (p.attr("y")) r.y0 = bby + frac(p.attr("y"), 0) * bbh;
+                if (p.attr("width")) r.x1 = (p.attr("x") ? r.x0 : region.x0) + frac(p.attr("width"), 0) * bbw;
+                if (p.attr("height")) r.y1 = (p.attr("y") ? r.y0 : region.y0) + frac(p.attr("height"), 0) * bbh;
+            } else {
+                const auto* ax = p.attr("x"); const auto* ay = p.attr("y"); const auto* aw = p.attr("width"); const auto* ah = p.attr("height");
+                const Rect u = user_rect(ax ? length(*ax, vw, 0) : 0, ay ? length(*ay, vh, 0) : 0, aw ? length(*aw, vw, 0) : 0, ah ? length(*ah, vh, 0) : 0);
+                if (ax) r.x0 = u.x0;
+                if (ay) r.y0 = u.y0;
+                if (aw) r.x1 = (ax ? u.x0 : region.x0) + (u.x1 - u.x0);
+                if (ah) r.y1 = (ay ? u.y0 : region.y0) + (u.y1 - u.y0);
+            }
+            clip_to(out, Rect{std::max(r.x0, region.x0), std::max(r.y0, region.y0), std::min(r.x1, region.x1), std::min(r.y1, region.y1)});
+        } else {
+            clip_to(out, region);
+        }
+        if (const auto* rn = p.attr("result")) results[*rn] = out;
+        last = out;
+        have_last = true;
+    }
+    if (!have_last) { std::fill(layer.begin(), layer.end(), 0.0f); return; }
+    filter_space(last, false);
+    layer = std::move(last.px);
+}
+
 class Renderer {
   public:
     Renderer(const Element& root, Canvas& cv, float tol) : root_(root), cv_(cv), tol_(tol) { index(root_); }
@@ -936,6 +1443,8 @@ class Renderer {
     Canvas& cv_;
     float tol_;
     std::map<std::string, const Element*, std::less<>> ids_;
+    std::vector<const Element*> markers_;   ///< markers being drawn now
+    const Element* isolated_ = nullptr;   ///< the element being drawn on its own layer (opacity / filter)
     std::vector<const Element*> masks_;   ///< the masks being drawn right now (a self-reference must not recurse)
 
     void index(const Element& e) {
@@ -1047,7 +1556,7 @@ class Renderer {
             PathBuilder pb(cx, tol_);
             if (!build_shape(c, pb, vw, vh)) continue;
             const Flat flat = pb.take();
-            typo::Rasterizer ras(cv_.w, cv_.h);
+            typo::Rasterizer ras(cv_.w, cv_.h, true);
             for (const auto& p : flat.polys)
                 if (p.size() >= 2)
                     for (std::size_t i = 0; i < p.size(); ++i) ras.add_edge(p[i], p[(i + 1) % p.size()]);
@@ -1068,6 +1577,7 @@ class Renderer {
         Canvas layer(cv_.w, cv_.h);
         Renderer sub(root_, layer, tol_);
         sub.masks_ = masks_;
+        sub.markers_ = markers_;
         sub.masks_.push_back(&mk);
         sub.children(mk, xf, Style{}, vw, vh, depth + 1);
         std::vector<float> m(static_cast<std::size_t>(cv_.w) * static_cast<std::size_t>(cv_.h));
@@ -1085,11 +1595,36 @@ class Renderer {
             n == "mask" || n == "pattern" || n == "style" || n == "title" || n == "desc" || n == "metadata" ||
             n == "marker" || n == "filter" || n == "text")
             return;
+        const bool inside_layer = isolated_ == &e;   // we are the layer pass of this very element
+        if (inside_layer) isolated_ = nullptr;
+        const Affine xf0 = xf;
+        const Style st0 = st;
         if (const auto* t = e.attr("transform")) xf = xf * transform_attr(*t);
         const float diag = std::sqrt((vw * vw + vh * vh) / 2);
         apply_style(st, e, diag);
         if (!st.display) return;
-        st.opacity *= own_opacity(e);
+        const float op = inside_layer ? 1.0f : own_opacity(e);
+        // opacity and filters act on the element as a whole: draw it alone, then composite
+        const std::string fval = inside_layer ? std::string() : css_prop(e, "filter");
+        const Element* flt = fval.empty() ? nullptr : ref_element(&fval, "filter");
+        const bool container = n == "g" || n == "svg" || n == "use" || n == "a" || n == "switch";
+        const bool both = !container && st.fill.kind != Paint::Kind::none && st.stroke.kind != Paint::Kind::none && st.stroke_width > 0;
+        if (flt || (op < 0.999f && (container || both))) {
+            Canvas layer(cv_.w, cv_.h);
+            Renderer sub(root_, layer, tol_);
+            sub.masks_ = masks_;
+        sub.markers_ = markers_;
+            sub.isolated_ = &e;
+            sub.node_inner(e, xf0, st0, vw, vh, depth);
+            if (flt) apply_filter(*flt, layer.px, layer.w, layer.h, xf, vw, vh);
+            for (int y = 0; y < layer.h; ++y)
+                for (int x = 0; x < layer.w; ++x) {
+                    const float* q = &layer.px[(static_cast<std::size_t>(y) * layer.w + x) * 4];
+                    if (q[3] > 0) cv_.over(x, y, q[0] * op, q[1] * op, q[2] * op, q[3] * op);
+                }
+            return;
+        }
+        st.opacity *= op;
         if (n == "g" || n == "a" || n == "switch") { children(e, xf, st, vw, vh, depth); return; }
         if (n == "svg") {   // nested viewport
             const float x = len(e, "x", vw), y = len(e, "y", vh);
@@ -1141,6 +1676,7 @@ class Renderer {
         if (!build_shape(e, pb, vw, vh)) return;
         Flat flat = pb.take();
         if (flat.polys.empty()) return;
+        const bool markable = n == "path" || n == "line" || n == "polyline" || n == "polygon";
         // user-space bounds, from the device points mapped back
         {
             const Affine inv = xf.inverse();
@@ -1170,6 +1706,76 @@ class Renderer {
             const float thin = st.stroke_width * scale < 0.35f ? st.stroke_width * scale / 0.35f : 1.0f;
             fill(outline, false, st.stroke, st.stroke_opacity * st.opacity * thin, xf, ub);
         }
+        if (markable && (!st.marker_start.empty() || !st.marker_mid.empty() || !st.marker_end.empty()))
+            markers(pb.marks(), st, xf, vw, vh, depth);
+    }
+
+    /// marker-start / -mid / -end: the marker's content drawn at the path's vertices,
+    /// oriented along the path, scaled by the stroke width, clipped to the marker's viewport.
+    void markers(const std::vector<Mark>& marks, const Style& st, const Affine& xf, float vw, float vh, int depth) {
+        if (marks.empty() || depth > 40) return;
+        const auto one = [&](const std::string& ref, const Mark& m, bool start) {
+            if (ref.empty() || ref == "none") return;
+            const Element* mk = ref_element(&ref, "marker");
+            if (!mk) return;
+            if (std::find(markers_.begin(), markers_.end(), mk) != markers_.end()) return;   // a marker drawing itself
+            const auto* ou = mk->attr("markerUnits");
+            const float unit = ou && *ou == "userSpaceOnUse" ? 1.0f : st.stroke_width;
+            const float mw = len(*mk, "markerWidth", vw, 3), mh = len(*mk, "markerHeight", vh, 3);
+            if (mw <= 0 || mh <= 0) return;
+            float angle = 0;
+            if (const auto* o = mk->attr("orient")) {
+                const std::string_view ov = *o;
+                if (ov == "auto" || ov == "auto-start-reverse") {
+                    const auto ang = [](Vec2 d) { return std::atan2(d.y, d.x); };
+                    if (m.has_in && m.has_out) {
+                        const float a = ang(m.in), b = ang(m.out);
+                        float d = b - a;
+                        while (d > 3.14159265f) d -= 2 * 3.14159265f;
+                        while (d < -3.14159265f) d += 2 * 3.14159265f;
+                        angle = a + d / 2;
+                    } else if (m.has_in) angle = ang(m.in);
+                    else if (m.has_out) angle = ang(m.out);
+                    if (ov == "auto-start-reverse" && start) angle += 3.14159265f;
+                } else {
+                    Scanner sc{ov};
+                    if (const auto n = sc.number()) angle = *n * 3.14159265f / 180.0f;
+                }
+            }
+            const float refx = len(*mk, "refX", vw), refy = len(*mk, "refY", vh);
+            Affine vbx;   // marker content -> marker viewport
+            const auto vbv = mk->attr("viewBox") ? numbers(*mk->attr("viewBox")) : std::vector<float>{};
+            float nvw = vw, nvh = vh;
+            if (vbv.size() == 4 && vbv[2] > 0 && vbv[3] > 0) { vbx = fit_view(vbv, mw, mh, mk->attr("preserveAspectRatio")); nvw = vbv[2]; nvh = vbv[3]; }
+            const Vec2 rp = vbx.apply({refx, refy});
+            const Affine base = xf * Affine::translation(m.pos) * Affine::rotation(angle) * Affine::scaling({unit, unit}) * Affine::translation({-rp.x, -rp.y});
+            const std::string ovf = css_prop(*mk, "overflow");
+            std::vector<float> clip;
+            if (ovf != "visible" && ovf != "auto") {
+                // the viewport rectangle (0,0)-(mw,mh), as a coverage mask
+                PathBuilder pb(base, tol_);
+                pb.move({0, 0}); pb.line({mw, 0}); pb.line({mw, mh}); pb.line({0, mh}); pb.close();
+                const Flat flat = pb.take();
+                typo::Rasterizer ras(cv_.w, cv_.h, true);
+                for (const auto& p : flat.polys)
+                    for (std::size_t i = 0; i < p.size(); ++i) ras.add_edge(p[i], p[(i + 1) % p.size()]);
+                const typo::Bitmap cov = ras.resolve(false);
+                clip.resize(static_cast<std::size_t>(cv_.w) * cv_.h);
+                for (std::size_t i = 0; i < clip.size(); ++i) clip[i] = static_cast<float>(cov.pixels[i]) / 255.0f;
+                if (cv_.clip) for (std::size_t i = 0; i < clip.size(); ++i) clip[i] *= (*cv_.clip)[i];
+            }
+            const std::vector<float>* saved = cv_.clip;
+            if (!clip.empty()) cv_.clip = &clip;
+            Style ms;
+            apply_style(ms, *mk, std::sqrt((nvw * nvw + nvh * nvh) / 2));
+            markers_.push_back(mk);
+            children(*mk, base * vbx, ms, nvw, nvh, depth + 4);
+            markers_.pop_back();
+            cv_.clip = saved;
+        };
+        one(st.marker_start, marks.front(), true);
+        for (std::size_t i = 1; i + 1 < marks.size(); ++i) one(st.marker_mid, marks[i], false);
+        if (marks.size() > 1) one(st.marker_end, marks.back(), false);
     }
 
     [[nodiscard]] static Affine fit_view(const std::vector<float>& vb, float w, float h, const std::string* par) {
@@ -1275,7 +1881,7 @@ class Renderer {
         const int x0 = std::max(0, static_cast<int>(std::floor(l))), y0 = std::max(0, static_cast<int>(std::floor(t)));
         const int x1 = std::min(cv_.w, static_cast<int>(std::ceil(r)) + 1), y1 = std::min(cv_.h, static_cast<int>(std::ceil(b)) + 1);
         if (x1 <= x0 || y1 <= y0) return;
-        typo::Rasterizer ras(x1 - x0, y1 - y0);
+        typo::Rasterizer ras(x1 - x0, y1 - y0, true);
         const Vec2 off{static_cast<float>(x0), static_cast<float>(y0)};
         for (const auto& p : polys) {
             if (p.size() < 2) continue;

@@ -119,11 +119,25 @@ namespace detail {
 ///
 /// This yields the true analytic area, not an approximation, and touches each
 /// pixel a bounded number of times.
+///
+/// One caveat: the prefix sum is the AVERAGE winding over a pixel, and the
+/// fill rule is not linear — where several edges cross a single pixel
+/// (an even-odd hole 0.4px inside its outline, stroke joins overlapping,
+/// self-intersections) the average folds to the wrong coverage. With
+/// `exact` set the rasteriser keeps its edges, flags those pixels, and
+/// re-solves them from 16 sub-scanlines (each solved exactly across x, with
+/// the fill rule applied to the real winding), which is exact for straight
+/// edges. Glyphs leave it off; they never need it.
 class Rasterizer {
   public:
-    Rasterizer(int width, int height)
+    Rasterizer(int width, int height, bool exact = false)
         : w_{std::max(width, 0)}, h_{std::max(height, 0)},
-          acc_(static_cast<std::size_t>(w_ + 1) * std::max(h_, 0), 0.0f) {}
+          acc_(static_cast<std::size_t>(w_ + 1) * std::max(h_, 0), 0.0f), exact_{exact} {
+        if (exact_) {
+            cnt_.assign(static_cast<std::size_t>(w_) * h_, 0);
+            abs_.assign(static_cast<std::size_t>(w_) * h_, 0.0f);
+        }
+    }
 
     /// Deposit one line segment. Coordinates are in pixel space with the
     /// origin at the bitmap's top-left, y increasing downward.
@@ -132,6 +146,7 @@ class Rasterizer {
 
         float dir = 1.0f;
         if (p0.y > p1.y) { std::swap(p0, p1); dir = -1.0f; }
+        if (exact_) edges_.push_back({p0.x, p0.y, p1.x, p1.y, dir});
 
         // Clip vertically to the bitmap. Edges above the top still matter for
         // winding, so we clamp rather than discard, preserving the crossing.
@@ -167,6 +182,85 @@ class Rasterizer {
     /// winding rule (what TrueType and CFF both specify), or with `even_odd`
     /// the EVEN-ODD rule (SVG and PostScript's eofill): winding folded mod 2.
     [[nodiscard]] Bitmap resolve(bool even_odd = false) const {
+        Bitmap bmp = resolve_fast(even_odd);
+        if (exact_) refine(bmp, even_odd);
+        return bmp;
+    }
+
+  private:
+    struct Edge { float x0, y0, x1, y1, dir; };   // y0 < y1
+
+    void touch(int ix, int y, float height) {
+        if (!exact_ || ix < 0 || ix >= w_) return;
+        const std::size_t i = static_cast<std::size_t>(y) * w_ + ix;
+        if (cnt_[i] < 255) ++cnt_[i];
+        abs_[i] += std::fabs(height);
+    }
+
+    /// Re-solve every pixel where more than a full row-height of edge crosses
+    /// it (so the winding can take several values inside it).
+    void refine(Bitmap& bmp, bool even_odd) const {
+        constexpr int S = 16;
+        std::vector<char> flagged(static_cast<std::size_t>(h_), 0);
+        bool any = false;
+        for (int y = 0; y < h_; ++y)
+            for (int x = 0; x < w_; ++x) {
+                const std::size_t i = static_cast<std::size_t>(y) * w_ + x;
+                if (cnt_[i] >= 2 && abs_[i] > 1.001f) { flagged[y] = 1; any = true; break; }
+            }
+        if (!any) return;
+        std::vector<std::vector<int>> rows(static_cast<std::size_t>(h_));
+        for (std::size_t e = 0; e < edges_.size(); ++e) {
+            const int a = std::max(0, static_cast<int>(std::floor(edges_[e].y0)));
+            const int b = std::min(h_ - 1, static_cast<int>(std::floor(edges_[e].y1)));
+            for (int y = a; y <= b; ++y)
+                if (flagged[y]) rows[y].push_back(static_cast<int>(e));
+        }
+        std::vector<float> cov(static_cast<std::size_t>(w_ + 2)), dif(static_cast<std::size_t>(w_ + 2));
+        std::vector<std::pair<float, float>> xs;
+        for (int y = 0; y < h_; ++y) {
+            if (!flagged[y]) continue;
+            std::fill(cov.begin(), cov.end(), 0.0f);
+            std::fill(dif.begin(), dif.end(), 0.0f);
+            for (int j = 0; j < S; ++j) {
+                const float sy = static_cast<float>(y) + (static_cast<float>(j) + 0.5f) / S;
+                xs.clear();
+                for (const int e : rows[y]) {
+                    const Edge& d = edges_[e];
+                    if (sy < d.y0 || sy >= d.y1) continue;
+                    xs.emplace_back(d.x0 + (sy - d.y0) * (d.x1 - d.x0) / (d.y1 - d.y0), d.dir);
+                }
+                std::sort(xs.begin(), xs.end());
+                int wind = 0;
+                for (std::size_t k = 0; k + 1 < xs.size(); ++k) {
+                    wind += xs[k].second > 0 ? 1 : -1;
+                    if (even_odd ? (wind & 1) == 0 : wind == 0) continue;
+                    const float a = std::clamp(xs[k].first, 0.0f, static_cast<float>(w_));
+                    const float b = std::clamp(xs[k + 1].first, 0.0f, static_cast<float>(w_));
+                    if (b <= a) continue;
+                    const int ia = static_cast<int>(a), ib = static_cast<int>(b);
+                    if (ia == ib) cov[ia] += b - a;
+                    else {
+                        cov[ia] += static_cast<float>(ia + 1) - a;
+                        cov[ib] += b - static_cast<float>(ib);
+                        dif[ia + 1] += 1.0f;
+                        dif[ib] -= 1.0f;
+                    }
+                }
+            }
+            float run = 0.0f;
+            for (int x = 0; x < w_; ++x) {
+                run += dif[x];
+                const std::size_t i = static_cast<std::size_t>(y) * w_ + x;
+                if (!(cnt_[i] >= 2 && abs_[i] > 1.001f)) continue;
+                const float c = num::saturate((cov[x] + run) / S);
+                bmp.pixels[i] = static_cast<std::uint8_t>(c * 255.0f + 0.5f);
+            }
+        }
+    }
+
+  public:
+    [[nodiscard]] Bitmap resolve_fast(bool even_odd) const {
         Bitmap bmp{w_, h_};
         for (int y = 0; y < h_; ++y) {
             const float* row = &acc_[static_cast<std::size_t>(y) * (w_ + 1)];
@@ -214,6 +308,7 @@ class Rasterizer {
             // pixel (by the area to its right) and the next.
             const float mid = (x0 + x1) * 0.5f;
             const float right_frac = static_cast<float>(ix0 + 1) - mid;
+            touch(ix0, y, height);
             row[ix0]     += height * right_frac;
             row[ix0 + 1] += height * (1.0f - right_frac);
             return;
@@ -228,6 +323,7 @@ class Rasterizer {
         const float first_frac = (first_edge - x0) * inv_dx;
         const float first_mid  = (x0 + first_edge) * 0.5f;
         float carried = height * first_frac;
+        touch(ix0, y, carried);
         row[ix0]     += carried * (first_edge - first_mid);
         row[ix0 + 1] += carried * (1.0f - (first_edge - first_mid));
 
@@ -235,6 +331,7 @@ class Rasterizer {
         for (int x = ix0 + 1; x < ix1; ++x) {
             const float frac = inv_dx;   // exactly one pixel of width
             carried = height * frac;
+            touch(x, y, carried);
             row[x]     += carried * 0.5f;
             row[x + 1] += carried * 0.5f;
         }
@@ -244,6 +341,7 @@ class Rasterizer {
         const float last_frac = (x1 - last_edge) * inv_dx;
         const float last_mid  = (last_edge + x1) * 0.5f;
         carried = height * last_frac;
+        touch(ix1, y, carried);
         const float right_frac = static_cast<float>(ix1 + 1) - last_mid;
         row[ix1]     += carried * right_frac;
         row[ix1 + 1] += carried * (1.0f - right_frac);
@@ -252,6 +350,10 @@ class Rasterizer {
     int                w_ = 0;
     int                h_ = 0;
     std::vector<float> acc_;   ///< (w+1) per row: the extra column absorbs spill
+    bool               exact_ = false;
+    std::vector<std::uint8_t> cnt_;   ///< edge spans per pixel (exact mode)
+    std::vector<float> abs_;          ///< their summed |height| per pixel
+    std::vector<Edge>  edges_;
 };
 
 }  // namespace mayag::typo

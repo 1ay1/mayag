@@ -141,6 +141,32 @@ int main() {
         check(near(at(im, 25, 5), 0, 0, 255, 255), "type selector");
         check(near(at(im, 35, 5), 255, 255, 0, 255), "the element's own style wins");
     }
+    std::printf("svg: exact coverage where edges share a pixel, group opacity, filters, markers\n");
+    {
+        // an even-odd ring 0.39px wide, its hole edge and outline in one pixel: area 0.39, not the 0.61 a mean winding folds to
+        const auto ring = imageio::render_svg(R"svg(<svg width="20" height="20"><path fill-rule="evenodd" fill="#000"
+            d="M24.6094 0.390625H12.8906V12.1094H24.6094V0.390625ZM12.5 0V12.5H25V0H12.5Z"/></svg>)svg");
+        check(std::abs(at(ring, 12, 6).a - 100) <= 3, "even-odd ring in one pixel: coverage is the exact 0.39");
+        // opacity: the last `opacity` declaration, not fill-opacity's; and a group is one layer
+        const auto op = imageio::render_svg(R"svg(<svg width="20" height="20">
+            <g opacity="0.5"><rect width="20" height="20" fill="#000"/><rect width="20" height="20" fill="#000"/></g></svg>)svg");
+        check(std::abs(at(op, 10, 10).a - 128) <= 2, "group opacity composites the group once (not 0.75)");
+        const auto op2 = imageio::render_svg(R"svg(<svg width="20" height="20"><rect width="20" height="20" style="fill-opacity:1.0;opacity:0.5"/></svg>)svg");
+        check(std::abs(at(op2, 10, 10).a - 128) <= 2, "opacity after fill-opacity in style=\"\"");
+        const auto both = imageio::render_svg(R"svg(<svg width="20" height="20"><rect x="5" y="5" width="10" height="10" fill="#000" stroke="#000" stroke-width="4" opacity="0.5"/></svg>)svg");
+        check(std::abs(at(both, 5, 5).a - 128) <= 2, "fill and stroke overlap inside one opacity layer");
+        // filters
+        const auto blur = imageio::render_svg(R"svg(<svg width="40" height="40"><defs><filter id="f" x="-1" y="-1" width="3" height="3"><feGaussianBlur stdDeviation="4"/></filter></defs>
+            <rect x="15" y="15" width="10" height="10" fill="#000" filter="url(#f)"/></svg>)svg");
+        check(at(blur, 20, 20).a > 100 && at(blur, 20, 20).a < 200 && at(blur, 8, 20).a > 0 && at(blur, 1, 1).a < 4, "feGaussianBlur spreads and fades a square");
+        const auto off = imageio::render_svg(R"svg(<svg width="40" height="20"><defs><filter id="f" x="0" y="0" width="1" height="1" filterUnits="objectBoundingBox"><feFlood flood-color="#0f0" result="g"/><feComposite in="g" in2="SourceAlpha" operator="in"/></filter></defs>
+            <rect x="10" y="5" width="10" height="10" fill="#f00" filter="url(#f)"/></svg>)svg");
+        check(near(at(off, 15, 10), 0, 255, 0, 255), "feFlood in SourceAlpha recolours the element");
+        // markers
+        const auto mk = imageio::render_svg(R"svg(<svg width="60" height="30"><defs><marker id="m" markerWidth="6" markerHeight="6" refX="3" refY="3" orient="auto"><rect width="6" height="6" fill="#f00"/></marker></defs>
+            <path d="M5 15H55" stroke="#000" stroke-width="2" marker-start="url(#m)" marker-end="url(#m)"/></svg>)svg");
+        check(near(at(mk, 5, 15), 255, 0, 0, 255) && near(at(mk, 55, 15), 255, 0, 0, 255) && near(at(mk, 30, 15), 0, 0, 0, 255), "marker-start and marker-end draw at the path's ends");
+    }
     std::printf("svg: Emacs's own images render\n");
     {
         int rendered = 0, files = 0;
