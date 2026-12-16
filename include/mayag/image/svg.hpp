@@ -641,25 +641,99 @@ inline Flat dash(const Flat& in, const std::vector<float>& pattern, float offset
     return out;
 }
 
-/// The outline of a stroke as polygons (each oriented consistently, so a
-/// non-zero fill of all of them is the stroke).
-inline void stroke_polys(const Flat& f, float w, const Style& st, std::vector<Poly>& out) {
+/// The outline of a stroke as polygons: ONE contour per open subpath (left
+/// side forward, end cap, right side back, start cap) and two per closed one,
+/// the way a real stroker builds it. The rasteriser sums signed area, so the
+/// old "a quad per segment plus a disc per join" overlapped itself along every
+/// curve and over-counted the edge pixels where the pieces met (up to 46%
+/// coverage error on a plain stroked ellipse). One contour per side puts every
+/// boundary pixel under exactly one edge.
+inline void stroke_polys(const Flat& f, float w, const Style& st, std::vector<Poly>& out, float tol = 0.02f) {
+    constexpr float pi = 3.14159265f;
     const float hw = w / 2;
-    const auto oriented = [&](Poly p) {
+    // angular step of an arc of radius hw whose chords sag at most `tol`
+    const float arc_step = hw > tol ? std::max(0.05f, 2.0f * std::acos(1.0f - tol / hw)) : pi;
+    const auto rot = [](Vec2 v, float a) { const float c = std::cos(a), s = std::sin(a); return Vec2{v.x * c - v.y * s, v.x * s + v.y * c}; };
+    const auto left = [](Vec2 d) { return Vec2{-d.y, d.x}; };
+    const auto signed_area = [](const Poly& p) {
         float area = 0;
         for (std::size_t i = 0; i < p.size(); ++i) area += cross(p[i], p[(i + 1) % p.size()]);
-        if (area < 0) std::reverse(p.begin(), p.end());
+        return area;
+    };
+    const auto oriented = [&](Poly p) {
+        if (signed_area(p) < 0) std::reverse(p.begin(), p.end());
         out.push_back(std::move(p));
     };
     const auto disc = [&](Vec2 c) {
-        const int n = std::clamp(static_cast<int>(hw * 1.5f) + 8, 8, 64);
+        const int n = std::clamp(static_cast<int>(std::ceil(2 * pi / arc_step)), 8, 256);
         Poly p;
         for (int i = 0; i < n; ++i) {
-            const float t = 2 * 3.14159265f * static_cast<float>(i) / static_cast<float>(n);
+            const float t = 2 * pi * static_cast<float>(i) / static_cast<float>(n);
             p.push_back({c.x + hw * std::cos(t), c.y + hw * std::sin(t)});
         }
         oriented(std::move(p));
     };
+
+    // One side of the stroke: the offset (to the LEFT of travel) of `pts`, with
+    // the joins. Right side = the same call on the reversed points.
+    const auto side = [&](const Poly& pts, bool closed, Poly& o) {
+        const std::size_t n = pts.size();
+        const std::size_t segs = closed ? n : n - 1;
+        std::vector<Vec2> dir(segs);
+        std::vector<float> len(segs);
+        for (std::size_t i = 0; i < segs; ++i) {
+            const Vec2 v = pts[(i + 1) % n] - pts[i];
+            len[i] = v.length();
+            dir[i] = v * (1.0f / len[i]);
+        }
+        if (!closed) o.push_back(pts[0] + left(dir[0]) * hw);
+        for (std::size_t i = closed ? 0 : 1; i < (closed ? n : n - 1); ++i) {
+            const std::size_t pi_ = (i + segs - 1) % segs, ni = i % segs;   // incoming / outgoing segment
+            const Vec2 p = pts[i], d0 = dir[pi_], d1 = dir[ni];
+            const Vec2 n0 = left(d0), n1 = left(d1);
+            const Vec2 o0 = p + n0 * hw, o1 = p + n1 * hw;
+            const float turn = cross(d0, d1), cosd = dot(d0, d1);
+            if (std::fabs(turn) < 1e-6f && cosd > 0) { o.push_back(o1); continue; }   // straight on
+            if (turn > 0) {
+                // inner side: the offset lines cross at a single point when both segments are
+                // long enough; otherwise go through the pivot (no holes, no loops)
+                const float tan_half = turn / (1.0f + cosd);
+                if (hw * tan_half <= std::min(len[pi_], len[ni]))
+                    o.push_back(p + (n0 + n1) * (hw / (1.0f + cosd)));
+                else { o.push_back(o0); o.push_back(p); o.push_back(o1); }
+                continue;
+            }
+            // outer side
+            if (st.join == Style::Join::round) {
+                const float theta = std::atan2(std::fabs(turn), cosd);   // 0..pi
+                const int steps = std::max(1, static_cast<int>(std::ceil(theta / arc_step)));
+                o.push_back(o0);
+                for (int k = 1; k < steps; ++k) o.push_back(p + rot(n0 * hw, -theta * static_cast<float>(k) / static_cast<float>(steps)));
+                o.push_back(o1);
+            } else if (st.join == Style::Join::miter && cosd > -0.9999f) {
+                const float cos_half = std::sqrt(std::max(0.0f, (1.0f + cosd) / 2));   // cos(theta/2)
+                const float ratio = cos_half > 1e-5f ? 1.0f / cos_half : 1e9f;
+                o.push_back(o0);
+                if (ratio <= st.miter_limit) o.push_back(p + (n0 + n1).normalized() * (hw * ratio));
+                o.push_back(o1);
+            } else {
+                o.push_back(o0); o.push_back(o1);
+            }
+        }
+        if (!closed) o.push_back(pts[n - 1] + left(dir[segs - 1]) * hw);
+    };
+    // the cap at `end`, travelling along `d`: from the left offset round to the right one
+    const auto cap = [&](Vec2 end, Vec2 d, Poly& o) {
+        const Vec2 u = left(d) * hw;
+        if (st.cap == Style::Cap::round) {
+            const int steps = std::max(2, static_cast<int>(std::ceil(pi / arc_step)));
+            for (int k = 1; k < steps; ++k) o.push_back(end + rot(u, -pi * static_cast<float>(k) / static_cast<float>(steps)));
+        } else if (st.cap == Style::Cap::square) {
+            o.push_back(end + u + d * hw);
+            o.push_back(end - u + d * hw);
+        }
+    };
+
     for (std::size_t k = 0; k < f.polys.size(); ++k) {
         Poly pts;
         for (const Vec2 p : f.polys[k]) if (pts.empty() || distance(pts.back(), p) > 1e-4f) pts.push_back(p);
@@ -671,40 +745,29 @@ inline void stroke_polys(const Flat& f, float w, const Style& st, std::vector<Po
                 oriented({{pts[0].x - hw, pts[0].y - hw}, {pts[0].x + hw, pts[0].y - hw}, {pts[0].x + hw, pts[0].y + hw}, {pts[0].x - hw, pts[0].y + hw}});
             continue;
         }
-        const std::size_t n = pts.size();
-        const std::size_t segs = closed ? n : n - 1;
-        for (std::size_t i = 0; i < segs; ++i) {
-            Vec2 a = pts[i], b = pts[(i + 1) % n];
-            const Vec2 d = (b - a).normalized();
-            const Vec2 nrm{-d.y * hw, d.x * hw};
-            if (!closed && st.cap == Style::Cap::square) {
-                if (i == 0) a = a - d * hw;
-                if (i + 1 == segs) b = b + d * hw;
-            }
-            oriented({a + nrm, b + nrm, b - nrm, a - nrm});
+        if (pts.size() < 2) continue;
+        Poly rev(pts.rbegin(), pts.rend());
+        if (closed && pts.size() >= 3) {
+            Poly l, r;
+            side(pts, true, l);
+            side(rev, true, r);
+            // the ring has winding +1 when the bigger of the two loops runs positive; make
+            // that so for every subpath, or overlapping subpaths would cancel
+            const float al = signed_area(l), ar = signed_area(r);
+            const bool flip = (std::fabs(al) >= std::fabs(ar) ? al : ar) < 0;
+            if (flip) { std::reverse(l.begin(), l.end()); std::reverse(r.begin(), r.end()); }
+            out.push_back(std::move(l));
+            out.push_back(std::move(r));
+        } else {
+            // open (a closed two-point path strokes as the out-and-back line it is)
+            Poly o;
+            const std::size_t n = pts.size();
+            side(pts, false, o);
+            cap(pts[n - 1], (pts[n - 1] - pts[n - 2]).normalized(), o);
+            side(rev, false, o);
+            cap(pts[0], (pts[0] - pts[1]).normalized(), o);
+            oriented(std::move(o));
         }
-        // joins at interior vertices (all of them on a closed path)
-        for (std::size_t i = closed ? 0 : 1; i < (closed ? n : n - 1); ++i) {
-            const Vec2 p = pts[i], prev = pts[(i + n - 1) % n], next = pts[(i + 1) % n];
-            const Vec2 d0 = (p - prev).normalized(), d1 = (next - p).normalized();
-            const float turn = cross(d0, d1);
-            if (std::fabs(turn) < 1e-5f && dot(d0, d1) > 0) continue;   // straight on
-            if (st.join == Style::Join::round) { disc(p); continue; }
-            // the outer side of the turn
-            const float sgn = turn > 0 ? -1.0f : 1.0f;
-            const Vec2 o0 = p + Vec2{-d0.y, d0.x} * (hw * sgn), o1 = p + Vec2{-d1.y, d1.x} * (hw * sgn);
-            Poly piece{p, o0, o1};
-            if (st.join == Style::Join::miter) {
-                const float cos_half = std::sqrt(std::max(0.0f, (1 + dot(-d0, d1)) / 2));
-                const float ratio = cos_half > 1e-5f ? 1.0f / std::sqrt(std::max(1e-6f, 1 - cos_half * cos_half)) : 1e9f;
-                if (ratio <= st.miter_limit) {
-                    const Vec2 bis = (o0 - p + o1 - p).normalized();
-                    piece = {p, o0, p + bis * (hw * ratio), o1};
-                }
-            }
-            oriented(std::move(piece));
-        }
-        if (!closed && st.cap == Style::Cap::round) { disc(pts.front()); disc(pts.back()); }
     }
 }
 
@@ -724,10 +787,17 @@ struct Gradient {
 struct Canvas {
     int w, h;
     std::vector<float> px;
+    const std::vector<float>* clip = nullptr;   ///< per-pixel 0..1 multiplier: the active clip-path / mask
     Canvas(int width, int height) : w(width), h(height), px(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4, 0.0f) {}
     void over(int x, int y, float r, float g, float b, float a) {
         if (a <= 0) return;
-        float* d = &px[(static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)) * 4];
+        const std::size_t at = static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x);
+        if (clip) {
+            const float m = (*clip)[at];
+            if (m <= 0) return;
+            r *= m; g *= m; b *= m; a *= m;
+        }
+        float* d = &px[at * 4];
         const float k = 1 - a;
         d[0] = r + d[0] * k; d[1] = g + d[1] * k; d[2] = b + d[2] * k; d[3] = a + d[3] * k;
     }
@@ -764,7 +834,129 @@ class Renderer {
         for (const auto& k : e.kids) node(*k, xf, st, vw, vh, depth + 1);
     }
 
+    /// Add the geometry of a basic shape or path element to `pb`; false if `e` is not one.
+    [[nodiscard]] bool build_shape(const Element& e, PathBuilder& pb, float vw, float vh) const {
+        const std::string& n = e.name;
+        if (n == "path") {
+            if (const auto* d = e.attr("d")) path_data(*d, pb);
+        } else if (n == "rect") {
+            const float x = len(e, "x", vw), y = len(e, "y", vh), w = len(e, "width", vw), h = len(e, "height", vh);
+            if (w <= 0 || h <= 0) return false;
+            float rx = len(e, "rx", vw, -1), ry = len(e, "ry", vh, -1);
+            if (rx < 0) rx = ry;
+            if (ry < 0) ry = rx;
+            rx = std::clamp(rx, 0.0f, w / 2); ry = std::clamp(ry, 0.0f, h / 2);
+            if (rx <= 0 || ry <= 0) {
+                pb.move({x, y}); pb.line({x + w, y}); pb.line({x + w, y + h}); pb.line({x, y + h}); pb.close();
+            } else {
+                pb.move({x + rx, y}); pb.line({x + w - rx, y}); pb.arc(rx, ry, 0, false, true, {x + w, y + ry});
+                pb.line({x + w, y + h - ry}); pb.arc(rx, ry, 0, false, true, {x + w - rx, y + h});
+                pb.line({x + rx, y + h}); pb.arc(rx, ry, 0, false, true, {x, y + h - ry});
+                pb.line({x, y + ry}); pb.arc(rx, ry, 0, false, true, {x + rx, y}); pb.close();
+            }
+        } else if (n == "circle" || n == "ellipse") {
+            const float cx = len(e, "cx", vw), cy = len(e, "cy", vh);
+            const float rx = n == "circle" ? len(e, "r", std::sqrt((vw * vw + vh * vh) / 2)) : len(e, "rx", vw);
+            const float ry = n == "circle" ? rx : len(e, "ry", vh);
+            if (rx <= 0 || ry <= 0) return false;
+            pb.move({cx + rx, cy}); pb.arc(rx, ry, 0, false, true, {cx - rx, cy}); pb.arc(rx, ry, 0, false, true, {cx + rx, cy}); pb.close();
+        } else if (n == "line") {
+            pb.move({len(e, "x1", vw), len(e, "y1", vh)}); pb.line({len(e, "x2", vw), len(e, "y2", vh)});
+        } else if (n == "polyline" || n == "polygon") {
+            const auto* pts = e.attr("points");
+            if (!pts) return false;
+            const auto v = numbers(*pts);
+            for (std::size_t i = 0; i + 1 < v.size(); i += 2) {
+                if (i == 0) pb.move({v[0], v[1]}); else pb.line({v[i], v[i + 1]});
+            }
+            if (n == "polygon") pb.close();
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    /// The element a `url(#id)` attribute value names, if it is one of `kind`.
+    [[nodiscard]] const Element* ref_element(const std::string* v, std::string_view kind) const {
+        if (!v) return nullptr;
+        const auto open = v->find("url(");
+        if (open == std::string::npos) return nullptr;
+        auto a = v->find('#', open);
+        const auto close = v->find(')', open);
+        if (a == std::string::npos || close == std::string::npos || a > close) return nullptr;
+        std::string id = v->substr(a + 1, close - a - 1);
+        while (!id.empty() && (id.back() == '"' || id.back() == '\'' || id.back() == ' ')) id.pop_back();
+        const auto it = ids_.find(id);
+        return it != ids_.end() && it->second->name == kind ? it->second : nullptr;
+    }
+
+    /// clip-path and mask: the element is drawn through a per-pixel multiplier built from
+    /// the clipPath's shapes (coverage) or the mask's rendering (luminance x alpha).
     void node(const Element& e, Affine xf, Style st, float vw, float vh, int depth) {
+        if (depth > 48) return;
+        const Element* cp = ref_element(e.attr("clip-path"), "clipPath");
+        const Element* mk = ref_element(e.attr("mask"), "mask");
+        if (!cp && !mk) { node_inner(e, xf, std::move(st), vw, vh, depth); return; }
+        Affine here = xf;   // the clip lives in the user space of the clipped element, its own transform included
+        if (const auto* t = e.attr("transform")) here = xf * transform_attr(*t);
+        std::vector<float> combined;
+        const auto fold = [&](std::vector<float> m) {
+            if (combined.empty()) combined = std::move(m);
+            else for (std::size_t i = 0; i < combined.size(); ++i) combined[i] *= m[i];
+        };
+        if (cp) fold(clip_mask(*cp, here, vw, vh, depth));
+        if (mk) fold(luminance_mask(*mk, here, vw, vh, depth));
+        if (cv_.clip) for (std::size_t i = 0; i < combined.size(); ++i) combined[i] *= (*cv_.clip)[i];   // nested clips intersect
+        const std::vector<float>* saved = cv_.clip;
+        cv_.clip = &combined;
+        node_inner(e, xf, std::move(st), vw, vh, depth);
+        cv_.clip = saved;
+    }
+
+    /// Union of a clipPath's shapes as coverage, one float per canvas pixel.
+    [[nodiscard]] std::vector<float> clip_mask(const Element& cp, Affine xf, float vw, float vh, int depth) {
+        std::vector<float> m(static_cast<std::size_t>(cv_.w) * static_cast<std::size_t>(cv_.h), 0.0f);
+        if (const auto* t = cp.attr("transform")) xf = xf * transform_attr(*t);
+        for (const auto& k : cp.kids) {
+            const Element& c = *k;
+            Style cs;
+            apply_style(cs, c, std::sqrt((vw * vw + vh * vh) / 2));
+            if (!cs.display) continue;
+            Affine cx = xf;
+            if (const auto* t = c.attr("transform")) cx = cx * transform_attr(*t);
+            PathBuilder pb(cx, tol_);
+            if (!build_shape(c, pb, vw, vh)) continue;
+            const Flat flat = pb.take();
+            typo::Rasterizer ras(cv_.w, cv_.h);
+            for (const auto& p : flat.polys)
+                if (p.size() >= 2)
+                    for (std::size_t i = 0; i < p.size(); ++i) ras.add_edge(p[i], p[(i + 1) % p.size()]);
+            const auto* rule = c.attr("clip-rule");
+            const typo::Bitmap cov = ras.resolve(rule && *rule == "evenodd");
+            for (std::size_t i = 0; i < m.size(); ++i) {
+                const float a = static_cast<float>(cov.pixels[i]) / 255.0f;
+                m[i] = m[i] + a - m[i] * a;
+            }
+        }
+        (void)depth;
+        return m;
+    }
+
+    /// A mask's own rendering, as luminance x alpha per pixel (sRGB coefficients, the
+    /// default colour-interpolation). Drawn by a second renderer into its own layer.
+    [[nodiscard]] std::vector<float> luminance_mask(const Element& mk, Affine xf, float vw, float vh, int depth) {
+        Canvas layer(cv_.w, cv_.h);
+        Renderer sub(root_, layer, tol_);
+        sub.children(mk, xf, Style{}, vw, vh, depth + 1);
+        std::vector<float> m(static_cast<std::size_t>(cv_.w) * static_cast<std::size_t>(cv_.h));
+        for (std::size_t i = 0; i < m.size(); ++i) {
+            const float* p = &layer.px[i * 4];   // premultiplied, so this is luminance x alpha already
+            m[i] = std::clamp(0.2125f * p[0] + 0.7154f * p[1] + 0.0721f * p[2], 0.0f, 1.0f);
+        }
+        return m;
+    }
+
+    void node_inner(const Element& e, Affine xf, Style st, float vw, float vh, int depth) {
         if (depth > 48) return;
         const std::string& n = e.name;
         if (n == "defs" || n == "linearGradient" || n == "radialGradient" || n == "symbol" || n == "clipPath" ||
@@ -824,42 +1016,7 @@ class Renderer {
         // shapes: geometry in user space, flattened in device space
         PathBuilder pb(xf, tol_);
         Rect ub{};   // the user-space bounding box (gradients in objectBoundingBox units)
-        if (n == "path") {
-            if (const auto* d = e.attr("d")) path_data(*d, pb);
-        } else if (n == "rect") {
-            const float x = len(e, "x", vw), y = len(e, "y", vh), w = len(e, "width", vw), h = len(e, "height", vh);
-            if (w <= 0 || h <= 0) return;
-            float rx = len(e, "rx", vw, -1), ry = len(e, "ry", vh, -1);
-            if (rx < 0) rx = ry;
-            if (ry < 0) ry = rx;
-            rx = std::clamp(rx, 0.0f, w / 2); ry = std::clamp(ry, 0.0f, h / 2);
-            if (rx <= 0 || ry <= 0) {
-                pb.move({x, y}); pb.line({x + w, y}); pb.line({x + w, y + h}); pb.line({x, y + h}); pb.close();
-            } else {
-                pb.move({x + rx, y}); pb.line({x + w - rx, y}); pb.arc(rx, ry, 0, false, true, {x + w, y + ry});
-                pb.line({x + w, y + h - ry}); pb.arc(rx, ry, 0, false, true, {x + w - rx, y + h});
-                pb.line({x + rx, y + h}); pb.arc(rx, ry, 0, false, true, {x, y + h - ry});
-                pb.line({x, y + ry}); pb.arc(rx, ry, 0, false, true, {x + rx, y}); pb.close();
-            }
-        } else if (n == "circle" || n == "ellipse") {
-            const float cx = len(e, "cx", vw), cy = len(e, "cy", vh);
-            const float rx = n == "circle" ? len(e, "r", std::sqrt((vw * vw + vh * vh) / 2)) : len(e, "rx", vw);
-            const float ry = n == "circle" ? rx : len(e, "ry", vh);
-            if (rx <= 0 || ry <= 0) return;
-            pb.move({cx + rx, cy}); pb.arc(rx, ry, 0, false, true, {cx - rx, cy}); pb.arc(rx, ry, 0, false, true, {cx + rx, cy}); pb.close();
-        } else if (n == "line") {
-            pb.move({len(e, "x1", vw), len(e, "y1", vh)}); pb.line({len(e, "x2", vw), len(e, "y2", vh)});
-        } else if (n == "polyline" || n == "polygon") {
-            const auto* pts = e.attr("points");
-            if (!pts) return;
-            const auto v = numbers(*pts);
-            for (std::size_t i = 0; i + 1 < v.size(); i += 2) {
-                if (i == 0) pb.move({v[0], v[1]}); else pb.line({v[i], v[i + 1]});
-            }
-            if (n == "polygon") pb.close();
-        } else {
-            return;
-        }
+        if (!build_shape(e, pb, vw, vh)) return;
         Flat flat = pb.take();
         if (flat.polys.empty()) return;
         // user-space bounds, from the device points mapped back
@@ -886,7 +1043,7 @@ class Renderer {
             for (float d : st.dashes) dashes.push_back(d * scale);
             const Flat dashed = dash(flat, dashes, st.dash_offset * scale);
             std::vector<Poly> outline;
-            stroke_polys(dashed, w, st, outline);
+            stroke_polys(dashed, w, st, outline, tol_);
             // hairlines: fade instead of vanishing
             const float thin = st.stroke_width * scale < 0.35f ? st.stroke_width * scale / 0.35f : 1.0f;
             fill(outline, false, st.stroke, st.stroke_opacity * st.opacity * thin, xf, ub);
@@ -1151,7 +1308,9 @@ class Renderer {
     } else {
         xf = Affine::scaling({static_cast<float>(iw) / own.x, static_cast<float>(ih) / own.y});
     }
-    svg_detail::Renderer r(*root, cv, 0.2f);
+    // 0.02 px, as for glyph outlines: at 0.2 a circle's chords sagged up to a fifth of a
+    // pixel and edge coverage was off by as much (measured against exact area).
+    svg_detail::Renderer r(*root, cv, 0.02f);
     r.draw_svg(*root, xf, svg_detail::Style{}, vw, vh, 0);
     img.width = iw;
     img.height = ih;

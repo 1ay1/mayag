@@ -3,6 +3,8 @@
 
 #include <mayag/image/svg.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -69,6 +71,55 @@ int main() {
         check(near(at(im, 5, 15), 0, 255, 0, 255), "use of a symbol");
         check(near(at(im, 21, 11), 255, 0, 255, 255) && at(im, 30, 15).a == 0, "even-odd hole");
         check(near(at(im, 52, 15), 0, 0, 255, 255) && at(im, 57, 15).a == 0, "dash on, gap off");
+    }
+    std::printf("svg: edge coverage is the exact area (a stroked circle, a capsule)\n");
+    {
+        // Analytic reference: supersample the ideal shape 16x16 per pixel.
+        const auto ring = imageio::render_svg(R"svg(<svg width="64" height="64"><circle cx="32" cy="30" r="20" fill="none" stroke="#000" stroke-width="4"/></svg>)svg");
+        const auto cap = imageio::render_svg(R"svg(<svg width="64" height="32"><line x1="12" y1="16" x2="50" y2="16" stroke="#000" stroke-width="7" stroke-linecap="round"/></svg>)svg");
+        const auto score = [](const imageio::DecodedImage& im, auto inside) {
+            double sum = 0, worst = 0;
+            for (int y = 0; y < im.height; ++y)
+                for (int x = 0; x < im.width; ++x) {
+                    int hit = 0;
+                    for (int sy = 0; sy < 16; ++sy)
+                        for (int sx = 0; sx < 16; ++sx)
+                            hit += inside(x + (sx + 0.5) / 16, y + (sy + 0.5) / 16) ? 1 : 0;
+                    const double e = std::abs(at(im, x, y).a - hit * 255.0 / 256.0);
+                    sum += e; worst = std::max(worst, e);
+                }
+            return std::pair{sum / (im.width * im.height), worst};
+        };
+        const auto [rm, rw] = score(ring, [](double x, double y) { const double r = std::hypot(x - 32, y - 30); return r >= 18 && r <= 22; });
+        std::printf("    ring: mean error %.3f, worst %.1f (of 255)\n", rm, rw);
+        check(ring.ok() && rm < 0.25 && rw < 14, "a stroked circle's coverage is within 14/255 of the exact area");
+        const auto [cm, cw] = score(cap, [](double x, double y) {
+            const double dx = std::max({12 - x, 0.0, x - 50});
+            return std::hypot(dx, y - 16) <= 3.5;
+        });
+        std::printf("    round-capped line: mean error %.3f, worst %.1f\n", cm, cw);
+        check(cap.ok() && cm < 0.25 && cw < 14, "a round-capped line is a capsule");
+    }
+    std::printf("svg: clip-path and mask\n");
+    {
+        const auto im = imageio::render_svg(R"svg(<svg width="40" height="40"><defs>
+            <clipPath id="c"><circle cx="20" cy="20" r="12"/></clipPath>
+            <clipPath id="h"><path clip-rule="evenodd" d="M0 0h40v40h-40zM15 15h10v10h-10z"/></clipPath>
+            <mask id="m"><rect width="40" height="20" fill="#fff"/><rect y="20" width="40" height="20" fill="#808080"/></mask></defs>
+            <rect width="40" height="40" fill="#f00" clip-path="url(#c)"/></svg>)svg");
+        check(near(at(im, 20, 20), 255, 0, 0, 255) && at(im, 2, 2).a == 0 && at(im, 37, 37).a == 0, "clipPath keeps the inside of a circle");
+        const auto im2 = imageio::render_svg(R"svg(<svg width="40" height="40"><defs>
+            <clipPath id="h"><path clip-rule="evenodd" d="M0 0h40v40h-40zM15 15h10v10h-10z"/></clipPath></defs>
+            <g clip-path="url(#h)"><rect width="40" height="40" fill="#00f"/></g></svg>)svg");
+        check(near(at(im2, 5, 5), 0, 0, 255, 255) && at(im2, 20, 20).a == 0, "clip-rule evenodd cuts a hole, on a group");
+        const auto im3 = imageio::render_svg(R"svg(<svg width="40" height="40"><defs>
+            <clipPath id="a"><rect width="30" height="40"/></clipPath><clipPath id="b"><rect width="40" height="30"/></clipPath></defs>
+            <g clip-path="url(#a)"><rect width="40" height="40" fill="#0a0" clip-path="url(#b)"/></g></svg>)svg");
+        check(near(at(im3, 10, 10), 0, 170, 0, 255) && at(im3, 35, 10).a == 0 && at(im3, 10, 35).a == 0, "nested clips intersect");
+        const auto im4 = imageio::render_svg(R"svg(<svg width="40" height="40"><defs>
+            <mask id="m"><rect width="40" height="20" fill="#fff"/><rect y="20" width="40" height="20" fill="#808080"/></mask></defs>
+            <rect width="40" height="40" fill="#000" mask="url(#m)"/></svg>)svg");
+        check(at(im4, 20, 10).a > 250 && std::abs(at(im4, 20, 30).a - 128) < 6, "mask: luminance becomes opacity");
     }
     std::printf("svg: Emacs's own images render\n");
     {
