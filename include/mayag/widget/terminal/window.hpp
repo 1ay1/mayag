@@ -18,18 +18,25 @@
 namespace mayag::dsl {
 
 /// A window with no title bar and no tab strip still needs its buttons:
-/// three small cells floating in the top-right corner over the content --
-/// quiet until the pointer is on them, then full strength (close in danger).
+/// three small cells floating in a top corner over the content (right by
+/// default, `left` for the top-left) -- quiet until the pointer is on them,
+/// then full strength (close in danger).
 /// Interaction: Clicked on part_id(id, tab_part_window + 0/1/2).
 struct CornerControlsProps {
     float width = 0.0f;         ///< the window's width (they sit flush in its corner)
     float right_inset = 0.0f;   ///< what owns the right edge (a scrollbar / minimap): they sit left of it
     float cell = 18.0f;         ///< each button's height; width is 1.4x
+    bool  left = false;         ///< the top-LEFT corner (right_inset is then ignored)
 };
 
 /// The three buttons' box, for hit-testing by the app.
 [[nodiscard]] inline Vec2 corner_controls_size(const CornerControlsProps& p) {
     return {3.0f * std::round(p.cell * 1.4f), p.cell};
+}
+
+/// Where the three buttons' box starts (its left edge, window x).
+[[nodiscard]] inline float corner_controls_x(const CornerControlsProps& p) {
+    return p.left ? 0.0f : std::round(p.width - p.right_inset - corner_controls_size(p).x);
 }
 
 template <ControlContext C>
@@ -61,7 +68,7 @@ inline void corner_controls(const C& c, std::string_view id, const CornerControl
         .dismiss = Dismiss::never,
         .offset = 0.0f,
         .layer = 30,
-        .at = Vec2{std::round(p.width - p.right_inset - total), 0.0f},
+        .at = Vec2{corner_controls_x(p), 0.0f},
     });
 }
 
