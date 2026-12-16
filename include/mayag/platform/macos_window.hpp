@@ -39,6 +39,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <dlfcn.h>
 #include <time.h>
 #include <objc/message.h>
 #include <objc/objc.h>
@@ -825,6 +826,34 @@ class MacWindow {
         constexpr unsigned long full = 1ul << 14;  // NSWindowStyleMaskFullScreen
         const bool is = (msg<unsigned long>(window_, sel("styleMask")) & full) != 0;
         if (is != on) msg<void>(window_, sel("toggleFullScreen:"), static_cast<id>(nullptr));
+    }
+
+    // ── see-through ──────────────────────────────────────────────────────────
+
+    /// See-through (`on`): the window and its layer stop claiming to be
+    /// opaque, so pixels the frame leaves with alpha below 1 show the
+    /// desktop, blurred by `blur` points (WindowServer's own backdrop blur,
+    /// the one terminals use; 0 none). Off: opaque again, no blur.
+    void set_translucent(bool on, float blur) {
+        using namespace objc;
+        if (window_ == nullptr) return;
+        msg<void>(window_, sel("setOpaque:"), static_cast<BOOL>(on ? NO : YES));
+        id back = on ? msg_cls<id>(objc_getClass("NSColor"), sel("clearColor"))
+                     : msg_cls<id>(objc_getClass("NSColor"), sel("windowBackgroundColor"));
+        msg<void>(window_, sel("setBackgroundColor:"), back);
+        if (view_ != nullptr)
+            if (id layer = msg<id>(view_, sel("layer"))) msg<void>(layer, sel("setOpaque:"), static_cast<BOOL>(on ? NO : YES));
+        // CGSSetWindowBackgroundBlurRadius: private, so looked up, never linked
+        using conn_fn = int (*)();
+        using blur_fn = int (*)(int, long, int);
+        static const auto conn = reinterpret_cast<conn_fn>(dlsym(RTLD_DEFAULT, "CGSMainConnectionID"));
+        static const auto set_blur = reinterpret_cast<blur_fn>(dlsym(RTLD_DEFAULT, "CGSSetWindowBackgroundBlurRadius"));
+        if (conn != nullptr && set_blur != nullptr) {
+            const long number = msg<long>(window_, sel("windowNumber"));
+            (void)set_blur(conn(), number, on ? static_cast<int>(std::lround(std::max(blur, 0.0f))) : 0);
+        }
+        msg<void>(window_, sel("invalidateShadow"));
+        blitted_ = false;   // the next frame is handed over whole
     }
 
     // ── cursor, as another program asked ──────────────────────────────────────────
@@ -1817,6 +1846,7 @@ class MacWindow {
 // fails the build, naming the capability.
 static_assert(check_capabilities<MacWindow, caps<cap::replaces_queued_frames, cap::counts_skipped_frames, cap::latches_late,
                                                         cap::counts_latch_misses, cap::reports_display_timing, cap::fullscreens,
+                                                        cap::translucents,
                                                         cap::manages_itself, cap::uploads_images, cap::patches_images,
                                                         cap::moves_image_rows, cap::shares_event_queue, cap::takes_text_input,
                                                         cap::measures_photons>>());

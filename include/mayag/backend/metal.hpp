@@ -415,8 +415,10 @@ class MetalDevice {
 
         // Clear in LINEAR light, because the surface is sRGB-encoded on
         // write. Passing the sRGB value would double-encode the background.
+        // Premultiplied: a see-through window clears to its alpha.
         const auto lin = clear.to<Linear>();
-        struct { double r, g, b, a; } c{static_cast<double>(lin.c0), static_cast<double>(lin.c1), static_cast<double>(lin.c2), 1.0};
+        const double ca = std::clamp(static_cast<double>(clear.a), 0.0, 1.0);
+        struct { double r, g, b, a; } c{lin.c0 * ca, lin.c1 * ca, lin.c2 * ca, ca};
         msg<void>(color0, sel("setClearColor:"), c);
 
         id cmd = msg<id>(queue_, sel("commandBuffer"));
@@ -1018,7 +1020,8 @@ class MetalDevice {
         msg<void>(color0, sel("setStoreAction:"), store_action_store);
 
         const auto lin = clear.to<Linear>();
-        struct { double r, g, b, a; } c{static_cast<double>(lin.c0), static_cast<double>(lin.c1), static_cast<double>(lin.c2), 1.0};
+        const double ca = std::clamp(static_cast<double>(clear.a), 0.0, 1.0);
+        struct { double r, g, b, a; } c{lin.c0 * ca, lin.c1 * ca, lin.c2 * ca, ca};
         msg<void>(color0, sel("setClearColor:"), c);
 
         id cmd = msg<id>(queue_, sel("commandBuffer"));

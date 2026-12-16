@@ -119,6 +119,10 @@ struct Theme {
     /// that paint `background` stay opaque -- only the bare window shows
     /// the desktop through.
     float  window_opacity  = 1.0f;
+    /// How far the desktop behind a see-through window is blurred (points;
+    /// 0 none). Where the platform can (macOS), a window_opacity below 1
+    /// turns the window translucent at run time, AppConfig::transparent or not.
+    float  window_blur     = 0.0f;
 
     /// Every widget's look. Null: the standard sheet. Point it at your own
     /// (usually a static) to restyle every widget at once.
@@ -408,7 +412,7 @@ namespace detail {
     float Theme::*floats_[] = {
         &Theme::radius_small, &Theme::radius_medium, &Theme::radius_large, &Theme::space_unit,
         &Theme::font_size, &Theme::line_hairline, &Theme::line_strong, &Theme::line_focus,
-        &Theme::depth_scale, &Theme::motion_scale, &Theme::window_opacity,
+        &Theme::depth_scale, &Theme::motion_scale, &Theme::window_opacity, &Theme::window_blur,
         &Theme::bar_height, &Theme::status_height, &Theme::tab_width, &Theme::mark, &Theme::content_size};
     r.type_rules = TypeRules{num::lerp(a.type_rules.ratio, b.type_rules.ratio, t), num::lerp(a.type_rules.floor, b.type_rules.floor, t),
                              num::lerp(a.type_rules.min_step, b.type_rules.min_step, t), t < 0.5f ? a.type_rules.grid : b.type_rules.grid};

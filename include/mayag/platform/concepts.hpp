@@ -103,6 +103,8 @@ template <class W> concept AsksForRedraw = requires(const W& w) { { w.wants_redr
 template <class W> concept OwesRedraw = requires(const W& w) { { w.redraw_pending() } -> std::convertible_to<bool>; };
 /// Window management from the app's own chrome (a frameless window).
 template <class W> concept Fullscreens = requires(W& w, bool on) { w.set_fullscreen(on); };
+/// Turns see-through (and blurs what is behind) at run time.
+template <class W> concept Translucents = requires(W& w, bool on, float blur) { w.set_translucent(on, blur); };
 template <class W> concept ManagesItself = requires(W& w) { w.begin_move(); w.minimize(); w.toggle_maximize(); };
 /// Holds images on the GPU (the DrawList names them by id).
 template <class W> concept UploadsImages = requires(W& w, std::uint32_t id, std::shared_ptr<const ImageData> img) {
@@ -202,6 +204,7 @@ MAYAG_CAPABILITY(repeats_keys, RepeatsKeys);
 MAYAG_CAPABILITY(asks_for_redraw, AsksForRedraw);
 MAYAG_CAPABILITY(owes_redraw, OwesRedraw);
 MAYAG_CAPABILITY(fullscreens, Fullscreens);
+MAYAG_CAPABILITY(translucents, Translucents);
 MAYAG_CAPABILITY(manages_itself, ManagesItself);
 MAYAG_CAPABILITY(uploads_images, UploadsImages);
 MAYAG_CAPABILITY(patches_images, PatchesImages);
@@ -218,7 +221,7 @@ MAYAG_CAPABILITY(scripted, Scripted);
 /// Every capability there is: the universe capabilities_of filters.
 using all = caps<event_fd, draws_live, replaces_queued_frames, counts_skipped_frames, reports_queue_full, latches_late,
                  counts_latch_misses, reports_display_timing, repeats_keys, asks_for_redraw, owes_redraw,
-                 fullscreens, manages_itself, uploads_images, patches_images, moves_image_rows,
+                 fullscreens, translucents, manages_itself, uploads_images, patches_images, moves_image_rows,
                  shares_event_queue, takes_text_input, measures_photons, prestarts_gpu,
                  reads_clipboard_anywhere, pipes_clipboard, scripted>;
 }  // namespace cap
