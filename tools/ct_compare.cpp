@@ -14,6 +14,8 @@
 //   CT_INK=white|black             text colour (white: smoothing level 4)
 //   CT_LIST=N                      list glyphs whose ink is off by more than N %
 //   CT_DUMP=hex                    print one glyph from both, side by side
+//   CT_WGHT=N                      pin a variable font's wght axis on both sides (default: 400 for mayag,
+//                                  the font's own default instance for CoreText)
 //
 //   clang++ -std=gnu++2c -O1 -Iinclude -Ithird_party/jaal/include \
 //       -framework CoreText -framework CoreGraphics -framework CoreFoundation \
@@ -52,8 +54,32 @@ CTFontRef make_font(const char* path, double size) {
     CFURLRef url = CFURLCreateWithFileSystemPath(nullptr, p, kCFURLPOSIXPathStyle, false);
     CFArrayRef descs = CTFontManagerCreateFontDescriptorsFromURL(url);
     CTFontRef f = nullptr;
-    if (descs && CFArrayGetCount(descs) > 0)
-        f = CTFontCreateWithFontDescriptor(static_cast<CTFontDescriptorRef>(CFArrayGetValueAtIndex(descs, 0)), size, nullptr);
+    if (descs && CFArrayGetCount(descs) > 0) {
+        // A variable font file yields one descriptor per named instance, Light first
+        // for SF Mono; the comparison wants Regular, which is what mayag's CSS 400 maps to.
+        CFIndex pick = 0;
+        for (CFIndex i = 0; i < CFArrayGetCount(descs); ++i) {
+            CFStringRef ps = static_cast<CFStringRef>(CTFontDescriptorCopyAttribute(
+                static_cast<CTFontDescriptorRef>(CFArrayGetValueAtIndex(descs, i)), kCTFontNameAttribute));
+            const bool regular = ps && CFStringHasSuffix(ps, CFSTR("-Regular"));
+            if (ps) CFRelease(ps);
+            if (regular) { pick = i; break; }
+        }
+        CTFontDescriptorRef d = static_cast<CTFontDescriptorRef>(CFArrayGetValueAtIndex(descs, pick));
+        // CT_WGHT pins the variable-font weight axis so both sides draw the same instance
+        // (a variable font's default instance is not necessarily wght 400).
+        if (const char* w = std::getenv("CT_WGHT")) {
+            const int tag = 0x77676874;   // 'wght'
+            CFNumberRef axis = CFNumberCreate(nullptr, kCFNumberIntType, &tag);
+            const double wv = std::atof(w);
+            CFNumberRef val = CFNumberCreate(nullptr, kCFNumberDoubleType, &wv);
+            CTFontDescriptorRef d2 = CTFontDescriptorCreateCopyWithVariation(d, axis, static_cast<CGFloat>(wv));
+            f = CTFontCreateWithFontDescriptor(d2, size, nullptr);
+            CFRelease(d2); CFRelease(axis); CFRelease(val);
+        } else {
+            f = CTFontCreateWithFontDescriptor(d, size, nullptr);
+        }
+    }
     if (descs) CFRelease(descs);
     CFRelease(url);
     CFRelease(p);
@@ -170,7 +196,8 @@ Img cg_glyph(CTFontRef font, CGGlyph g, bool white_ink, double frac) {
 }
 
 Img my_glyph(mayag::typo::FontStack& st, std::uint16_t gid, float size, int phase, int smoothing) {
-    const auto* g = st.glyph(0, gid, size, 400.0f, {}, false, phase, smoothing);
+    static const float wght = std::getenv("CT_WGHT") ? static_cast<float>(std::atof(std::getenv("CT_WGHT"))) : 400.0f;
+    const auto* g = st.glyph(0, gid, size, wght, {}, false, phase, smoothing);
     Img r;
     if (!g || !g->valid || g->size.x <= 0) return r;
     const auto& at = st.atlas();
