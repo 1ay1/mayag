@@ -20,6 +20,7 @@
 #include "../core/geometry.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <unordered_map>
@@ -98,6 +99,14 @@ struct hash<mayag::typo::GlyphKey> {
 }  // namespace std
 
 namespace mayag::typo {
+
+/// b / 255.0f for every byte, to the bit: the atlas sampler reads four
+/// bytes per sampled pixel and a table load beats a divide.
+inline constexpr std::array<float, 256> byte_unit = [] {
+    std::array<float, 256> t{};
+    for (std::size_t i = 0; i < t.size(); ++i) t[i] = static_cast<float>(i) / 255.0f;
+    return t;
+}();
 
 // ════════════════════════════════════════════════════════════════════════
 // Cached glyph
@@ -467,11 +476,10 @@ class Atlas {
         const int y1 = std::min(y0 + 1, height_ - 1);
         const float tx = fx - static_cast<float>(x0), ty = fy - static_cast<float>(y0);
 
-        const auto px = [&](int x, int y) -> float {
-            return pixels_[static_cast<std::size_t>(y) * width_ + x] / 255.0f;
-        };
-        return num::lerp(num::lerp(px(x0, y0), px(x1, y0), tx),
-                         num::lerp(px(x0, y1), px(x1, y1), tx), ty);
+        const std::uint8_t* r0 = pixels_.data() + static_cast<std::size_t>(y0) * width_;
+        const std::uint8_t* r1 = pixels_.data() + static_cast<std::size_t>(y1) * width_;
+        return num::lerp(num::lerp(byte_unit[r0[x0]], byte_unit[r0[x1]], tx),
+                         num::lerp(byte_unit[r1[x0]], byte_unit[r1[x1]], tx), ty);
     }
 
     /// Drop glyphs untouched for `max_age` frames. Called opportunistically;

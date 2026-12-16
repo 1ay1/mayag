@@ -108,9 +108,20 @@ struct SrgbFloatTables {
     return Vec4{l.enc(c.x / a) * t, l.enc(c.y / a) * t, l.enc(c.z / a) * t, t};
 }
 
-namespace detail {
+/// The part of the text blend that depends only on the ink: its colour,
+/// encoded, and its alpha. One glyph instance has one ink, so the loop over
+/// its pixels computes this once instead of three divides and three
+/// table encodes per pixel.
+struct TextInk {
+    float r{}, g{}, b{}, a{};
+};
 
-}  // namespace detail
+[[nodiscard]] inline TextInk text_ink(Vec4 c) noexcept {
+    const float a = c.w;
+    if (a <= 1e-6f) return TextInk{};
+    const auto& l = srgb_lut();
+    return TextInk{l.enc(c.x / a), l.enc(c.y / a), l.enc(c.z / a), a};
+}
 
 /// A linear-light RGBA framebuffer. Compositing happens here, in linear space,
 /// premultiplied — the encode to sRGB is a single final pass.
@@ -218,24 +229,36 @@ class Framebuffer {
     /// in linear light is off by up to 30/255 at glyph edges).
     void blend_text(int x, int y, Vec4 src_premul, float cov) noexcept {
         if (cov <= 0.0f || src_premul.w <= 0.0f) return;
+        blend_text(x, y, text_ink(src_premul), cov, srgb_lut());
+    }
+
+    /// The same blend with the ink's encode already done (see TextInk).
+    void blend_text(int x, int y, const TextInk& ink, float cov,
+                    const detail::SrgbFloatTables& l) noexcept {
+        if (cov <= 0.0f || ink.a <= 0.0f) return;
         Vec4& dst = at(x, y);
         // THE formula is kernel::encoded_text_source: the encoded source of a
         // premultiplied "over" in encoded space, which is what the GPU's
         // fixed-function blend applies on a UNORM view. Here the same "over"
         // is done in software on the encoded destination, so CPU and GPU
         // cannot disagree on the blend.
-        const Vec4 s = fast_text_source(cov, src_premul);
-        const auto enc = [](float v) { return srgb_lut().enc(v); };
-        const auto dec = [](float v) { return srgb_lut().dec(v); };
-        // Destination is premultiplied over an opaque backdrop in practice;
-        // un-premultiply defensively so a translucent layer still blends its
-        // colour, then keep its alpha moving toward the source's.
+        const float t = num::saturate(cov * ink.a);
+        const float k = 1.0f - t;
+        const float sr = ink.r * t, sg = ink.g * t, sb = ink.b * t;
+        if (dst.w == 1.0f) {
+            // Opaque backdrop, the usual case: the un-premultiply divides by
+            // one and the output alpha stays one, so both drop out exactly.
+            dst = Vec4{l.dec(sr + l.enc(dst.x) * k), l.dec(sg + l.enc(dst.y) * k),
+                       l.dec(sb + l.enc(dst.z) * k), 1.0f};
+            return;
+        }
+        // Otherwise un-premultiply defensively so a translucent layer still
+        // blends its colour, then keep its alpha moving toward the source's.
         const float da = dst.w > 1e-6f ? dst.w : 1.0f;
-        const float k = 1.0f - s.w;
-        const float r = dec(s.x + enc(dst.x / da) * k);
-        const float g = dec(s.y + enc(dst.y / da) * k);
-        const float b = dec(s.z + enc(dst.z / da) * k);
-        const float oa = dst.w + (1.0f - dst.w) * s.w;
+        const float r = l.dec(sr + l.enc(dst.x / da) * k);
+        const float g = l.dec(sg + l.enc(dst.y / da) * k);
+        const float b = l.dec(sb + l.enc(dst.z / da) * k);
+        const float oa = dst.w + (1.0f - dst.w) * t;
         dst = Vec4{r * oa, g * oa, b * oa, oa};
     }
 
@@ -698,6 +721,37 @@ class Software {
         // pass.
         if (kind == ShapeKind::backdrop) {
             blur_backdrop(inst, fb, x0, y0, x1, y1, center, half);
+            return;
+        }
+
+        // ── bitmap glyph: the hot path of every text-heavy frame ────────
+        //
+        // The same maths as coverage_at's glyph case and kernel::glyph_coverage
+        // for a plain coverage bitmap (no distance field, no DirectWrite
+        // contrast), with what is constant per row or per instance hoisted
+        // out of the pixel loop: the row's v, the ink's encoded colour, the
+        // table handle, and a skip of the quad's empty skirt.
+        if (kind == ShapeKind::glyph && sampler != nullptr && !is_gradient && simple_blend &&
+            (inst.flags & (kernel::FLAG_GLYPH_SDF | kernel::FLAG_GLYPH_DWRITE)) == 0u) {
+            const TextInk ink = text_ink(inst.color);
+            if (ink.a <= 0.0f) return;
+            const detail::SrgbFloatTables& lut = srgb_lut();
+            const float left = center.x - half.x, top = center.y - half.y;
+            const float w2 = half.x * 2.0f, h2 = half.y * 2.0f;
+            for (int y = y0; y < y1; ++y) {
+                const float py = static_cast<float>(y) + 0.5f;
+                const float ny = (py - top) / h2;
+                if (ny < 0.0f || ny > 1.0f) continue;
+                const float v = num::lerp(inst.uv.y, inst.uv.w, num::saturate(ny));
+                for (int x = x0; x < x1; ++x) {
+                    const float nx = (static_cast<float>(x) + 0.5f - left) / w2;
+                    if (nx < 0.0f || nx > 1.0f) continue;
+                    const float u = num::lerp(inst.uv.x, inst.uv.z, num::saturate(nx));
+                    const float cov = sampler->sample(inst.texture_slot, u, v);
+                    if (cov <= 0.001f) continue;
+                    fb.blend_text(x, y, ink, cov, lut);
+                }
+            }
             return;
         }
 
