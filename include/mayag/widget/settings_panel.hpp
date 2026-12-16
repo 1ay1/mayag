@@ -133,6 +133,11 @@ struct SettingsPanelProps {
     /// The panel IS a window (a settings window): it fills it edge to edge,
     /// no card radius, border or shadow -- the window frame is the frame.
     bool        windowed = false;
+    /// Windowed, in a window wider than this (`width`): the panel is a
+    /// column this wide, centred, between two hairlines -- a full-width
+    /// panel on a wide screen strands each row's control far from its
+    /// title. 0 = edge to edge at any width.
+    float       max_width = 0.0f;
 };
 
 // ── geometry (fixed, so selection can be scrolled into view exactly) ──────
@@ -794,6 +799,11 @@ template <ControlContext C, class On>
               v(std::move(header), node(std::move(body)) | grow() | min_size(0, 0) | width(pct(100)), std::move(footer))
                   | grow() | height(pct(100)) | min_size(0, 0))
             | width(pct(100)) | height(pct(100)) | role(a11y::Role::dialog) | label(p.title)).build();
+    if (p.windowed && p.max_width > 0.0f && p.width > p.max_width + 2.0f) {
+        const auto edge = [&] { return (box() | width(t.stroke(1)) | height(pct(100)) | bg(line)).build(); };
+        return (h(edge(), node(std::move(panel)) | width(std::round(p.max_width)) | height(pct(100)) | clip, edge())
+                | width(pct(100)) | height(pct(100)) | justify(Justify::center) | clip | bg(t.background) | id_of(base)).build();
+    }
     if (p.windowed)
         return (node(std::move(panel)) | width(pct(100)) | height(pct(100)) | clip | bg(t.background) | id_of(base)).build();
     return (node(std::move(panel))

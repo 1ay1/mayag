@@ -684,11 +684,25 @@ class MacWindow {
 
     // ── window actions (an undecorated window's own title area) ─────────────
 
-    /// Move the window with the pointer, from the press being handled now.
+    /// Move the window with the pointer, from the press being handled now --
+    /// or from a drag that began on a control: the move starts from the
+    /// PRESS (AppKit wants a mouse-down), so the point grabbed catches up
+    /// with the pointer and stays under it. Nothing when the button is
+    /// already up (the drag's release was in the same batch).
     void begin_move() {
         using namespace objc;
         if (window_ == nullptr) return;
+        if ((msg_cls<unsigned long>(objc_getClass("NSEvent"), sel("pressedMouseButtons")) & 1u) == 0) return;
         id ev = msg<id>(app_, sel("currentEvent"));
+        if (ev == nullptr || msg<unsigned long>(ev, sel("type")) != ev_left_down) {
+            // the event batch moved on (a drag past the threshold): the press, again
+            using Make = id (*)(id, SEL, unsigned long, CGPoint, unsigned long, double, long, id, long, long, float);
+            ev = reinterpret_cast<Make>(objc_msgSend)(
+                reinterpret_cast<id>(objc_getClass("NSEvent")),
+                sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+                ev_left_down, press_at_, 0ul, press_time_, msg<long>(window_, sel("windowNumber")),
+                static_cast<id>(nullptr), 0l, 1l, 1.0f);
+        }
         if (ev != nullptr) msg<void>(window_, sel("performWindowDragWithEvent:"), ev);
     }
     void minimize() {
@@ -1112,6 +1126,10 @@ class MacWindow {
 
     void translate(id ev, std::vector<Event>& out) {
         using namespace objc;
+        if (msg<unsigned long>(ev, sel("type")) == ev_left_down) {   // where a window drag would start from (begin_move)
+            press_at_ = msg<CGPoint>(ev, sel("locationInWindow"));
+            press_time_ = msg<double>(ev, sel("timestamp"));
+        }
         const std::size_t before = out.size();
         translate_one(ev, out);
         // Every event translate_one emits is user input (resize and close are
@@ -1437,6 +1455,8 @@ class MacWindow {
     float applied_radius_ = 0.0f;    ///< the layer's corner radius now
     int   applied_blur_ = 0;         ///< the WindowServer's blur radius now
     id    surface_layer_ = nullptr;  ///< the layer those were applied to (the GPU swaps it)
+    CGPoint press_at_{};             ///< the last left press, in window points (begin_move)
+    double  press_time_ = 0.0;       ///< ... and its timestamp
     int   shadow_stale_ = 0;         ///< presents left that re-derive the shadow from the new shape
     bool  right_from_ctrl_ = false;      ///< this left press was reported as right (ctrl-click)
     bool  ctrl_click_is_right_ = false;  ///< off: a terminal's apps see ctrl+click as itself
