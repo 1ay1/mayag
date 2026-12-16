@@ -54,6 +54,10 @@ inline bool insert_dotted_circles(Buffer& b, bool has_broken_syllable,
     GlyphInfo dottedcircle{};
     dottedcircle.codepoint = 0x25CCu;
     dottedcircle.gid = glyph;
+    // HarfBuzz builds this info zero-initialised, so its general category is
+    // 0 = Control (not a letter): a word-start test on it (Indic's 'init')
+    // sees a non-letter before the next syllable. Our enum starts at Lu.
+    dottedcircle.gc = static_cast<std::uint8_t>(ucd::GeneralCategory::Cc);
     dottedcircle.shaper_cat = static_cast<std::uint8_t>(dottedcircle_category);
     if (dottedcircle_position != -1) dottedcircle.shaper_pos = static_cast<std::uint8_t>(dottedcircle_position);
 

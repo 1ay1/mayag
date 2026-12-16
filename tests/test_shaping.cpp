@@ -11,6 +11,11 @@
 // across ~200 system fonts.
 // Lines whose font is not installed (Linux CI) are skipped. Regenerate with
 // tools/hb_capture.sh after adding cases to corpus.txt.
+//
+// tests/data/shaping/expected_linux.txt is the Linux counterpart: ~1200 cases
+// over the Noto script fonts (every Indic script, Arabic, Hebrew, Thai, Lao,
+// Khmer, Myanmar, Sinhala, Georgian, Armenian), the corpus' texts plus seeded
+// random sequences, from tools/linux_shaping_corpus.py.
 #include "../tools/hb_compat.hpp"
 #include "font_fingerprint.hpp"
 
@@ -28,8 +33,11 @@
 int main() {
     using namespace mayag::typo;
     const std::string dir = std::string{MAYAG_SOURCE_DIR} + "/tests/data/shaping/";
-    std::ifstream in{dir + "expected.txt"};
-    if (!in) { std::printf("FAIL  cannot read expected.txt\n"); return 1; }
+    // expected.txt: the macOS corpus (Apple's system fonts); expected_linux.txt:
+    // Noto script fonts (tools/linux_shaping_corpus.py). Each case runs only
+    // where its font file is installed and is the build it was captured from.
+    std::ifstream in_mac{dir + "expected.txt"}, in_linux{dir + "expected_linux.txt"};
+    if (!in_mac) { std::printf("FAIL  cannot read expected.txt\n"); return 1; }
     // The cases were captured from this exact set of font files; another
     // macOS release ships other builds at the same paths (different glyph
     // ids, kerning), so a case runs only on the file it was captured from.
@@ -51,7 +59,10 @@ int main() {
     std::map<std::string, std::shared_ptr<Face>> faces;
     int pass = 0, fail = 0, skipped = 0, via_coretext = 0;
     std::string line;
-    while (std::getline(in, line)) {
+    const auto next = [&]() {
+        return std::getline(in_mac, line) || (in_linux && std::getline(in_linux, line));
+    };
+    while (next()) {
         // FONT|TEXT|ARGS|EXPECTED (texts never contain '|')
         const auto a = line.find('|');
         const auto b = line.find('|', a + 1);
