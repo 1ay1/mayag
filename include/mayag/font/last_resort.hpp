@@ -611,7 +611,7 @@ namespace detail {
             const int cy = (ya + yb) / 2;
             const int lx = ix0 + ((ix1 - ix0) - cnt * w) / 2 + (w - cw) / 2;
             for (int k = 0; k < cnt; ++k)
-                add_scaled(cs, line[ln][static_cast<std::size_t>(k)], lx + k * w, cy - h / 2, lx + k * w + cw, cy + h / 2, 11);
+                add_scaled(cs, line[ln][static_cast<std::size_t>(k)], lx + k * w, cy - h / 2, lx + k * w + cw, cy + h / 2, 15);
         }
         append(cs);
     }
