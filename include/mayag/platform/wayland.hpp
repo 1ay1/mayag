@@ -632,6 +632,9 @@ class WaylandWindow {
             const auto ih = static_cast<std::int32_t>(cfg.size.y);
             wl::request(toplevel_, wl::toplevel_set_min_size, iw, ih);
             wl::request(toplevel_, wl::toplevel_set_max_size, iw, ih);
+        } else if (cfg.min_size.x > 0 || cfg.min_size.y > 0) {
+            wl::request(toplevel_, wl::toplevel_set_min_size, static_cast<std::int32_t>(cfg.min_size.x),
+                        static_cast<std::int32_t>(cfg.min_size.y));
         }
 
         // Server-side decorations: ask, and take what we are given. A

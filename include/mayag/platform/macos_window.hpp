@@ -194,6 +194,9 @@ class MacWindow {
         startup::mark("  mac: window created");
 
         msg<void>(win, sel("setTitle:"), nsstring(cfg.title));
+        if (cfg.min_size.x > 0 || cfg.min_size.y > 0)
+            msg<void>(win, sel("setContentMinSize:"),
+                      CGSize{static_cast<double>(cfg.min_size.x), static_cast<double>(cfg.min_size.y)});
         if (!cfg.decorated) msg<void>(win, sel("setHasShadow:"), static_cast<BOOL>(YES));
         if (cfg.child) {
             // beside the window that asked for it, the way a preferences

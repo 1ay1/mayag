@@ -70,6 +70,7 @@ struct WindowSpec {
     std::string   title;
     Vec2          size{820.0f, 600.0f};   ///< initial logical size
     bool          resizable = true;
+    Vec2          min_size{};             ///< the smallest it resizes to (0: no floor beyond the platform's)
     friend bool operator==(const WindowSpec&, const WindowSpec&) = default;
 };
 

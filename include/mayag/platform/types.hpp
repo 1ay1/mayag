@@ -49,6 +49,8 @@ struct PhotonStats {
 struct WindowConfig {
     std::string title = "mayag";
     Vec2        size{1024, 640};
+    /// the smallest the user can resize it to, logical px (0: the platform's floor)
+    Vec2        min_size{};
     bool        resizable   = true;
     bool        decorated   = true;
     bool        transparent = false;

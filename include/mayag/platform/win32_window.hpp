@@ -244,6 +244,7 @@ class Win32Window {
         w.state_->clear = cfg.background;
         w.state_->decorated = cfg.decorated;
         w.state_->resizable = cfg.resizable;
+        w.state_->min_size = cfg.min_size;
         w.state_->vsync = cfg.vsync;
         w.state_->load_settings();
 
@@ -779,6 +780,7 @@ class Win32Window {
         bool decorated = true;
         Vec2 size{1024, 640};
         float dpi = 1.0f;
+        Vec2  min_size{};   ///< WindowConfig::min_size, logical
         std::deque<Event> queue;
         backend::Framebuffer fb{1024, 640};
         const backend::CoverageSampler* sampler = nullptr;
@@ -1365,8 +1367,10 @@ class Win32Window {
                 // A floor on the size, so a drag can never produce a
                 // degenerate (e.g. 1px) client that layouts cannot handle.
                 auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-                mmi->ptMinTrackSize.x = static_cast<LONG>(200.0f * st->dpi);
-                mmi->ptMinTrackSize.y = static_cast<LONG>(120.0f * st->dpi);
+                // (the program's own floor is client size; the frame adds a little,
+                // so this errs on the generous side, as a floor should)
+                mmi->ptMinTrackSize.x = static_cast<LONG>(std::max(200.0f, st->min_size.x) * st->dpi);
+                mmi->ptMinTrackSize.y = static_cast<LONG>(std::max(120.0f, st->min_size.y) * st->dpi);
                 return 0;
             }
 

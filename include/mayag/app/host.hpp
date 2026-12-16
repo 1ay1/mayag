@@ -135,6 +135,7 @@ template <Program P>
 struct AppConfig {
     std::string title = "mayag";
     Vec2        size{1024, 640};
+    Vec2        min_size{};      ///< the smallest the window resizes to (0: the platform's floor)
     bool        resizable = true;
     bool        vsync     = true;   ///< false: async presents (tearing), input drawn at once: lowest latency
     /// Ask the compositor for server-side decorations. An app that draws its
@@ -934,7 +935,8 @@ class window_host {
                     if ((*it)->spec.title != w.title) { (*it)->win.set_title(w.title); (*it)->spec.title = w.title; }
                     continue;
                 }
-                auto opened = W::open(platform::WindowConfig{.title = w.title, .size = w.size, .resizable = w.resizable,
+                auto opened = W::open(platform::WindowConfig{.title = w.title, .size = w.size, .min_size = w.min_size,
+                                                             .resizable = w.resizable,
                                                              .decorated = true, .transparent = false, .vsync = cfg_.vsync,
                                                              .background = theme_.background, .child = true});
                 if (!opened) continue;
