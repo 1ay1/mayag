@@ -714,25 +714,57 @@ class MacWindow {
         using namespace objc;
         const char* name = nullptr;
         switch (shape) {
-            case CursorShape::text:        name = "IBeamCursor"; break;
-            case CursorShape::pointer:     name = "pointingHandCursor"; break;
-            case CursorShape::crosshair:   name = "crosshairCursor"; break;
-            case CursorShape::resize_h:    name = "resizeLeftRightCursor"; break;
-            case CursorShape::resize_v:    name = "resizeUpDownCursor"; break;
-            case CursorShape::grab:        name = "openHandCursor"; break;
-            case CursorShape::grabbing:    name = "closedHandCursor"; break;
-            case CursorShape::not_allowed: name = "operationNotAllowedCursor"; break;
-            default:                       name = "arrowCursor"; break;
+            case CursorShape::text:          name = "IBeamCursor"; break;
+            case CursorShape::vertical_text: name = "IBeamCursorForVerticalLayout"; break;
+            case CursorShape::pointer:       name = "pointingHandCursor"; break;
+            case CursorShape::crosshair:
+            case CursorShape::cell:          name = "crosshairCursor"; break;
+            case CursorShape::resize_h:
+            case CursorShape::col_resize:
+            case CursorShape::resize_nwse:   // AppKit has no public diagonal cursors
+            case CursorShape::resize_nesw:   name = "resizeLeftRightCursor"; break;
+            case CursorShape::resize_e:      name = "resizeRightCursor"; break;
+            case CursorShape::resize_w:      name = "resizeLeftCursor"; break;
+            case CursorShape::resize_v:
+            case CursorShape::row_resize:    name = "resizeUpDownCursor"; break;
+            case CursorShape::resize_n:      name = "resizeUpCursor"; break;
+            case CursorShape::resize_s:      name = "resizeDownCursor"; break;
+            case CursorShape::resize_ne: case CursorShape::resize_nw:
+            case CursorShape::resize_se: case CursorShape::resize_sw: name = "resizeUpDownCursor"; break;
+            case CursorShape::grab:
+            case CursorShape::move:
+            case CursorShape::all_scroll:    name = "openHandCursor"; break;
+            case CursorShape::grabbing:      name = "closedHandCursor"; break;
+            case CursorShape::not_allowed:
+            case CursorShape::no_drop:       name = "operationNotAllowedCursor"; break;
+            case CursorShape::context_menu:  name = "contextualMenuCursor"; break;
+            case CursorShape::alias:         name = "dragLinkCursor"; break;
+            case CursorShape::copy:          name = "dragCopyCursor"; break;
+            default:                         name = "arrowCursor"; break;
         }
         id cursor = msg_cls<id>(objc_getClass("NSCursor"), sel(name));
         cursor_ = cursor;
         if (ime_) ime_->cursor = cursor;
-        if (cursor != nullptr) msg<void>(cursor, sel("set"));
+        // The cursor is one for the whole screen: only the window under the
+        // pointer may set it, or a window behind (the main one, with its
+        // I-beam over the chat) would paint its shape over a dialog in front.
+        if (cursor != nullptr && !cursor_hidden_ && under_pointer()) msg<void>(cursor, sel("set"));
     }
     /// AppKit resets the cursor to the arrow on its own (entering the window,
     /// a focus change, a cursor rect update): re-assert the app's.
     void reapply_cursor() const {
-        if (cursor_ != nullptr && !cursor_hidden_) objc::msg<void>(cursor_, objc::sel("set"));
+        using namespace objc;
+        if (cursor_hidden_ || !under_pointer()) return;
+        id c = cursor_ != nullptr ? cursor_ : msg_cls<id>(objc_getClass("NSCursor"), sel("arrowCursor"));
+        if (c != nullptr) msg<void>(c, sel("set"));
+    }
+    /// Whether this window is the topmost one under the pointer.
+    [[nodiscard]] bool under_pointer() const {
+        using namespace objc;
+        if (window_ == nullptr) return false;
+        const CGPoint at = msg_cls<CGPoint>(objc_getClass("NSEvent"), sel("mouseLocation"));
+        const long top = msg_cls<long>(objc_getClass("NSWindow"), sel("windowNumberAtPoint:belowWindowWithWindowNumber:"), at, 0l);
+        return top == msg<long>(window_, sel("windowNumber"));
     }
 
     // ── images (image(id) nodes) ────────────────────────────────────────────────
@@ -1151,6 +1183,24 @@ class MacWindow {
                 reapply_cursor();
                 break;
             case ev_mouse_moved:
+                // The tracking area reports motion even where another of our
+                // windows covers this one: there the pointer isn't ours, so
+                // it is parked off-surface (hover clears, the cursor is left
+                // to the window in front).
+                if (!under_pointer()) {
+                    if (last_mouse_ != Vec2{-1.0f, -1.0f}) {
+                        out.push_back(MouseMove{Vec2{-1.0f, -1.0f}, Vec2{}, mods});
+                        last_mouse_ = Vec2{-1.0f, -1.0f};
+                    }
+                    break;
+                }
+                if (p == last_mouse_) break;
+                // the pointer is over this window: its cursor, whatever another
+                // window (or AppKit) set last
+                reapply_cursor();
+                out.push_back(MouseMove{p, p - last_mouse_, mods});
+                last_mouse_ = p;
+                break;
             case ev_left_dragged:
             case ev_right_dragged:
             case ev_other_dragged:

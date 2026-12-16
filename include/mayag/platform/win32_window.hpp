@@ -1223,28 +1223,28 @@ class Win32Window {
             case CursorShape::resize_nesw: id = reinterpret_cast<const wchar_t*>(32643); break;  // IDC_SIZENESW
             case CursorShape::not_allowed: id = reinterpret_cast<const wchar_t*>(32648); break;  // IDC_NO
             case CursorShape::wait:        id = reinterpret_cast<const wchar_t*>(32514); break;  // IDC_WAIT
-            case CursorShape::help:
-            case CursorShape::progress:
-            case CursorShape::context_menu:
-            case CursorShape::cell:
-            case CursorShape::vertical_text:
-            case CursorShape::alias:
-            case CursorShape::copy:
+            case CursorShape::help:        id = reinterpret_cast<const wchar_t*>(32651); break;  // IDC_HELP
+            case CursorShape::progress:    id = reinterpret_cast<const wchar_t*>(32650); break;  // IDC_APPSTARTING
             case CursorShape::move:
-            case CursorShape::no_drop:
-            case CursorShape::all_scroll:
-            case CursorShape::zoom_in:
-            case CursorShape::zoom_out:
+            case CursorShape::all_scroll:  id = reinterpret_cast<const wchar_t*>(32646); break;  // IDC_SIZEALL
+            case CursorShape::no_drop:     id = reinterpret_cast<const wchar_t*>(32648); break;  // IDC_NO
+            case CursorShape::vertical_text: id = reinterpret_cast<const wchar_t*>(32513); break;
             case CursorShape::col_resize:
+            case CursorShape::resize_e:
+            case CursorShape::resize_w:    id = reinterpret_cast<const wchar_t*>(32644); break;  // IDC_SIZEWE
             case CursorShape::row_resize:
             case CursorShape::resize_n:
-            case CursorShape::resize_e:
-            case CursorShape::resize_s:
-            case CursorShape::resize_w:
-            case CursorShape::resize_ne:
+            case CursorShape::resize_s:    id = reinterpret_cast<const wchar_t*>(32645); break;  // IDC_SIZENS
             case CursorShape::resize_nw:
-            case CursorShape::resize_se:
-            case CursorShape::resize_sw:
+            case CursorShape::resize_se:   id = reinterpret_cast<const wchar_t*>(32642); break;  // IDC_SIZENWSE
+            case CursorShape::resize_ne:
+            case CursorShape::resize_sw:   id = reinterpret_cast<const wchar_t*>(32643); break;  // IDC_SIZENESW
+            case CursorShape::context_menu:
+            case CursorShape::cell:
+            case CursorShape::alias:
+            case CursorShape::copy:
+            case CursorShape::zoom_in:
+            case CursorShape::zoom_out:
                 id = reinterpret_cast<const wchar_t*>(32512); break; // IDC_ARROW
             case CursorShape::arrow:       break;
         }
