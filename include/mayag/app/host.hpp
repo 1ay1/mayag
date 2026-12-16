@@ -836,14 +836,21 @@ class window_host {
     void handle(const UploadImage& e) {
         if constexpr (platform::has<W, platform::cap::uploads_images>) {
             // shared<T> holds a shared_ptr<const T>; alias it without a copy.
-            window_.upload_image(e.id, std::shared_ptr<const ImageData>(
-                std::make_shared<jaal::shared<ImageData>>(e.image), &e.image.get()));
+            std::shared_ptr<const ImageData> img(std::make_shared<jaal::shared<ImageData>>(e.image), &e.image.get());
+            window_.upload_image(e.id, img);
+            // an image belongs to the app, not to one window: child windows
+            // draw image(id) too, now and when they open later
+            std::erase_if(images_, [&](const auto& kv) { return kv.first == e.id; });
+            images_.emplace_back(e.id, img);
+            for (auto& s : children_) { s->win.upload_image(e.id, img); s->dirty = true; }
             dirty_ = true;
         }
     }
     void handle(const ReleaseImage& e) {
         if constexpr (platform::has<W, platform::cap::uploads_images>) {
             window_.release_image(e.id);
+            std::erase_if(images_, [&](const auto& kv) { return kv.first == e.id; });
+            for (auto& s : children_) { s->win.release_image(e.id); s->dirty = true; }
             dirty_ = true;
         }
     }
@@ -958,6 +965,8 @@ class window_host {
                 s->atlas_owed = Rect{0, 0, static_cast<float>(a.width()), static_cast<float>(a.height())};
                 s->color_owed = s->atlas_owed;
                 s->atlas_gen = a.generation();
+                if constexpr (platform::has<W, platform::cap::uploads_images>)
+                    for (const auto& [img_id, img] : images_) s->win.upload_image(img_id, img);
                 children_.push_back(std::move(s));
                 dirty_ = true;
             }
@@ -1149,6 +1158,8 @@ class window_host {
     }
 
     std::vector<std::unique_ptr<Surface>> children_;
+    /// images uploaded with upload(): every window gets them
+    std::vector<std::pair<std::uint32_t, std::shared_ptr<const ImageData>>> images_;
     bool dirty_children_ = false;   ///< redraw every child (the model changed)
     double child_time_ = 0.0;
 

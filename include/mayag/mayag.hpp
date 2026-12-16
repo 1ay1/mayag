@@ -127,6 +127,10 @@ struct RenderOptions {
     /// Resolves `var::` tokens and `state::dark` rules. A one-shot render has
     /// no pointer, so every element renders in its rest state.
     Theme theme = themes::midnight;
+
+    /// What image(id) draws: the pixels by texture id (the one-shot
+    /// counterpart of the upload() effect). Unknown ids draw white.
+    std::vector<std::pair<std::uint32_t, std::shared_ptr<const ImageData>>> images{};
 };
 
 namespace detail {
@@ -186,6 +190,12 @@ template <typename Ui>
 
     const backend::CoverageSampler* sampler =
         static_cast<const backend::CoverageSampler*>(&bound.sampler);
+    backend::ImageStore store;
+    if (!opts.images.empty()) {
+        store.set_glyphs(sampler);
+        for (const auto& [id, img] : opts.images) store.upload(id, img);
+        sampler = &store;
+    }
 
     // Tiled + parallel. Bit-identical to the reference path (asserted by
     // tests), so there is no reason to take the slow one.

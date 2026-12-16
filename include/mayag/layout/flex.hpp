@@ -304,15 +304,16 @@ inline void arrange_children(Node& node, const Rect& content, const TextMeasurer
         float  main;         ///< working main size (mutated by flex)
         Insets margin;
 
-        /// Leading margin as a Vec2 in (main, cross) order for `ax`, so the
-        /// positioning loop stays axis-agnostic instead of branching twice.
-        [[nodiscard]] constexpr Vec2 margin_lead(Axis ax) const noexcept {
-            return ax == Axis::horizontal ? Vec2{margin.left, margin.top}
-                                          : Vec2{margin.top, margin.left};
+        /// Leading margin as a geometric Vec2 (x: left, y: top); the
+        /// positioning loop takes main_of / cross_of it like any other
+        /// size. (It used to be pre-swapped into (main, cross) order and
+        /// then swapped again: a column put a child's top margin on its
+        /// left and its left margin on its top.)
+        [[nodiscard]] constexpr Vec2 margin_lead(Axis) const noexcept {
+            return Vec2{margin.left, margin.top};
         }
-        [[nodiscard]] constexpr Vec2 margin_trail(Axis ax) const noexcept {
-            return ax == Axis::horizontal ? Vec2{margin.right, margin.bottom}
-                                          : Vec2{margin.bottom, margin.right};
+        [[nodiscard]] constexpr Vec2 margin_trail(Axis) const noexcept {
+            return Vec2{margin.right, margin.bottom};
         }
     };
     // Up to 32 children live on the stack; bigger containers use the heap.
