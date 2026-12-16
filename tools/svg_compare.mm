@@ -13,7 +13,7 @@
 //   clang++ -std=gnu++2c -O1 -Iinclude -Ithird_party/jaal/include -framework AppKit -framework CoreGraphics \
 //       -framework CoreFoundation tools/svg_compare.mm -o /tmp/svg_compare
 #include <mayag/image/svg.hpp>
-#include <mayag/image/svg_text.hpp>
+#include <mayag/font/svg_text.hpp>
 
 #import <AppKit/AppKit.h>
 

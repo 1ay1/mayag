@@ -818,23 +818,23 @@ class Software {
                 if (plane) {
                     const float fy = num::clamp(v * static_cast<float>(pl.h) - 0.5f, 0.0f,
                                                 static_cast<float>(pl.h - 1));
-                    const int iy0 = static_cast<int>(fy);
-                    const int iy1 = std::min(iy0 + 1, pl.h - 1);
-                    const float ty = fy - static_cast<float>(iy0);
-                    const std::uint8_t* r0 = pl.px + static_cast<std::size_t>(iy0) * pl.w;
-                    const std::uint8_t* r1 = pl.px + static_cast<std::size_t>(iy1) * pl.w;
+                    const int py0 = static_cast<int>(fy);
+                    const int py1 = std::min(py0 + 1, pl.h - 1);
+                    const float ty = fy - static_cast<float>(py0);
+                    const std::uint8_t* r0 = pl.px + static_cast<std::size_t>(py0) * pl.w;
+                    const std::uint8_t* r1 = pl.px + static_cast<std::size_t>(py1) * pl.w;
                     for (int x = x0; x < x1; ++x) {
                         const float nx = (static_cast<float>(x) + 0.5f - left) / w2;
                         if (nx < 0.0f || nx > 1.0f) continue;
                         const float u = num::lerp(inst.uv.x, inst.uv.z, num::saturate(nx));
                         const float fx = num::clamp(u * static_cast<float>(pl.w) - 0.5f, 0.0f,
                                                     static_cast<float>(pl.w - 1));
-                        const int ix0 = static_cast<int>(fx);
-                        const int ix1 = std::min(ix0 + 1, pl.w - 1);
-                        if ((r0[ix0] | r0[ix1] | r1[ix0] | r1[ix1]) == 0) continue;
-                        const float tx = fx - static_cast<float>(ix0);
-                        const float cov = num::lerp(num::lerp(num::byte_unit[r0[ix0]], num::byte_unit[r0[ix1]], tx),
-                                                    num::lerp(num::byte_unit[r1[ix0]], num::byte_unit[r1[ix1]], tx), ty);
+                        const int px0 = static_cast<int>(fx);
+                        const int px1 = std::min(px0 + 1, pl.w - 1);
+                        if ((r0[px0] | r0[px1] | r1[px0] | r1[px1]) == 0) continue;
+                        const float tx = fx - static_cast<float>(px0);
+                        const float cov = num::lerp(num::lerp(num::byte_unit[r0[px0]], num::byte_unit[r0[px1]], tx),
+                                                    num::lerp(num::byte_unit[r1[px0]], num::byte_unit[r1[px1]], tx), ty);
                         if (cov <= 0.001f) continue;
                         fb.blend_text(x, y, ink, cov, lut);
                     }

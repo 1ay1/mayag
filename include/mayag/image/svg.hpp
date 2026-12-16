@@ -24,7 +24,7 @@
 //     opacity / filters on the element as a whole (feGaussianBlur, feOffset, feFlood,
 //     feBlend, feComposite, feMerge, feColorMatrix, feComponentTransfer, feMorphology,
 //     feDropShadow, feTurbulence), <pattern> paint, markers
-//     <text> / <tspan> through set_svg_text_shaper (svg_text.hpp: the system fonts)
+//     <text> / <tspan> through set_svg_text_shaper (font/svg_text.hpp: the system fonts)
 // Not yet: textPath, lighting / feImage / feTile / feConvolveMatrix / feDisplacementMap, adjacent-sibling CSS selectors.
 // Malformed input renders what it can; nothing throws.
 
@@ -54,7 +54,7 @@ namespace mayag::imageio {
 /// What <text> needs from a font engine. `shape` lays out one run of UTF-8 for `font` and
 /// returns its glyphs: each with its advance in pixels (kerning included) and its outline as
 /// SVG path data in pixels, origin at the pen, y down. Left empty, text is not drawn (see
-/// svg_text.hpp for one backed by the system fonts).
+/// font/svg_text.hpp for one backed by the system fonts).
 struct SvgFont { std::string family; float size = 16; int weight = 400; bool italic = false; };
 struct SvgGlyph { float advance = 0; std::string d; };
 using SvgTextShaper = std::function<std::vector<SvgGlyph>(std::string_view utf8, const SvgFont&)>;

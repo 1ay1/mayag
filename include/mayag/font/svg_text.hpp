@@ -13,9 +13,9 @@
 // installed. Complex-script shaping and ligatures are not done here.
 #pragma once
 
-#include "svg.hpp"
-#include "../font/font.hpp"
-#include "../font/system.hpp"
+#include "../image/svg.hpp"
+#include "font.hpp"
+#include "system.hpp"
 
 #include <cstdio>
 #include <map>

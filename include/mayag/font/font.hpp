@@ -1665,10 +1665,10 @@ class FontStack : public Shaper {
                 // VS15 the text glyph. The role's monospace face often draws
                 // ☁ ❤ ☺ as outlines, and a terminal then showed the text
                 // form of a ❤\uFE0F a program asked to be red.
-                enum class Pres : std::uint8_t { any, emoji, text } pres = Pres::any;
+                enum class Pres : std::uint8_t { any, emoji, glyph_text } pres = Pres::any;
                 for (std::size_t k = i + 1; k < j; ++k) {
                     if (cps[k] == 0xFE0F || cps[k] == 0x20E3 || cps[k] == 0x200D || (cps[k] >= 0x1F3FB && cps[k] <= 0x1F3FF)) pres = Pres::emoji;
-                    if (cps[k] == 0xFE0E) { pres = Pres::text; break; }
+                    if (cps[k] == 0xFE0E) { pres = Pres::glyph_text; break; }
                 }
                 if (pres == Pres::any && (is_ri(cps[i]) || (ucd::is_extended_pictographic(cps[i]) &&
                                                              ucd::east_asian_width(cps[i]) == ucd::EastAsianWidth::W)))

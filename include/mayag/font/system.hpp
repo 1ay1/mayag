@@ -420,8 +420,12 @@ using EnvLookup = const char* (*)(const char*);
         // A face that covers no known script and has no colour glyphs is a
         // subsetted or icon-only artefact — keeping it would only add noise to
         // the fallback search. Symbol/emoji faces are kept (they cover those
-        // scripts); everything else must cover at least one.
-        if (!e.family.empty() && (e.scripts != 0 || e.color)) {
+        // scripts); everything else must cover at least one. An icon font (Symbols
+        // Nerd Font: Font Awesome, Octicons, Powerline in the private use area) has
+        // no script -- it used to pass because 'A' was answered with U+F041 -- so
+        // a face that draws private-use icons is kept for them.
+        const bool icons = std::any_of(e.cover.begin(), e.cover.end(), [](const auto& r) { return r.first <= 0xF8FF && r.second >= 0xE000; });
+        if (!e.family.empty() && (e.scripts != 0 || e.color || icons)) {
             out.push_back(std::move(e));
         }
     }

@@ -41,6 +41,12 @@ editor/syntax.hpp: const_cast thread_local
 # mmap/MapViewOfFile take a non-const pointer for a read-only mapping.
 font/mapped_file.hpp: const_cast
 
+# The SVG <text> shaper is a std::function the renderer calls from whatever
+# thread renders the image (it has no capability parameter), and it opens each
+# font file once into a cache. The mutex is a leaf around that map; nothing
+# else runs under it.
+font/svg_text.hpp: mutex
+
 # addPresentedHandler runs on a thread Metal owns. The mutex is a leaf
 # around two small vectors the handler appends to and the render thread
 # drains; nothing else runs under it.
