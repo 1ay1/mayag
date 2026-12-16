@@ -19,8 +19,9 @@
 //     stops, pad / reflect / repeat spread
 //   * fill-rule, opacity / fill-opacity / stroke-opacity, stroke-width,
 //     -linecap, -linejoin, -miterlimit, -dasharray, -dashoffset, display /
-//     visibility, presentation attributes and style="" (inherited as CSS)
-// Not yet: text, clip paths, masks, filters, patterns, CSS <style> sheets.
+//     visibility, presentation attributes and style="" (inherited as CSS),
+//     <style> rules on type / .class / #id selectors
+// Not yet: text, filters, patterns, CSS combinators.
 // Malformed input renders what it can; nothing throws.
 
 #include "../core/geometry.hpp"
@@ -30,6 +31,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -87,6 +89,111 @@ inline std::string unescape(std::string_view s) {
     return out;
 }
 
+/// A small CSS pass: <style> rules whose selectors are compounds of a type,
+/// `*`, `.class` and `#id` (comma lists too) are folded into each matching
+/// element's style="" — after presentation attributes, before its own style
+/// text — in specificity then source order. Combinators, attribute selectors,
+/// pseudo-classes and @-rules are skipped.
+struct CssRule {
+    std::string tag;                       // empty = any
+    std::string id;
+    std::vector<std::string> classes;
+    int spec = 0;
+    std::size_t order = 0;
+    std::string body;
+};
+
+inline void css_collect(std::string css, std::vector<CssRule>& out) {
+    for (auto a = css.find("/*"); a != std::string::npos; a = css.find("/*")) {
+        const auto b = css.find("*/", a + 2);
+        css.erase(a, b == std::string::npos ? std::string::npos : b + 2 - a);
+    }
+    std::size_t p = 0;
+    while (p < css.size()) {
+        const auto ob = css.find('{', p);
+        if (ob == std::string::npos) break;
+        int depth = 1;
+        std::size_t cb = ob + 1;
+        for (; cb < css.size() && depth > 0; ++cb) depth += css[cb] == '{' ? 1 : css[cb] == '}' ? -1 : 0;
+        const std::string sel = css.substr(p, ob - p);
+        const std::string body = css.substr(ob + 1, (cb > ob + 1 ? cb - 1 : cb) - ob - 1);
+        p = cb;
+        if (sel.find('@') != std::string::npos) continue;
+        std::size_t q = 0;
+        while (q <= sel.size()) {
+            auto c = sel.find(',', q);
+            if (c == std::string::npos) c = sel.size();
+            std::string one = sel.substr(q, c - q);
+            q = c + 1;
+            const auto f = one.find_first_not_of(" \t\r\n");
+            if (f == std::string::npos) continue;
+            one = one.substr(f, one.find_last_not_of(" \t\r\n") - f + 1);
+            if (one.find_first_of(" \t\r\n>+~[:") != std::string::npos) continue;
+            CssRule r;
+            r.body = body;
+            r.order = out.size();
+            std::size_t i = 0;
+            auto ident = [&] {
+                const std::size_t a = i;
+                while (i < one.size() && one[i] != '.' && one[i] != '#') ++i;
+                return one.substr(a, i - a);
+            };
+            if (one[0] != '.' && one[0] != '#') { r.tag = ident(); if (r.tag == "*") r.tag.clear(); else r.spec += 1; }
+            while (i < one.size()) {
+                const char k = one[i++];
+                std::string n = ident();
+                if (k == '#') { r.id = n; r.spec += 100; }
+                else { r.classes.push_back(n); r.spec += 10; }
+            }
+            out.push_back(std::move(r));
+        }
+    }
+}
+
+inline void css_apply(Element& e, const std::vector<CssRule>& rules) {
+    std::vector<const CssRule*> hit;
+    const auto* id = e.attr("id");
+    const auto* cl = e.attr("class");
+    std::vector<std::string> cls;
+    if (cl) {
+        std::size_t i = 0;
+        while (i < cl->size()) {
+            while (i < cl->size() && std::isspace(static_cast<unsigned char>((*cl)[i]))) ++i;
+            const auto a = i;
+            while (i < cl->size() && !std::isspace(static_cast<unsigned char>((*cl)[i]))) ++i;
+            if (i > a) cls.emplace_back(*cl, a, i - a);
+        }
+    }
+    for (const auto& r : rules) {
+        if (!r.tag.empty() && r.tag != e.name) continue;
+        if (!r.id.empty() && (!id || *id != r.id)) continue;
+        bool ok = true;
+        for (const auto& c : r.classes) ok = ok && std::find(cls.begin(), cls.end(), c) != cls.end();
+        if (ok) hit.push_back(&r);
+    }
+    if (!hit.empty()) {
+        std::stable_sort(hit.begin(), hit.end(), [](const CssRule* a, const CssRule* b) { return a->spec < b->spec; });
+        std::string merged;
+        for (const auto* r : hit) merged += r->body + ";";
+        for (auto& [k, v] : e.attrs)
+            if (k == "style") { merged += v; v = std::move(merged); merged.clear(); break; }
+        if (!merged.empty()) e.attrs.emplace_back("style", std::move(merged));
+    }
+    for (auto& k : e.kids) css_apply(*k, rules);
+}
+
+inline void css_sheets(const Element& e, std::vector<CssRule>& out) {
+    if (e.name == "style")
+        if (const auto* t = e.attr("#css")) css_collect(*t, out);
+    for (const auto& k : e.kids) css_sheets(*k, out);
+}
+
+inline void apply_css(Element& root) {
+    std::vector<CssRule> rules;
+    css_sheets(root, rules);
+    if (!rules.empty()) css_apply(root, rules);
+}
+
 /// A forgiving XML reader: elements and attributes; text, comments,
 /// processing instructions, DOCTYPE and CDATA are skipped. Depth-limited.
 class XmlReader {
@@ -97,7 +204,7 @@ class XmlReader {
         auto top = std::make_unique<Element>();
         parse_children(*top, 0);
         for (auto& k : top->kids)
-            if (k->name == "svg") return std::move(k);
+            if (k->name == "svg") { apply_css(*k); return std::move(k); }
         return nullptr;
     }
 
@@ -155,7 +262,17 @@ class XmlReader {
                 if (k.empty()) { ++p_; continue; }
                 el->attrs.emplace_back(std::move(k), std::move(v));
             }
-            if (!self_close && depth < 64) parse_children(*el, depth + 1);
+            if (!self_close && el->name == "style") {
+                // keep the sheet's text (CDATA unwrapped) for the CSS pass
+                const auto close = s_.find("</style", p_);
+                const auto end = close == std::string_view::npos ? s_.size() : close;
+                std::string css(s_.substr(p_, end - p_));
+                for (const std::string_view m : {"<![CDATA[", "]]>"})
+                    for (auto q = css.find(m); q != std::string::npos; q = css.find(m)) css.erase(q, m.size());
+                el->attrs.emplace_back("#css", std::move(css));
+                p_ = end;
+                skip_to(">");
+            } else if (!self_close && depth < 64) parse_children(*el, depth + 1);
             else if (!self_close) { skip_to("</" + el->name); skip_to(">"); }
             parent.kids.push_back(std::move(el));
         }

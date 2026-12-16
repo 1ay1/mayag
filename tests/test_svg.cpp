@@ -126,6 +126,21 @@ int main() {
             <rect width="40" height="40" fill="#000" mask="url(#m)"/></svg>)svg");
         check(im5.ok() && at(im5, 20, 20).a == 0, "a self-referencing mask terminates and draws nothing");
     }
+    std::printf("svg: <style> sheets\n");
+    {
+        const auto im = imageio::render_svg(R"svg(<svg width="40" height="10"><style><![CDATA[
+            /* comment */ rect { fill: #00f } .a, .b { fill: #f00 }
+            #x { fill: #0f0 } @media print { rect { fill: #000 } }
+            ]]></style>
+            <rect class="a" width="10" height="10" fill="#fff"/>
+            <rect class="b" id="x" x="10" width="10" height="10"/>
+            <rect x="20" width="10" height="10"/>
+            <rect class="a" x="30" width="10" height="10" style="fill:#ff0"/></svg>)svg");
+        check(near(at(im, 5, 5), 255, 0, 0, 255), "class rule beats a presentation attribute and a type rule");
+        check(near(at(im, 15, 5), 0, 255, 0, 255), "id beats class");
+        check(near(at(im, 25, 5), 0, 0, 255, 255), "type selector");
+        check(near(at(im, 35, 5), 255, 255, 0, 255), "the element's own style wins");
+    }
     std::printf("svg: Emacs's own images render\n");
     {
         int rendered = 0, files = 0;
