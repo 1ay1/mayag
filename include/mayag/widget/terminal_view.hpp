@@ -48,6 +48,24 @@ enum class TermUnderline : std::uint8_t { none, single, double_, curly, dotted, 
 enum class TermCursorShape : std::uint8_t { block, beam, underscore };
 enum class TermMark : std::uint8_t { none, prompt, ok, error, running };
 
+/// A symbol the grid fits to its cell, like an icon, when the face that draws
+/// it (usually a fallback: Apple Symbols' ⇒, STIX's 𝔄, the emoji font's ☃)
+/// is wider than the cell: math and arrows, dingbats and other symbols,
+/// number forms (½ Ⅻ), letterlike symbols (℃ №) and mathematical letters.
+/// Unfitted they spilled onto their neighbours: "→⇒≠" read as one smear
+/// and "a☃b" lost both letters. Unlike an icon, a symbol never borrows the
+/// blank cell after it: "a ⇒ b" keeps an even pitch (Ghostty's rule).
+[[nodiscard]] constexpr bool term_symbol(char32_t cp) noexcept {
+    if (cp < 0x80) return false;
+    if (cp >= 0x2800 && cp <= 0x28FF) return false;   // braille: drawn to the cell already, and a TUI graph is thousands of them
+    using GC = typo::ucd::GeneralCategory;
+    const GC gc = typo::ucd::general_category(cp);
+    if (gc == GC::Sm || gc == GC::So) return true;
+    if (cp >= 0x2100 && cp <= 0x218F) return true;     // letterlike symbols, number forms
+    if (cp >= 0x1D400 && cp <= 0x1D7FF) return true;   // mathematical alphanumerics
+    return gc == GC::No && cp >= 0x2150;               // vulgar fractions, circled numbers (not Latin-1's ² ³ ½)
+}
+
 struct TermCell {
     std::string   text = " ";          ///< UTF-8 grapheme (may carry combining marks); "" for a wide char's right half
     std::uint32_t fg = 0, bg = 0;      ///< 0xRRGGBB; 0 with `default_fg/bg` set means the theme default
@@ -424,16 +442,26 @@ template <ControlContext C>
                     // its columns -- that cell is shaped alone, centred in them,
                     // so nothing after it moves.
                     const int got = ctext.size() == 1 && static_cast<unsigned char>(ctext[0]) < 0x80u ? 1 : typo::seg::grid_cells(ctext);
-                    // Icons (Nerd Fonts' private-use symbols): a symbol face
-                    // often draws them wider than a cell -- on a one-cell
-                    // advance -- and they spilled over their neighbours. Their
-                    // ink is fitted: into two cells when a blank one follows,
-                    // as Ghostty and kitty allow, else shrunk into its own;
-                    // centred either way.
-                    if (const char32_t ic = term_single_cp(ctext); ic != 0 && term_icon(ic) && got == want) {
+                    // Icons (Nerd Fonts' private-use symbols), symbols
+                    // (term_symbol: arrows, math, dingbats, a text-default
+                    // emoji) and emoji sequences drawn as one picture (a
+                    // keycap without VS16 in one cell, a ZWJ pair the font
+                    // has no single image for): the face often draws them
+                    // wider than their cells and they spilled over their
+                    // neighbours. Their ink is fitted: into two cells when a
+                    // blank one follows, as Ghostty and kitty allow, else
+                    // shrunk into their own; centred either way.
+                    const char32_t ic = term_single_cp(ctext);
+                    const bool emoji_seq = ic == 0 && [&] {
+                        std::size_t at = 0;
+                        const char32_t c0 = typo::seg::detail::decode_at(ctext, at);
+                        return typo::ucd::is_extended_pictographic(c0) || ctext.find("\xE2\x83\xA3") != std::string_view::npos;   // U+20E3
+                    }();
+                    if ((emoji_seq || (ic != 0 && (term_icon(ic) || term_symbol(ic)))) && got == want) {
                         TextStyle st;
                         st.size = o.font_size;
                         st.family = o.family;
+                        st.cell_px = cw;   // measured as drawn: the same face (text presentation) and centring
                         if ((a.flags & term_attr::bold) != 0) st.weight = FontWeight::bold;
                         const auto [il, ir] = tmeas.ink_x(ctext, st);
                         const float room = static_cast<float>(want) * cw, slack = 0.5f / dpr;
@@ -443,12 +471,15 @@ template <ControlContext C>
                                 const TermCell& nx = row.cells[static_cast<std::size_t>(k + 1)];
                                 return nx.width == 1 && (nx.text.empty() || nx.text == " ");
                             };
-                            const int span = want == 1 && blank_after() ? 2 : want;
+                            // an icon or an emoji (square art) may borrow a blank cell after it;
+                            // a symbol keeps its own, so "a ⇒ b" keeps an even pitch
+                            const bool may_borrow = emoji_seq || term_icon(ic);
+                            const int span = want == 1 && may_borrow && blank_after() ? 2 : want;
                             const float scale = std::min(1.0f, static_cast<float>(span) * cw / (ir - il));
-                            const float adv = tmeas.advance(ctext, st) * scale;
-                            // the pen sits where cell_grid centres the advance in `want` cells;
-                            // move it so the ink's centre is the span's
-                            const float shift = static_cast<float>(span) * cw * 0.5f - (room - adv) * 0.5f - (il + ir) * 0.5f * scale;
+                            // the ink was measured on the grid (centred in `want` cells, the face
+                            // the grid picks); scaled by `scale` its centre moves to room/2 + scale
+                            // * (its offset from there) -- shift that onto the span's centre
+                            const float shift = static_cast<float>(span) * cw * 0.5f - room * 0.5f - ((il + ir) * 0.5f - room * 0.5f) * scale;
                             if (!text.empty()) emit(std::move(text), from, cells, 0.0f);
                             text.clear();
                             cells = 0;

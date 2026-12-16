@@ -1596,8 +1596,15 @@ class FontStack : public Shaper {
         // Shaping needs the resolved embedding levels; rule L1 (trailing
         // whitespace) depends on where LINES end, which is not known yet, so
         // it runs per line when the line is painted (visual_glyph_order).
+        // A character grid (cell_px: a terminal row) takes no bidi: every
+        // cluster stays in the cell the program wrote it to, as in kitty,
+        // Ghostty and Alacritty -- the cursor, selection and a TUI's columns
+        // all address cells in logical order. Arabic still joins (a level-0
+        // run of an RTL script is shaped natively and set back in logical
+        // order, ensure_native_direction). Auto-detected paragraphs flipped a
+        // row whose first strong letter was Arabic end to end.
         std::vector<std::uint8_t> levels(n, 0), paras(n, 0);
-        if (!bidi::is_trivially_ltr(cps)) {
+        if (params.cell_px <= 0.0f && !bidi::is_trivially_ltr(cps)) {
             std::size_t p0 = 0;
             for (std::size_t i = 0; i <= n; ++i) {
                 const bool end = i == n || ucd::bidi_class(cps[i]) == ucd::BidiClass::B;
@@ -1673,6 +1680,14 @@ class FontStack : public Shaper {
                 if (pres == Pres::any && (is_ri(cps[i]) || (ucd::is_extended_pictographic(cps[i]) &&
                                                              ucd::east_asian_width(cps[i]) == ucd::EastAsianWidth::W)))
                     pres = Pres::emoji;
+                // On a grid (a terminal row) a text-default pictograph -- ☃ ✔
+                // ✂ ❤ ☀ with no VS16, one cell wide -- takes its TEXT glyph
+                // when a face has one (UTS #51; kitty, Ghostty, WezTerm): the
+                // colour picture is two cells of art squeezed into one.
+                // Without a text face the colour one still draws (the loops
+                // below find nothing and `fi` stands).
+                if (pres == Pres::any && params.cell_px > 0.0f && j == i + 1 && ucd::is_extended_pictographic(cps[i]))
+                    pres = Pres::glyph_text;
                 const auto covers_all = [&](std::size_t f) {
                     for (std::size_t k = i; k < j; ++k)
                         if (!ucd::is_default_ignorable(cps[k]) && cps[k] != 0x20E3 && !serves(f, cps[k])) return false;
@@ -2225,8 +2240,10 @@ class FontStack : public Shaper {
                 }
                 return atlas_.insert_color(key, pixels, dw, dh, bearing, advance);
             }
-            // No usable strike — cache a blank so we stop retrying.
-            return atlas_.insert(key, Bitmap{}, Vec2{}, advance, 1.0f, 0.0f, false);
+            // No usable strike: a face with outlines draws the outline (a
+            // colour face's text glyphs); a bitmap-only one caches a blank so
+            // we stop retrying.
+            if (o.empty()) return atlas_.insert(key, Bitmap{}, Vec2{}, advance, 1.0f, 0.0f, false);
         }
 
         if (o.empty()) {
@@ -2654,6 +2671,12 @@ class StackMeasurer final : public layout::TextMeasurer {
                 const float k = f->scale_for(st.size);
                 lo = std::min(lo, pen + g.offset.x + static_cast<float>(xb) * k);
                 hi = std::max(hi, pen + g.offset.x + static_cast<float>(xb + w) * k);
+            } else if (f != nullptr && f->is_color() && g.glyph_id != 0) {
+                // A bitmap glyph (emoji) has no outline: its picture fills its
+                // own advance -- on a grid, the natural one snap_to_cells
+                // centred in the cells (offset = half the slack).
+                lo = std::min(lo, pen + g.offset.x);
+                hi = std::max(hi, pen + g.advance - g.offset.x);
             }
             pen += g.advance;
         }

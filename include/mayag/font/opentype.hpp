@@ -895,7 +895,12 @@ inline std::optional<FontFile> FontFile::parse(std::span<const std::uint8_t> dat
         // later, so every `table()` result is guaranteed in-bounds.
         if (tr.offset < data.size()) f.tables_.push_back(tr);
     }
-    f.has_color_ = f.has_table(tags::colr) || f.has_table(tags::cbdt) || f.has_table(tags::sbix) || f.has_table(tags::ebdt);
+    // Colour: COLR, CBDT and sbix. NOT EBDT -- that is monochrome/grey
+    // embedded bitmaps (hinting strikes PT Sans and other text faces ship
+    // beside their outlines); counted as colour, such a face won emoji
+    // presentation (a keycap 1\uFE0F\u20E3 went to PT Sans and drew blank),
+    // its outline glyphs took the colour path, and it left the font lists.
+    f.has_color_ = f.has_table(tags::colr) || f.has_table(tags::cbdt) || f.has_table(tags::sbix);
     f.has_outlines_ = f.has_table(tags::glyf) || f.has_table(tags::cff) || f.has_table(tags::cff2) || f.has_table(tags::hvgl);
 
     // ---- head ----

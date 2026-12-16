@@ -446,7 +446,7 @@ namespace detail {
 // directory's mtime is unchanged. MAYAG_FONT_CACHE=0 turns it off.
 
 inline constexpr std::uint32_t kCacheMagic = 0x4D464331;   // "MFC1"
-inline constexpr std::uint32_t kCacheVersion = 5;          // 2: + shapes, 3: morx shapes, 4: no LastResort stub, 5: + cover
+inline constexpr std::uint32_t kCacheVersion = 6;          // 2: + shapes, 3: morx shapes, 4: no LastResort stub, 5: + cover, 6: EBDT is not colour
 
 [[nodiscard]] inline std::int64_t mtime_ns(const std::filesystem::path& p) {
     std::error_code ec;

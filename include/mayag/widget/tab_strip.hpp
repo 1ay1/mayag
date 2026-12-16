@@ -37,6 +37,7 @@
 #include "agent_state.hpp"   // spinner_frame
 #include "../core/motion.hpp"
 #include "../render/draw_list.hpp"
+#include "../font/segment.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -537,7 +538,21 @@ template <ControlContext C>
         std::vector<Node> bits;
         if (o.show_numbers || i < 9) bits.push_back(mono(std::to_string(i + 1), num).build());
         std::string title = tb.title.empty() ? tb.process : tb.title;
-        if (title.size() > 28) title = title.substr(0, 27) + "\u2026";
+        // At most 28 cells (a CJK character or an emoji is two), cut between
+        // graphemes: a byte cut split UTF-8 and ZWJ sequences into \uFFFD.
+        if (title.size() > 28) {
+            std::size_t at = 0;
+            int cells = 0;
+            bool cut = false;
+            while (at < title.size()) {
+                const std::size_t nx = typo::seg::next_grapheme(title, at);
+                const int w = typo::seg::grid_cells(std::string_view{title}.substr(at, nx - at));
+                if (cells + w > 27) { cut = nx < title.size() || cells + w > 28; break; }
+                cells += w;
+                at = nx;
+            }
+            if (cut) title = title.substr(0, at) + "\u2026";
+        }
         bits.push_back((mono(std::move(title), fg_) | (on ? semibold : weight(FontWeight::regular))).build());
         const bool can_close = o.close != TabClose::never;
         const bool show_x = can_close && (hov || o.close == TabClose::always);

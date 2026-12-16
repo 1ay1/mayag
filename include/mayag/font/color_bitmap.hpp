@@ -17,6 +17,7 @@
 #include "opentype.hpp"
 #include "../image/png_decode.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <span>
@@ -192,44 +193,57 @@ struct BitmapLoc {
 /// HarfBuzz rules (OT/Color/sbix): the smallest strike whose ppem is at least
 /// `want_ppem` (else the largest), `dupe` entries redirect to another glyph
 /// up to 8 times, and the image's bottom-left sits at (originX, originY).
+/// A strike may hold no image for a glyph: Apple Color Emoji's 40, 48 and 52
+/// ppem strikes leave out the family and couple sequences (👨‍👩‍👧, 👩‍👧), and
+/// taking the chosen strike's word for it drew them blank at 13-20 pt on a
+/// 2x screen. Like CoreText, the next strike that has one is used: larger
+/// first (scaled down), then smaller.
 [[nodiscard]] inline ColorBitmap decode_sbix(std::span<const std::uint8_t> sbix,
                                              std::uint16_t gid, std::uint16_t num_glyphs,
                                              int want_ppem = 1 << 30) {
     ColorBitmap out;
     if (sbix.size() < 8) return out;
     const std::uint32_t num_strikes = u32(sbix, 4);
-    std::size_t best_strike_off = 0; int best_ppem = 0;          // smallest >= want
-    std::size_t max_strike_off = 0; int max_ppem = 0;            // fallback: largest
+    struct Strike { std::size_t off; int ppem; };
+    std::vector<Strike> strikes;
     for (std::uint32_t s = 0; s < num_strikes && 8 + s * 4 + 4 <= sbix.size(); ++s) {
         const std::uint32_t so = u32(sbix, 8 + s * 4);
         if (so + 4 > sbix.size()) continue;
         const int ppem = u16(sbix, so);
         if (ppem == 0) continue;
-        if (ppem > max_ppem) { max_ppem = ppem; max_strike_off = so; }
-        if (ppem >= want_ppem && (best_ppem == 0 || ppem < best_ppem)) { best_ppem = ppem; best_strike_off = so; }
+        strikes.push_back({so, ppem});
     }
-    if (best_strike_off == 0) { best_strike_off = max_strike_off; best_ppem = max_ppem; }
-    if (best_strike_off == 0) return out;
+    // the order to try them in: at least `want_ppem`, smallest first; then the rest, largest first
+    std::sort(strikes.begin(), strikes.end(), [&](const Strike& a, const Strike& b) {
+        const bool ab = a.ppem >= want_ppem, bb = b.ppem >= want_ppem;
+        if (ab != bb) return ab;
+        return ab ? a.ppem < b.ppem : a.ppem > b.ppem;
+    });
 
     // Strike: ppem u16, resolution u16, then glyphDataOffset[numGlyphs+1] u32.
-    std::size_t entry = 0, png_len = 0;
-    for (int retry = 0; retry <= 8; ++retry) {
-        if (gid >= num_glyphs) return out;
-        const std::size_t goff = best_strike_off + 4 + static_cast<std::size_t>(gid) * 4;
-        if (goff + 8 > sbix.size()) return out;
-        const std::uint32_t o0 = u32(sbix, goff), o1 = u32(sbix, goff + 4);
-        if (o1 <= o0 + 8 || best_strike_off + o1 > sbix.size()) return out;
-        entry = best_strike_off + o0;
-        const std::uint32_t gtype = u32(sbix, entry + 4);
-        if (gtype == ot::tag("dupe")) {
-            if (o1 - o0 - 8 < 2) return out;
-            gid = u16(sbix, entry + 8);
-            continue;
+    // The glyph's PNG in one strike (following `dupe`s), or 0 bytes.
+    const auto find_png = [&](std::size_t strike_off, std::uint16_t g, std::size_t& entry) -> std::size_t {
+        for (int retry = 0; retry <= 8; ++retry) {
+            if (g >= num_glyphs) return 0;
+            const std::size_t goff = strike_off + 4 + static_cast<std::size_t>(g) * 4;
+            if (goff + 8 > sbix.size()) return 0;
+            const std::uint32_t o0 = u32(sbix, goff), o1 = u32(sbix, goff + 4);
+            if (o1 <= o0 + 8 || strike_off + o1 > sbix.size()) return 0;
+            entry = strike_off + o0;
+            const std::uint32_t gtype = u32(sbix, entry + 4);
+            if (gtype == ot::tag("dupe")) {
+                if (o1 - o0 - 8 < 2) return 0;
+                g = u16(sbix, entry + 8);
+                continue;
+            }
+            return gtype == ot::tag("png ") ? o1 - o0 - 8 : 0;
         }
-        if (gtype != ot::tag("png ")) return out;
-        png_len = o1 - o0 - 8;
-        break;
-    }
+        return 0;
+    };
+    std::size_t entry = 0, png_len = 0;
+    int best_ppem = 0;
+    for (const Strike& s : strikes)
+        if ((png_len = find_png(s.off, gid, entry)) > 0) { best_ppem = s.ppem; break; }
     if (png_len == 0) return out;
     const std::size_t png_off = entry + 8;
     auto img = imageio::decode_png({sbix.data() + png_off, png_len});

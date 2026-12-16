@@ -2537,6 +2537,64 @@ void test_role_fallbacks() {
     check(stack.resolve(0x65E5, FontFamily::mono).second == 0, "clearing the list takes the fallback away");
 }
 
+/// What a terminal row drew blank, in the wrong cell or as colour art.
+void test_grid_glyphs() {
+    section("terminal grid glyphs");
+#if MAYAG_OS_APPLE
+    // EBDT is monochrome hinting bitmaps beside outlines, not colour: as
+    // colour, PT Sans won a keycap 1\uFE0F\u20E3 and drew it blank.
+    if (auto pt = typo::Face::from_file("/System/Library/Fonts/Supplemental/PTSans.ttc", 0); pt && pt->file().has_table(typo::ot::tag("EBDT")))
+        check(!pt->is_color() && pt->has_outlines(), "PT Sans (outlines + EBDT strikes) is not a colour face");
+    // Apple Color Emoji's 40/48/52 ppem strikes hold no image for the family
+    // sequences: the next strike that has one is used.
+    if (auto emo = typo::Face::from_file("/System/Library/Fonts/Apple Color Emoji.ttc", 0)) {
+        typo::FontStack stack;
+        stack.add(emo);
+        typo::ShapeParams sp{40.0f};
+        const auto r = stack.shape("\U0001F468\u200D\U0001F469\u200D\U0001F467", sp);
+        check(r.glyphs.size() == 1 && !r.glyphs[0].missing, "\U0001F468\u200D\U0001F469\u200D\U0001F467 shapes to one glyph");
+        if (!r.glyphs.empty())
+            for (const int ppem : {26, 40, 48, 52}) {
+                const auto cb = typo::color_bitmap_for(emo->file(), r.glyphs[0].glyph_id, ppem);
+                check(cb.valid() && cb.ppem >= ppem,
+                      "the family has an image for " + std::to_string(ppem) + " ppem (strike " + std::to_string(cb.ppem) + ")");
+            }
+    }
+#endif
+    auto stack = typo::system::default_stack();
+    // A grid takes no bidi: an RTL word stays in its cells, in logical order.
+    {
+        typo::ShapeParams p{16.0f};
+        p.cell_px = 9.6f;
+        const std::string s = "\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d abc";   // שלום abc
+        const auto r = stack->shape(s, p);
+        std::vector<std::size_t> order;
+        typo::detail::visual_glyph_order(s, r, 0, r.glyphs.size(), order);
+        bool logical = !order.empty();
+        for (std::size_t k = 1; k < order.size(); ++k) logical = logical && r.glyphs[order[k]].cluster >= r.glyphs[order[k - 1]].cluster;
+        check(logical, "a grid row with Hebrew keeps every cluster in logical order (no bidi reordering)");
+        typo::ShapeParams q{16.0f};   // ...while ordinary text still runs the bidi algorithm
+        const auto t = stack->shape(s, q);
+        typo::detail::visual_glyph_order(s, t, 0, t.glyphs.size(), order);
+        check(!order.empty() && t.glyphs[order.front()].cluster != 0, "ordinary text still lays Hebrew out right to left");
+    }
+    // A text-default pictograph on a grid takes a text glyph when one exists.
+    {
+        typo::ShapeParams p{16.0f};
+        p.cell_px = 9.6f;
+        const auto r = stack->shape("\u2603", p);   // ☃, Emoji_Presentation=No
+        bool text_face = false;
+        for (std::size_t f = 0; f < stack->face_count() && !text_face; ++f)
+            if (const auto* face = stack->face_at(f); face && !face->is_color() && face->glyph_for(0x2603) != 0) text_face = true;
+        if (!text_face) check(true, "no text face draws U+2603: skipped");
+        else check(r.glyphs.size() == 1 && !stack->face_at(r.glyphs[0].face_index)->is_color(), "\u2603 on a grid is the text glyph");
+        typo::ShapeParams q = p;
+        const auto e = stack->shape("\u2603\uFE0F", q);   // VS16 still asks for the picture
+        const auto* ef = e.glyphs.empty() ? nullptr : stack->face_at(e.glyphs[0].face_index);
+        check(ef != nullptr && ef->is_color(), "\u2603\uFE0F on a grid is still the colour picture");
+    }
+}
+
 int main() {
     std::printf("mayag font engine\n=================");
 
@@ -2552,6 +2610,7 @@ int main() {
     test_shaping();
     test_fallback();
     test_role_fallbacks();
+    test_grid_glyphs();
     test_line_breaking();
     test_metrics();
     test_rendering();
