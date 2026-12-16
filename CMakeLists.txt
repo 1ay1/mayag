@@ -303,6 +303,14 @@ if(MAYAG_WITH_WIN32)
                                                _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 endif()
 
+# MSVC reads a source in the system code page unless told otherwise, and
+# mayag's literals (and its users') are UTF-8 -- glyphs, box drawing, arrows:
+# cp1252 turned them into '?' (C4566). /bigobj: a widget test instantiates
+# past the 65k sections of the default object format (C1128).
+if(MSVC)
+    target_compile_options(mayag INTERFACE /utf-8 /bigobj)
+endif()
+
 # ── warnings ─────────────────────────────────────────────────────────────
 if(MSVC)
     set(MAYAG_WARNINGS /W4 /permissive-)

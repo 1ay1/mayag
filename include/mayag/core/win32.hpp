@@ -41,4 +41,11 @@
 #  undef IN
 #  undef OUT
 #  undef OPTIONAL
+// rpcndr.h (every COM header -- d3d11, dwrite -- includes it) has `#define
+// small char` and `#define hyper __int64`: Tier::small became Tier::char and
+// Key::hyper Key::__int64. Include it now, once (it is include-guarded, so
+// the COM headers parsed later do not define them again), and take both back.
+#  include <rpcndr.h>
+#  undef small
+#  undef hyper
 #endif
