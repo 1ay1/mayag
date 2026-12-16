@@ -541,7 +541,11 @@ template <ControlContext C>
         const bool can_close = o.close != TabClose::never;
         const bool show_x = can_close && (hov || o.close == TabClose::always);
         const float ring_d = std::round(fs * 0.72f);
-        Node mark = tb.running ? detail::arc_ring(gcol, mix(on ? cell : bar, ink, 0.10f), static_cast<float>(ambient_time(time) * 0.85), 0.30f, ring_d)
+        // a program reporting progress (OSC 9;4) fills the ring; otherwise it turns
+        Node mark = tb.running && tb.progress >= 0
+                        ? detail::arc_ring(tb.progress_error ? t.readable(t.danger) : gcol, mix(on ? cell : bar, ink, 0.10f), 0.0f,
+                                           static_cast<float>(tb.progress) / 100.0f, ring_d)
+                  : tb.running ? detail::arc_ring(gcol, mix(on ? cell : bar, ink, 0.10f), static_cast<float>(ambient_time(time) * 0.85), 0.30f, ring_d)
                   : glyph.empty() ? Node{} : mono(glyph, gcol).build();
         if (can_close || tb.running || !glyph.empty())
             bits.push_back(tab_close_slot(c, id, i, std::move(mark), can_close, show_x,
