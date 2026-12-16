@@ -112,7 +112,11 @@ template <ControlContext C>
         return rgb8(static_cast<std::uint8_t>(v >> 16), static_cast<std::uint8_t>(v >> 8), static_cast<std::uint8_t>(v)).fade(a);
     };
     const float vy = static_cast<float>(s.first) * k;
-    const float vh = std::max(static_cast<float>(s.visible) * k, 6.0f);
+    const float vh_true = static_cast<float>(s.visible) * k;
+    // The viewport is never thinner than a finger-width band: in a long
+    // history the screen is a pixel or two of the strip, and a frame that
+    // thin vanished among the text bars. It grows about its true centre.
+    const float vh = std::max(vh_true, open ? 18.0f : 12.0f);
     const bool scrolled = s.first + s.visible < s.total;
 
     std::vector<Node> parts;
@@ -213,17 +217,27 @@ template <ControlContext C>
                 break;
         }
     }
-    // the viewport: a frame with corner ticks (always when open; else only when scrolled back)
+    // the viewport: a frame in the accent with a grip down its left edge and
+    // corner ticks (always when open; else only when scrolled back). Open,
+    // the history outside it is shaded, so the lit band reads at a glance
+    // however long the scrollback is.
     if (open || scrolled) {
-        const float fy = std::min(vy, std::max(height_px - vh, 0.0f));
-        const auto edge = mix(paper, ink, held ? 0.75f : open ? 0.5f : 0.35f);
+        const float fy = std::clamp(vy + (vh_true - vh) * 0.5f, 0.0f, std::max(height_px - vh, 0.0f));
+        const auto tone = t.accent;
+        if (open) {
+            parts.push_back((box() | size(w - 1.0f, fy) | absolute(1.0f, 0.0f) | bg(paper.fade(0.38f))).build());
+            parts.push_back((box() | size(w - 1.0f, std::max(height_px - fy - vh, 0.0f)) | absolute(1.0f, fy + vh)
+                             | bg(paper.fade(0.38f))).build());
+        }
         parts.push_back((box() | size(w - 2.0f, vh) | absolute(1.0f, fy)
-                         | bg(ink.fade(open ? 0.07f : 0.05f)) | border(1.0f, edge.fade(open ? 1.0f : 0.8f))).build());
+                         | bg(tone.fade(open ? 0.14f : 0.18f))
+                         | border(open ? 1.5f : 1.0f, tone.fade(held ? 1.0f : open ? 0.9f : 0.75f))).build());
+        parts.push_back((box() | size(open ? 3.0f : 2.0f, vh) | absolute(1.0f, fy) | bg(tone)).build());   // the grip
         if (open) {   // corner ticks: a frame you can read at a glance
-            const float tk = 5.0f;
+            const float tk = 6.0f;
             for (float cx : {1.0f, w - 1.0f - tk})
                 for (float cy : {fy - 1.0f, fy + vh - 1.0f})
-                    parts.push_back((box() | size(tk, 2.0f) | absolute(cx, cy) | bg(ink.fade(0.85f))).build());
+                    parts.push_back((box() | size(tk, 2.0f) | absolute(cx, cy) | bg(tone)).build());
         }
     }
     return (z(std::move(parts)) | size(w, height_px) | clip | pointer_cursor
