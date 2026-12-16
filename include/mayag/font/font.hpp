@@ -2288,7 +2288,7 @@ class FontStack : public Shaper {
     [[nodiscard]] float smoothing_px(float size_px, int level = 4) const noexcept {
         if (config_.smoothing <= 0.0f) return 0.0f;
         constexpr float cg_max = static_cast<float>(cg_autohint::kSmoothingMax);
-        const float g = static_cast<float>(cg_autohint::smoothing_growth(size_px, std::clamp(level, 0, 4)));
+        const float g = static_cast<float>(cg_autohint::smoothing_growth(static_cast<double>(size_px), std::clamp(level, 0, 4)));
         return g * (config_.smoothing / cg_max);
     }
 

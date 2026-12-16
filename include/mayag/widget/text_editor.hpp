@@ -1036,8 +1036,8 @@ template <ControlContext C, class On>
             if (!same_base) mk.cache.base = editor::line_hashes(*st.base);
             // only the lines an edit since touched are hashed again: a key
             // diffs integers, never the file's text
-            const auto [head, tail] = same_base && mk.text == ed.text_id() ? ed.lines_untouched_since(mk.version) : std::pair{0, 0};
-            mk.cache.update_now(ed.lines, head, tail);
+            const auto [kept_head, kept_tail] = same_base && mk.text == ed.text_id() ? ed.lines_untouched_since(mk.version) : std::pair{0, 0};
+            mk.cache.update_now(ed.lines, kept_head, kept_tail);
             mk.cache.marks = editor::change_marks_hashed(mk.cache.base, mk.cache.now);
             mk.version = ed.version();
             mk.text = ed.text_id();
