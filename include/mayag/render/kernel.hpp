@@ -528,32 +528,54 @@ struct Env {
     const void* ctx = nullptr;
 };
 
+/// The signed field of a geometric kind at `local` / `frag` (negative inside).
+/// One definition, so the coverage and its finite-difference normal below
+/// evaluate the very same field.
+[[nodiscard]] inline f32 shape_field(const Fragment& f, vec2 local, vec2 frag) noexcept {
+    if (f.kind == KIND_CIRCLE) return circle(local, mg::min(f.half.x, f.half.y));
+    if (f.kind == KIND_RING) return ring(local, mg::min(f.half.x, f.half.y), f.params.x);
+    if (f.kind == KIND_ARC) return arc(local, mg::min(f.half.x, f.half.y), f.params.x, f.params.y, f.params.z);
+    if (f.kind == KIND_LINE) return segment(frag, vec2{f.axis.x, f.axis.y}, vec2{f.axis.z, f.axis.w}, f.params.x);
+    if (f.kind == KIND_QUAD) {   // corners about the rect's centre: axis = a, b; radii = c, d
+        return quad(local, vec2{f.axis.x, f.axis.y}, vec2{f.axis.z, f.axis.w}, vec2{f.radii.x, f.radii.y}, vec2{f.radii.z, f.radii.w});
+    }
+    f32 d = rounded_box(local, f.half, f.radii);
+    if (f.kind == KIND_ROUNDED_BOX || f.kind == KIND_TEXTURE) {
+        if ((f.flags & FLAG_STROKE) != 0u) d = outline(d + f.params.x * 0.5f, f.params.x);
+    }
+    return d;
+}
+
+/// Anti-aliased coverage of a geometric shape: the EXACT area of the pixel
+/// under the shape's edge, not a smoothstep of the distance. The edge is
+/// treated as straight across one pixel (true to a fraction of a percent for
+/// anything with a radius over a few pixels) with the normal taken from the
+/// field itself by a forward difference, and the area of the unit pixel on
+/// its inner side is exact for ANY angle (box_halfplane_coverage). A
+/// smoothstep is off by up to 0.09 on an axis-aligned edge at a fractional
+/// position (a half-pixel border at 2x) and by up to 0.125 on a diagonal one.
+/// Strokes thinner than a pixel have two edges inside it, which one
+/// half-plane cannot describe: they keep the ramp.
+[[nodiscard]] inline f32 shape_edge_coverage(const Fragment& f) noexcept {
+    const f32 px = mg::max(f.px, 1e-6f);
+    const f32 d = shape_field(f, f.local, f.frag);
+    // clear of the edge band (at most 0.71 px from the centre, at 45 degrees)
+    if (mg::abs(d) >= 0.75f * px) return d < 0.0f ? 1.0f : 0.0f;
+    f32 stroke = 1e9f;   // the width of a stroke-like field
+    if (f.kind == KIND_RING || f.kind == KIND_LINE) stroke = f.params.x;
+    if ((f.kind == KIND_ROUNDED_BOX || f.kind == KIND_TEXTURE) && (f.flags & FLAG_STROKE) != 0u) stroke = f.params.x;
+    if (stroke < px) return coverage(d, f.px);
+    const f32 h = 0.25f * px;
+    const f32 gx = shape_field(f, f.local + vec2{h, 0.0f}, f.frag + vec2{h, 0.0f}) - d;
+    const f32 gy = shape_field(f, f.local + vec2{0.0f, h}, f.frag + vec2{0.0f, h}) - d;
+    const f32 gl = mg::sqrt(gx * gx + gy * gy);
+    if (gl < 1e-5f * h) return coverage(d, f.px);
+    return box_halfplane_coverage(-d / px, gx / gl, gy / gl);
+}
+
 /// Coverage for the geometric kinds. Split out so both the full `shade()` and
 /// the software rasteriser's fast paths can share it verbatim.
 [[nodiscard]] inline f32 shape_coverage(const Fragment& f) noexcept {
-    if (f.kind == KIND_ROUNDED_BOX || f.kind == KIND_TEXTURE) {
-        f32 d = rounded_box(f.local, f.half, f.radii);
-        if ((f.flags & FLAG_STROKE) != 0u) d = outline(d + f.params.x * 0.5f, f.params.x);
-        return coverage(d, f.px);
-    }
-    if (f.kind == KIND_CIRCLE) {
-        return coverage(circle(f.local, mg::min(f.half.x, f.half.y)), f.px);
-    }
-    if (f.kind == KIND_RING) {
-        return coverage(ring(f.local, mg::min(f.half.x, f.half.y), f.params.x), f.px);
-    }
-    if (f.kind == KIND_ARC) {
-        return coverage(arc(f.local, mg::min(f.half.x, f.half.y),
-                            f.params.x, f.params.y, f.params.z), f.px);
-    }
-    if (f.kind == KIND_LINE) {
-        return coverage(segment(f.frag, vec2{f.axis.x, f.axis.y},
-                                vec2{f.axis.z, f.axis.w}, f.params.x), f.px);
-    }
-    if (f.kind == KIND_QUAD) {   // corners about the rect's centre: axis = a, b; radii = c, d
-        return coverage(quad(f.local, vec2{f.axis.x, f.axis.y}, vec2{f.axis.z, f.axis.w},
-                             vec2{f.radii.x, f.radii.y}, vec2{f.radii.z, f.radii.w}), f.px);
-    }
     if (f.kind == KIND_SHADOW) {
         if ((f.flags & FLAG_INSET) != 0u) {
             // An INNER shadow lives inside the shape: darkness where the
@@ -570,7 +592,7 @@ struct Env {
         const f32 d = rounded_box(f.local, f.half, f.radii);
         return shadow_coverage(d, mg::max(f.params.x, 0.01f));
     }
-    return coverage(rounded_box(f.local, f.half, f.radii), f.px);
+    return shape_edge_coverage(f);
 }
 
 /// Resolve the fill colour, applying any gradient. LINEAR PREMULTIPLIED in,

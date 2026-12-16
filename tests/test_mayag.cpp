@@ -451,6 +451,39 @@ void test_pixels() {
         check(a <= b + 0.01f && b <= c + 0.01f, "AA ramp is monotonic into the shape");
     }
 
+    // Edge coverage is the EXACT area of the pixel under the shape, not a ramp of
+    // its distance: scan every pixel of a rounded box and a disc against a 16x16
+    // supersample of the ideal shape (the ramp this replaced was off by 0.09 at
+    // fractional positions and up to 0.125 on diagonals).
+    {
+        const auto exact_error = [&](const char* what, double r, double side, double inset) {
+            auto ui = v(box() | size(static_cast<float>(side), static_cast<float>(side)) | bg(colors::white) | radius(static_cast<float>(r))) | pad(static_cast<float>(inset));
+            RenderOptions o; o.background = colors::black;
+            const Image img = render(ui, {100, 100}, o);
+            const double x0 = inset, x1 = inset + side;
+            double sum = 0, worst = 0;
+            for (int y = 0; y < 100; ++y)
+                for (int x = 0; x < 100; ++x) {
+                    int hit = 0;
+                    for (int sy = 0; sy < 16; ++sy)
+                        for (int sx = 0; sx < 16; ++sx) {
+                            const double px = x + (sx + 0.5) / 16, py = y + (sy + 0.5) / 16;
+                            if (px < x0 || px > x1 || py < x0 || py > x1) continue;
+                            const double cx = px < x0 + r ? x0 + r : px > x1 - r ? x1 - r : px;
+                            const double cy = py < x0 + r ? x0 + r : py > x1 - r ? x1 - r : py;
+                            hit += std::hypot(px - cx, py - cy) <= r ? 1 : 0;
+                        }
+                    const double e = std::fabs(static_cast<double>(luminance(img.at(x, y))) - hit / 256.0);
+                    sum += e; worst = std::max(worst, e);
+                }
+            std::printf("    %s: mean error %.4f, worst %.4f (coverage 0..1)\n", what, sum / 10000.0, worst);
+            check(sum / 10000.0 < 0.0015 && worst < 0.03, std::string(what) + ": edge coverage is the exact area");
+        };
+        exact_error("rounded box r=20", 20, 80, 10);
+        exact_error("disc r=30", 30, 60, 20);
+        exact_error("small corner r=3", 3, 50, 10);
+    }
+
     // A border must paint on the edge and NOT in the middle.
     {
         auto ui = v(box() | size(60, 60) | border(4, colors::white)) | pad(20);

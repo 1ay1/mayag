@@ -222,7 +222,7 @@ def fragment_program(dialect):
     """shape_coverage + fill_color + shade, rewritten to read the varyings."""
     src = read_kernel()
     body = strip_cpp_noise(src)
-    prog = cut_section(body, "[[nodiscard]] inline f32 shape_coverage")
+    prog = cut_section(body, "[[nodiscard]] inline f32 shape_field")
     prog = translate(prog, dialect)
 
     # `Fragment f` fields become the shader's varyings/uniform reads. The

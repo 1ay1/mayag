@@ -286,6 +286,36 @@ vertex Varyings mayag_vertex(uint vid [[vertex_id]],
     return v;
 }
 
+// kernel::shape_field / shape_edge_coverage, verbatim: the exact area of the pixel
+// under the shape's edge (normal from the field by a forward difference), not a
+// smoothstep of the distance. Strokes thinner than a pixel keep the ramp.
+inline float mg_shape_field(Varyings v, float2 local) {
+    const uint KIND_ROUNDED_BOX = 0u, KIND_RING = 2u, KIND_LINE = 3u, KIND_TEXTURE = 5u, KIND_ARC = 7u, KIND_QUAD = 10u;
+    if (v.kind == KIND_RING) return mg_ring(local, min(v.half_size.x, v.half_size.y), v.params.x);
+    if (v.kind == KIND_ARC) return mg_arc(local, min(v.half_size.x, v.half_size.y), v.params.x, v.params.y, v.params.z);
+    if (v.kind == KIND_LINE) return mg_segment(local + (v.axis.xy + v.axis.zw) * 0.5, v.axis.xy, v.axis.zw, v.params.x);
+    if (v.kind == KIND_QUAD) return mg_quad(local, v.axis.xy, v.axis.zw, v.radii.xy, v.radii.zw);
+    float d = mg_rounded_box(local, v.half_size, v.radii);
+    if ((v.kind == KIND_ROUNDED_BOX || v.kind == KIND_TEXTURE) && (v.flags & 16u) != 0u)
+        d = mg_outline(d + v.params.x * 0.5, v.params.x);
+    return d;
+}
+inline float mg_shape_cov(Varyings v, float px) {
+    const uint KIND_ROUNDED_BOX = 0u, KIND_RING = 2u, KIND_LINE = 3u, KIND_TEXTURE = 5u;
+    float d = mg_shape_field(v, v.local);
+    if (abs(d) >= 0.75 * px) return d < 0.0 ? 1.0 : 0.0;
+    float stroke = 1e9;
+    if (v.kind == KIND_RING || v.kind == KIND_LINE) stroke = v.params.x;
+    if ((v.kind == KIND_ROUNDED_BOX || v.kind == KIND_TEXTURE) && (v.flags & 16u) != 0u) stroke = v.params.x;
+    if (stroke < px) return mg_coverage(d, px);
+    float h = 0.25 * px;
+    float gx = mg_shape_field(v, v.local + float2(h, 0.0)) - d;
+    float gy = mg_shape_field(v, v.local + float2(0.0, h)) - d;
+    float gl = sqrt(gx * gx + gy * gy);
+    if (gl < 1e-5 * h) return mg_coverage(d, px);
+    return mg_box_halfplane(-d / px, gx / gl, gy / gl);
+}
+
 fragment float4 mayag_fragment(Varyings v [[stage_in]],
                                texture2d<float> atlas [[texture(0)]],
                                texture2d<float> color_atlas [[texture(1)]],
@@ -321,20 +351,8 @@ fragment float4 mayag_fragment(Varyings v [[stage_in]],
     float px = max(max(fw.x, fw.y), 1e-6);
 
     float cov;
-    if (v.kind == KIND_ROUNDED_BOX || v.kind == KIND_TEXTURE) {
-        float d = mg_rounded_box(v.local, v.half_size, v.radii);
-        if ((v.flags & FLAG_STROKE) != 0u) d = mg_outline(d + v.params.x * 0.5, v.params.x);
-        cov = mg_coverage(d, px);
-    } else if (v.kind == KIND_RING) {
-        cov = mg_coverage(mg_ring(v.local, min(v.half_size.x, v.half_size.y), v.params.x), px);
-    } else if (v.kind == KIND_ARC) {
-        cov = mg_coverage(mg_arc(v.local, min(v.half_size.x, v.half_size.y),
-                                 v.params.x, v.params.y, v.params.z), px);
-    } else if (v.kind == KIND_LINE) {
-        cov = mg_coverage(mg_segment(v.local + (v.axis.xy + v.axis.zw) * 0.5,
-                                     v.axis.xy, v.axis.zw, v.params.x), px);
-    } else if (v.kind == KIND_QUAD) {
-        cov = mg_coverage(mg_quad(v.local, v.axis.xy, v.axis.zw, v.radii.xy, v.radii.zw), px);
+    if (v.kind != KIND_SHADOW && v.kind != KIND_GLYPH) {
+        cov = mg_shape_cov(v, px);
     } else if (v.kind == KIND_SHADOW) {
         if ((v.flags & FLAG_INSET) != 0u) {
             float clip = mg_coverage(mg_rounded_box(v.local, v.half_size, v.radii), px);
@@ -383,8 +401,6 @@ fragment float4 mayag_fragment(Varyings v [[stage_in]],
         }
 #endif
         cov = mg_text_gamma_on(cov, v.color, v.color2);
-    } else {
-        cov = mg_coverage(mg_rounded_box(v.local, v.half_size, v.radii), px);
     }
 
     if (cov <= 0.001) discard_fragment();
