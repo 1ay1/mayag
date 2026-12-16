@@ -23,9 +23,9 @@
 //     <style> rules (type / .class / #id / [attr] / :first-child, descendant and child combinators)
 //     opacity / filters on the element as a whole (feGaussianBlur, feOffset, feFlood,
 //     feBlend, feComposite, feMerge, feColorMatrix, feComponentTransfer, feMorphology,
-//     feDropShadow), <pattern> paint, markers
+//     feDropShadow, feTurbulence), <pattern> paint, markers
 //     <text> / <tspan> through set_svg_text_shaper (svg_text.hpp: the system fonts)
-// Not yet: textPath, feTurbulence / lighting / feImage, adjacent-sibling CSS selectors.
+// Not yet: textPath, lighting / feImage / feTile / feConvolveMatrix / feDisplacementMap, adjacent-sibling CSS selectors.
 // Malformed input renders what it can; nothing throws.
 
 #include "../core/geometry.hpp"
@@ -1226,6 +1226,80 @@ inline void blur_axis(std::vector<float>& px, int w, int h, bool horizontal, flo
     }
 }
 
+/// feTurbulence's Perlin noise, as the SVG specification's reference code defines it.
+class Turbulence {
+  public:
+    explicit Turbulence(long seed) {
+        constexpr long m = 2147483647, a = 16807, q = 127773, r = 2836;
+        if (seed <= 0) seed = -(seed % (m - 1)) + 1;
+        if (seed > m - 1) seed = m - 1;
+        const auto rnd = [&](long s) { long res = a * (s % q) - r * (s / q); if (res <= 0) res += m; return res; };
+        for (int k = 0; k < 4; ++k) {
+            for (int i = 0; i < kB; ++i) {
+                lattice_[i] = i;
+                for (int j = 0; j < 2; ++j) {
+                    seed = rnd(seed);
+                    grad_[k][i][j] = static_cast<double>((seed % (kB + kB)) - kB) / kB;
+                }
+                const double len = std::sqrt(grad_[k][i][0] * grad_[k][i][0] + grad_[k][i][1] * grad_[k][i][1]);
+                if (len > 0) { grad_[k][i][0] /= len; grad_[k][i][1] /= len; }
+            }
+        }
+        for (int i = kB - 1; i > 0; --i) {
+            const int k = lattice_[i];
+            seed = rnd(seed);
+            const int j = static_cast<int>(seed % kB);
+            lattice_[i] = lattice_[j];
+            lattice_[j] = k;
+        }
+        for (int i = 0; i < kB + 2; ++i) {
+            lattice_[kB + i] = lattice_[i];
+            for (int k = 0; k < 4; ++k) for (int j = 0; j < 2; ++j) grad_[k][kB + i][j] = grad_[k][i][j];
+        }
+    }
+
+    [[nodiscard]] double sample(int channel, double x, double y, double fx, double fy, int octaves, bool fractal) const {
+        double sum = 0, ratio = 1;
+        double vx = x * fx, vy = y * fy;
+        for (int o = 0; o < octaves; ++o) {
+            const double n = noise(channel, vx, vy);
+            sum += (fractal ? n : std::fabs(n)) / ratio;
+            vx *= 2; vy *= 2; ratio *= 2;
+        }
+        return sum;
+    }
+
+  private:
+    static constexpr int kB = 0x100, kBM = 0xff;
+    static constexpr double kN = 4096;
+    int lattice_[kB + kB + 2]{};
+    double grad_[4][kB + kB + 2][2]{};
+
+    static double curve(double t) { return t * t * (3.0 - 2.0 * t); }
+    static double lerp(double t, double a, double b) { return a + t * (b - a); }
+    [[nodiscard]] double noise(int c, double vx, double vy) const {
+        double t = vx + kN;
+        const int bx0 = static_cast<int>(static_cast<long>(t)) & kBM, bx1 = (bx0 + 1) & kBM;
+        const double rx0 = t - static_cast<double>(static_cast<long>(t)), rx1 = rx0 - 1.0;
+        t = vy + kN;
+        const int by0 = static_cast<int>(static_cast<long>(t)) & kBM, by1 = (by0 + 1) & kBM;
+        const double ry0 = t - static_cast<double>(static_cast<long>(t)), ry1 = ry0 - 1.0;
+        const int i = lattice_[bx0], j = lattice_[bx1];
+        const int b00 = lattice_[i + by0], b10 = lattice_[j + by0], b01 = lattice_[i + by1], b11 = lattice_[j + by1];
+        const double sx = curve(rx0), sy = curve(ry0);
+        const auto* q = grad_[c][b00];
+        double u = rx0 * q[0] + ry0 * q[1];
+        q = grad_[c][b10];
+        double v = rx1 * q[0] + ry0 * q[1];
+        const double a = lerp(sx, u, v);
+        q = grad_[c][b01];
+        u = rx0 * q[0] + ry1 * q[1];
+        q = grad_[c][b11];
+        v = rx1 * q[0] + ry1 * q[1];
+        return lerp(sy, a, lerp(sx, u, v));
+    }
+};
+
 /// Run `f`'s primitives over `layer` (the element drawn on its own, premultiplied sRGB) in place.
 /// Geometry is handled in device space: user-space lengths scale by the transform's axis scales.
 inline void apply_filter(const Element& f, std::vector<float>& layer, int W, int H, const Affine& xf, float vw, float vh) {
@@ -1517,8 +1591,28 @@ inline void apply_filter(const Element& f, std::vector<float>& layer, int W, int
                 a = std::move(b);
             }
             out = std::move(a);
+        } else if (n == "feTurbulence") {
+            const auto bf = nums("baseFrequency");
+            const double fx = bf.empty() ? 0.0 : std::max(0.0f, bf[0]), fy = bf.empty() ? 0.0 : std::max(0.0f, bf.size() > 1 ? bf[1] : bf[0]);
+            const int octaves = std::clamp(static_cast<int>(numd("numOctaves", 1)), 0, 12);
+            const std::string* tp = p.attr("type");
+            const bool fractal = tp && *tp == "fractalNoise";
+            const Turbulence turb(std::lround(numd("seed", 0)));
+            const Affine inv = xf.inverse();
+            out = blank(lin);
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    const Vec2 u = inv.apply({static_cast<float>(x), static_cast<float>(y)});
+                    float c[4];
+                    for (int k = 0; k < 4; ++k) {
+                        const double v = turb.sample(k, u.x, u.y, fx, fy, octaves, fractal);
+                        c[k] = std::clamp(static_cast<float>(fractal ? (v + 1) / 2 : v), 0.0f, 1.0f);
+                    }
+                    float* o = &out.px[(static_cast<std::size_t>(y) * W + x) * 4];
+                    o[0] = c[0] * c[3]; o[1] = c[1] * c[3]; o[2] = c[2] * c[3]; o[3] = c[3];
+                }
         } else {
-            out = in1;   // not implemented (feTurbulence, lighting, feImage ...): pass the input through
+            out = in1;   // not implemented (lighting, feImage ...): pass the input through
         }
         // the primitive subregion
         if (p.attr("x") || p.attr("y") || p.attr("width") || p.attr("height")) {
