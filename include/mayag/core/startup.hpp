@@ -16,7 +16,7 @@
 #elif MAYAG_OS_WINDOWS
 // NOT <windows.h>: this header is included almost everywhere, and windows.h
 // defines IN, OUT, near, far... which collide with ordinary identifiers (the
-// font engine's LineBreak::IN). The three kernel32 calls are declared by
+// font engine's line-break classes). The three kernel32 calls are declared by
 // hand, with the same linkage, calling convention and layout as the SDK.
 extern "C" {
 struct _FILETIME;

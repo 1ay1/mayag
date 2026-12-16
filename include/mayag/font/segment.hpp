@@ -253,7 +253,7 @@ inline void line_breaks(std::span<const char32_t> text, std::span<Break> out,
         // LB21b
         if (a == LB::SY && b == LB::HL) { out[i] = Break::none; continue; }
         // LB22
-        if (b == LB::IN) { out[i] = Break::none; continue; }
+        if (b == LB::IN_) { out[i] = Break::none; continue; }
         // LB23
         if ((a == LB::AL || a == LB::HL) && b == LB::NU) { out[i] = Break::none; continue; }
         if (a == LB::NU && (b == LB::AL || b == LB::HL)) { out[i] = Break::none; continue; }

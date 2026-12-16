@@ -38,9 +38,6 @@
 
 #if MAYAG_OS_WINDOWS
 #  include "../core/win32.hpp"   // windows.h, with its keyword macros removed
-#  undef IN
-#  undef OUT
-#  undef OPTIONAL
 #else
 #  include <dlfcn.h>
 #endif

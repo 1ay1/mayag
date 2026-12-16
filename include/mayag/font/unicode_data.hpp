@@ -109,7 +109,7 @@ enum class GraphemeBreak : std::uint8_t {
 
 enum class LineBreak : std::uint8_t {
     XX, AI, AK, AL, AP, AS, B2, BA, BB, BK, CB, CJ, CL, CM, CP, CR, EB, EM, EX, GL, H2, H3, HH,
-    HL, HY, ID, IN, IS, JL, JT, JV, LF, NL, NS, NU, OP, PO, PR, QU, RI, SA, SG, SP, SY, VF, VI,
+    HL, HY, ID, IN_, IS, JL, JT, JV, LF, NL, NS, NU, OP, PO, PR, QU, RI, SA, SG, SP, SY, VF, VI,
     WJ, ZW, ZWJ,
 };
 

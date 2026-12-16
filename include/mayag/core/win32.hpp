@@ -11,12 +11,16 @@
 //                       `bool near = ...` or `bool near(float, float)` stops
 //                       compiling (hit in hand's input code and in mayag's
 //                       own colour and SDF headers)
-//   IN / OUT / OPTIONAL SAL-era annotations, also empty: `LineBreak::IN` in
-//                       the font engine vanished
+//   small / hyper       rpcndr.h's `char` / `__int64` (Tier::small, Key::hyper)
 //
 // So every include goes through here: lean, NOMINMAX, and the empty
 // keyword macros removed again afterwards. Nothing in the Windows SDK
 // headers needs them once those headers have been parsed.
+//
+// (IN / OUT / OPTIONAL, the SAL-era empty annotations, are NOT removed:
+// every COM header parsed after this one -- ole2.h, rpcnsip.h, d3d11.h --
+// still spells its parameters with them. The font engine's line-break
+// class is LineBreak::IN_ instead.)
 
 #if MAYAG_OS_WINDOWS
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -48,7 +52,4 @@
 #  undef NEAR
 #  define FAR
 #  define NEAR
-#  undef IN
-#  undef OUT
-#  undef OPTIONAL
 #endif

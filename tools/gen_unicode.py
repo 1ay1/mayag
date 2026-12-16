@@ -514,7 +514,9 @@ def emit(d, out_path):
     w("enum class IndicSyllabic : std::uint8_t {\n%s\n};\n\n" % enum_body(d.isc_names))
     w("enum class IndicPositional : std::uint8_t {\n%s\n};\n\n" % enum_body(d.ipc_names))
     w("enum class GraphemeBreak : std::uint8_t {\n%s\n};\n\n" % enum_body(GCB))
-    w("enum class LineBreak : std::uint8_t {\n%s\n};\n\n" % enum_body(LB))
+    # IN (inseparable) is emitted IN_: windows.h defines IN (an empty SAL
+    # annotation every COM header still uses), so it cannot be undefined.
+    w("enum class LineBreak : std::uint8_t {\n%s\n};\n\n" % enum_body(["IN_" if n == "IN" else n for n in LB]))
     w("enum class EastAsianWidth : std::uint8_t {\n%s\n};\n\n" % enum_body(EA))
     w("enum class IndicConjunctBreak : std::uint8_t {\n%s\n};\n\n" % enum_body(INCB))
     w("struct Decomposition { char32_t a = 0, b = 0; };  // b==0 => singleton, a==0 => none\n\n")
