@@ -318,8 +318,8 @@ class MetalDevice {
         // Every pixel is written (the pass clears to an opaque background), so
         // tell Core Animation: an opaque layer skips the blend in WindowServer's
         // composite, and is what makes a fullscreen window eligible for direct
-        // scanout.
-        msg<void>(layer_, sel("setOpaque:"), static_cast<BOOL>(YES));
+        // scanout. A translucent window says so (set_transparent).
+        msg<void>(layer_, sel("setOpaque:"), static_cast<BOOL>(transparent_ ? NO : YES));
 
         if (sink_ == nullptr) sink_ = PresentSink::create();
 
@@ -416,9 +416,7 @@ class MetalDevice {
         // Clear in LINEAR light, because the surface is sRGB-encoded on
         // write. Passing the sRGB value would double-encode the background.
         // Premultiplied: a see-through window clears to its alpha.
-        const auto lin = clear.to<Linear>();
-        const double ca = std::clamp(static_cast<double>(clear.a), 0.0, 1.0);
-        struct { double r, g, b, a; } c{lin.c0 * ca, lin.c1 * ca, lin.c2 * ca, ca};
+        const auto c = clear_value(clear);
         msg<void>(color0, sel("setClearColor:"), c);
 
         id cmd = msg<id>(queue_, sel("commandBuffer"));
@@ -1004,6 +1002,33 @@ class MetalDevice {
 
     [[nodiscard]] bool fifo() const noexcept { return fifo_; }
 
+    /// Present with per-pixel alpha (a translucent window): the layer stops
+    /// claiming every pixel, so Core Animation blends it over what is behind,
+    /// and the clear keeps the background's alpha. Opaque is the fast path
+    /// (no blend in WindowServer's composite; direct scanout when fullscreen).
+    void set_transparent(bool on) {
+        transparent_ = on;
+        if (layer_ != nullptr) mtl::msg<void>(layer_, mtl::sel("setOpaque:"), static_cast<BOOL>(on ? NO : YES));
+    }
+    [[nodiscard]] bool transparent() const noexcept { return transparent_; }
+
+  private:
+    struct ClearValue { double r, g, b, a; };
+    /// The pass's clear, in LINEAR light because the target is sRGB-encoded on
+    /// write (passing the sRGB value would double-encode the background).
+    /// Premultiplied the way Core Animation (and anyone reading the pixels
+    /// back) reads them -- the ENCODED colour scaled by alpha -- so the paper
+    /// shows exactly the scheme's colour at window.opacity, not a brighter
+    /// one. An opaque layer ignores the alpha; an offscreen shot keeps it.
+    [[nodiscard]] static ClearValue clear_value(Color<Srgb> clear) noexcept {
+        const float a = std::clamp(clear.a, 0.0f, 1.0f);
+        const auto lin = Color<Srgb>{clear.c0 * a, clear.c1 * a, clear.c2 * a, 1.0f}.to<Linear>();
+        return {static_cast<double>(lin.c0), static_cast<double>(lin.c1), static_cast<double>(lin.c2), static_cast<double>(a)};
+    }
+    bool transparent_ = false;
+
+  public:
+
   private:
     void present_empty(Color<Srgb> clear, FrameTag tag = {}) {
         using namespace mtl;
@@ -1019,9 +1044,7 @@ class MetalDevice {
         msg<void>(color0, sel("setLoadAction:"), load_action_clear);
         msg<void>(color0, sel("setStoreAction:"), store_action_store);
 
-        const auto lin = clear.to<Linear>();
-        const double ca = std::clamp(static_cast<double>(clear.a), 0.0, 1.0);
-        struct { double r, g, b, a; } c{lin.c0 * ca, lin.c1 * ca, lin.c2 * ca, ca};
+        const auto c = clear_value(clear);
         msg<void>(color0, sel("setClearColor:"), c);
 
         id cmd = msg<id>(queue_, sel("commandBuffer"));

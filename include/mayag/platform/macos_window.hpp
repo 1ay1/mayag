@@ -310,6 +310,7 @@ class MacWindow {
         w.window_ = win;
         w.view_  = view;
         w.size_  = cfg.size;
+        w.decorated_ = cfg.decorated;
         w.ime_->view = view;
         w.ime_->option_as_alt = cfg.option_as_alt;
         ti_slot(view) = w.ime_.get();
@@ -558,7 +559,7 @@ class MacWindow {
         const int w = static_cast<int>(size_.x * dpi_);
         const int h = static_cast<int>(size_.y * dpi_);
         if (w <= 0 || h <= 0 || !visible_) return;   // nobody can see it: no work, no blocking
-
+        sync_surface(clear);
 #if MAYAG_GPU_METAL
         if (gpu_enabled_) {
             // The GPU path is four steps shorter than the CPU one: no
@@ -608,6 +609,10 @@ class MacWindow {
 
     /// Frames not handed over because they matched what is on screen.
     [[nodiscard]] std::uint64_t frames_skipped() const noexcept { return frames_skipped_; }
+
+    /// The compositor's part of the look (WindowBackdrop): applied on the
+    /// next present, which knows whether the window is see-through at all.
+    void set_backdrop(WindowBackdrop b) noexcept { backdrop_ = b; }
     /// See window_host::next_draw_at: with displaySyncEnabled off the layer
     /// shows the newest drawable at the next refresh, so a draw never waits
     /// behind a queued one (MAYAG_PRESENT=fifo restores the queue).
@@ -828,34 +833,6 @@ class MacWindow {
         if (is != on) msg<void>(window_, sel("toggleFullScreen:"), static_cast<id>(nullptr));
     }
 
-    // ── see-through ──────────────────────────────────────────────────────────
-
-    /// See-through (`on`): the window and its layer stop claiming to be
-    /// opaque, so pixels the frame leaves with alpha below 1 show the
-    /// desktop, blurred by `blur` points (WindowServer's own backdrop blur,
-    /// the one terminals use; 0 none). Off: opaque again, no blur.
-    void set_translucent(bool on, float blur) {
-        using namespace objc;
-        if (window_ == nullptr) return;
-        msg<void>(window_, sel("setOpaque:"), static_cast<BOOL>(on ? NO : YES));
-        id back = on ? msg_cls<id>(objc_getClass("NSColor"), sel("clearColor"))
-                     : msg_cls<id>(objc_getClass("NSColor"), sel("windowBackgroundColor"));
-        msg<void>(window_, sel("setBackgroundColor:"), back);
-        if (view_ != nullptr)
-            if (id layer = msg<id>(view_, sel("layer"))) msg<void>(layer, sel("setOpaque:"), static_cast<BOOL>(on ? NO : YES));
-        // CGSSetWindowBackgroundBlurRadius: private, so looked up, never linked
-        using conn_fn = int (*)();
-        using blur_fn = int (*)(int, long, int);
-        static const auto conn = reinterpret_cast<conn_fn>(dlsym(RTLD_DEFAULT, "CGSMainConnectionID"));
-        static const auto set_blur = reinterpret_cast<blur_fn>(dlsym(RTLD_DEFAULT, "CGSSetWindowBackgroundBlurRadius"));
-        if (conn != nullptr && set_blur != nullptr) {
-            const long number = msg<long>(window_, sel("windowNumber"));
-            (void)set_blur(conn(), number, on ? static_cast<int>(std::lround(std::max(blur, 0.0f))) : 0);
-        }
-        msg<void>(window_, sel("invalidateShadow"));
-        blitted_ = false;   // the next frame is handed over whole
-    }
-
     // ── cursor, as another program asked ──────────────────────────────────────────
 
     /// A wp_cursor_shape_v1 shape by number, as the nearest NSCursor.
@@ -1029,6 +1006,62 @@ class MacWindow {
 
     [[nodiscard]] static id distant_future() {
         return objc::msg_cls<id>(objc_getClass("NSDate"), objc::sel("distantFuture"));
+    }
+
+    /// Make the compositor's view of the window match what is asked of it:
+    ///   see-through   the window and its layer stop claiming every pixel
+    ///                 when the clear has alpha (window.opacity) or the
+    ///                 corners are cut -- opaque otherwise, the fast path
+    ///   corners       the layer cut round (continuous, like the system's),
+    ///                 square in fullscreen and on a decorated window
+    ///   blur          WindowServer blurs what shows through (the private
+    ///                 CGS call Ghostty, kitty and iTerm2 use; looked up at
+    ///                 run time, so a system without it just stays sharp)
+    /// Each is set only when it changes: a frame costs one styleMask read.
+    void sync_surface(Color<Srgb> clear) {
+        using namespace objc;
+        constexpr unsigned long full = 1ul << 14;   // NSWindowStyleMaskFullScreen
+        const bool fullscreen = (msg<unsigned long>(window_, sel("styleMask")) & full) != 0;
+        const float radius = fullscreen || decorated_ ? 0.0f : std::max(backdrop_.radius, 0.0f);
+        const bool see_through = clear.a < 0.999f || radius > 0.0f;
+        id layer = msg<id>(view_, sel("layer"));
+        const bool fresh = layer != surface_layer_;   // the GPU swapped the layer in: set it all again
+        surface_layer_ = layer;
+        if (see_through != translucent_ || fresh) {
+            translucent_ = see_through;
+            msg<void>(window_, sel("setOpaque:"), static_cast<BOOL>(see_through ? NO : YES));
+            msg<void>(window_, sel("setBackgroundColor:"),
+                      msg_cls<id>(objc_getClass("NSColor"), sel(see_through ? "clearColor" : "windowBackgroundColor")));
+            if (layer != nullptr) msg<void>(layer, sel("setOpaque:"), static_cast<BOOL>(see_through ? NO : YES));
+#if MAYAG_GPU_METAL
+            gpu_.set_transparent(see_through);
+            last_had_frame_ = false;   // the clear's alpha changes meaning: draw again
+#endif
+            blitted_ = false;          // ...and on the CPU path, hand the next frame over whole
+            shadow_stale_ = 2;
+        }
+        if ((radius != applied_radius_ || fresh) && layer != nullptr) {
+            applied_radius_ = radius;
+            msg<void>(layer, sel("setCornerRadius:"), static_cast<double>(radius));
+            msg<void>(layer, sel("setMasksToBounds:"), static_cast<BOOL>(radius > 0.0f ? YES : NO));
+            if (msg<BOOL>(layer, sel("respondsToSelector:"), sel("setCornerCurve:")))
+                msg<void>(layer, sel("setCornerCurve:"), nsstring("continuous"));
+            shadow_stale_ = 2;
+        }
+        // blur only where something shows through: a cut corner is clear
+        const int blur = clear.a < 0.999f ? static_cast<int>(std::lround(std::max(backdrop_.blur, 0.0f))) : 0;
+        if (blur != applied_blur_ || fresh) {
+            applied_blur_ = blur;
+            using Conn = std::int32_t (*)();
+            using SetBlur = std::int32_t (*)(std::int32_t, std::int32_t, std::int32_t);
+            static const auto conn = reinterpret_cast<Conn>(dlsym(RTLD_DEFAULT, "CGSMainConnectionID"));
+            static const auto set_blur = reinterpret_cast<SetBlur>(dlsym(RTLD_DEFAULT, "CGSSetWindowBackgroundBlurRadius"));
+            if (conn != nullptr && set_blur != nullptr)
+                (void)set_blur(conn(), static_cast<std::int32_t>(msg<long>(window_, sel("windowNumber"))), blur);
+        }
+        // the window's shadow follows its pixels' alpha: re-derive it once the
+        // new shape has been drawn (this frame and the next)
+        if (shadow_stale_ > 0) { --shadow_stale_; msg<void>(window_, sel("invalidateShadow")); }
     }
 
     /// Blit the RGBA8 framebuffer into the layer via a CGImage.
@@ -1397,6 +1430,14 @@ class MacWindow {
     bool  was_key_ = true;      ///< last reported keyboard focus
     bool  maximized_ = false;   ///< toggle_maximize's state, and where it came from
     bool  visible_ = true;      ///< on screen (not minimised / hidden / covered)
+    bool  decorated_ = true;    ///< the system's title bar and corners
+    // ── the surface as the compositor sees it (sync_surface) ──
+    WindowBackdrop backdrop_{};      ///< what the app asks for
+    bool  translucent_ = false;      ///< window and layer are non-opaque now
+    float applied_radius_ = 0.0f;    ///< the layer's corner radius now
+    int   applied_blur_ = 0;         ///< the WindowServer's blur radius now
+    id    surface_layer_ = nullptr;  ///< the layer those were applied to (the GPU swaps it)
+    int   shadow_stale_ = 0;         ///< presents left that re-derive the shadow from the new shape
     bool  right_from_ctrl_ = false;      ///< this left press was reported as right (ctrl-click)
     bool  ctrl_click_is_right_ = false;  ///< off: a terminal's apps see ctrl+click as itself
     CGRect restore_frame_{};
@@ -1846,8 +1887,7 @@ class MacWindow {
 // fails the build, naming the capability.
 static_assert(check_capabilities<MacWindow, caps<cap::replaces_queued_frames, cap::counts_skipped_frames, cap::latches_late,
                                                         cap::counts_latch_misses, cap::reports_display_timing, cap::fullscreens,
-                                                        cap::translucents,
-                                                        cap::manages_itself, cap::uploads_images, cap::patches_images,
+                                                        cap::manages_itself, cap::shapes_backdrop, cap::uploads_images, cap::patches_images,
                                                         cap::moves_image_rows, cap::shares_event_queue, cap::takes_text_input,
                                                         cap::measures_photons>>());
 

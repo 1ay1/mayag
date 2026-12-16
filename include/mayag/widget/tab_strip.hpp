@@ -134,6 +134,10 @@ struct TabStripOptions {
     /// is the place to drag the window from (the app maps a press on
     /// node_id(id) to WindowAction::move, a double click to toggle_maximize).
     bool  window_controls = false;
+    /// The strip's paper alpha. Below 1, a translucent window shows through
+    /// the strip too, so it reads as the same sheet of glass as the content
+    /// (its hairline still marks the edge); 1 = solid chrome.
+    float paper_alpha = 1.0f;
 };
 
 inline constexpr std::size_t tab_part_close = part_dec + 6144;
@@ -481,7 +485,7 @@ template <ControlContext C>
             }
             case S::flat:
                 // the active tab is the terminal's own paper, full height: it opens into it
-                layers.push_back((box() | size(r.width(), o.height) | bg(t.background) | absolute(x, 0.0f) | id_of(marker_id)).build());
+                layers.push_back((box() | size(r.width(), o.height) | bg(t.background.fade(o.paper_alpha)) | absolute(x, 0.0f) | id_of(marker_id)).build());
                 layers.push_back((box() | size(r.width(), 2.0f) | bg(active_hue)
                                   | absolute(x, o.bottom ? o.height - 2.0f : 0.0f)).build());
                 break;
@@ -492,7 +496,7 @@ template <ControlContext C>
 
     // the row fills the strip, so the spacer between the tabs and the
     // buttons has room to push them into the corner
-    return (z(h_list(std::move(layers)) | width(pct(100)) | height(o.height)) | width(pct(100)) | height(o.height) | bg(t.surface)
+    return (z(h_list(std::move(layers)) | width(pct(100)) | height(o.height)) | width(pct(100)) | height(o.height) | bg(t.surface.fade(o.paper_alpha))
             | role(a11y::Role::list) | label("tabs") | id_of(id)).build();
 }
 
@@ -590,7 +594,7 @@ template <ControlContext C>
     }
     row.push_back(spacer().build());
     if (o.window_controls) row.push_back(window_controls(c, id, hgt, fs, bar));
-    return (h(std::move(row)) | align(Align::center) | height(hgt) | width(pct(100)) | bg(bar)
+    return (h(std::move(row)) | align(Align::center) | height(hgt) | width(pct(100)) | bg(bar.fade(o.paper_alpha))
             | inner_shadow(0.0f, mix(bar, ink, 0.08f), {0.0f, o.bottom ? 1.0f : -1.0f})
             | role(a11y::Role::list) | label("tabs") | id_of(id)).build();
 }

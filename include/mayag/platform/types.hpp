@@ -66,4 +66,16 @@ struct WindowConfig {
     bool        option_as_alt = false;
 };
 
+/// How a window meets the desktop behind it, beyond its pixels' alpha:
+///   blur    what shows through its translucent pixels is blurred by this
+///           radius, px (the compositor's own blur: macOS, Windows' acrylic);
+///           0 = sharp
+///   radius  its corners cut round to this, logical px -- an undecorated
+///           window only (a decorated one wears the system's); 0 = square
+struct WindowBackdrop {
+    float blur   = 0.0f;
+    float radius = 0.0f;
+    friend constexpr bool operator==(const WindowBackdrop&, const WindowBackdrop&) = default;
+};
+
 }  // namespace mayag::platform

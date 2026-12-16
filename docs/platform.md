@@ -11,7 +11,7 @@ between them is decided **once**, carried as **types and constants**, and
 | what is this compiled **for**? (OS, compiler, CPU, vector unit) | `jaal/meta/target.hpp`, the only reader of `_WIN32`, `__clang__`, `__SSE2__` and the like | `MAYAG_OS_*` `MAYAG_CC_*` `MAYAG_CPU_*` `MAYAG_ISA_*`, `target::os` (`core/target.hpp`) |
 | what was it built **with**? (renderers, window system) | `core/target.hpp`, the only reader of CMake's `MAYAG_WITH_*` | `MAYAG_GPU_*`; `MAYAG_WINDOW_*`, exactly one of cocoa, wayland, win32 or headless; `target::window` |
 | what does the **user** ask of the GPU? | `backend/gpu_policy.hpp`, the only reader of `MAYAG_BACKEND`, `MAYAG_GPU_WAIT_MS`, `MAYAG_GPU_ASYNC` and `MAYAG_PRESENT` | `gpu_policy::allows(api)`, `prefers`, `software_only`, `first_frame_wait`, `present_mode` |
-| what can **this window** do? | `platform/concepts.hpp`: `Window`, and 19 capabilities as concepts and as `cap::` types | `has<W, cap::x>` |
+| what can **this window** do? | `platform/concepts.hpp`: `Window`, and 24 capabilities as concepts and as `cap::` types | `has<W, cap::x>` |
 
 The build asks the same headers. CMake never branches on `WIN32` or
 `APPLE`. It compiles a one-line check against `jaal/meta/target.hpp`

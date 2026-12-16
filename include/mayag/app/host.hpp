@@ -2038,17 +2038,9 @@ class window_host {
         // ordinary update(); every var:: token, the Ctx theme and the window's
         // clear colour follow it on the same frame. Otherwise AppConfig's.
         advance_theme(theme_of<P>(model, cfg_.theme), std::exchange(morph_dt_, 0.0));
-        // a theme that sees through (window_opacity below 1) turns the window
-        // translucent where the platform can do that at run time
-        if constexpr (platform::has<W, platform::cap::translucents>) {
-            const bool see = theme_.window_opacity < 1.0f;
-            const float blur = see ? theme_.window_blur : 0.0f;
-            if (see != translucent_ || blur != translucent_blur_) {
-                window_.set_translucent(see, blur);
-                translucent_ = see;
-                translucent_blur_ = blur;
-            }
-        }
+        // (a theme that sees through -- window_opacity below 1 -- turns the
+        // window translucent where the platform can, at run time: the window
+        // reads it from the clear's alpha at present, with set_backdrop)
 
         Ctx ctx{size_, dpi_, time_, theme_, &latency_, {}, &bindings_->measurer,
                 &tracked_, &overlays_, &input_};
@@ -2258,6 +2250,9 @@ class window_host {
           // what the main window's GPU is about to upload, so every child window gets it too
           const Rect cov = cfg_.fonts->atlas().dirty_region(), col = cfg_.fonts->atlas().color_dirty_region();
           if (frame_counter_ == 1) startup::mark("first frame: painted, presenting");
+          // the compositor's part of the window's look (a no-op when unchanged)
+          if constexpr (platform::has<W, platform::cap::shapes_backdrop>)
+              window_.set_backdrop(platform::WindowBackdrop{theme_.window_blur, theme_.window_radius});
           window_.present(draws_, theme_.background.fade(theme_.window_opacity));
           note_main_uploads(cov, col); }
         // child windows follow the model on the same frame
@@ -2333,8 +2328,6 @@ class window_host {
     Theme               theme_from_{};   // a morph runs from here...
     Theme               theme_to_{};     // ...to here (the program's theme)
     bool                theme_seen_ = false;
-    bool                translucent_ = false;     // the window sees through (theme window_opacity < 1)
-    float               translucent_blur_ = 0.0f;
     bool                morphing_ = false;
     float               morph_x_ = 1.0f, morph_v_ = 0.0f;
     double              morph_dt_ = 0.0;
