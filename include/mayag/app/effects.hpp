@@ -251,6 +251,15 @@ struct SetFontFeatures {
 };
 using font_features = jaal::pure_fx<SetFontFeatures, "font_features">;
 
+/// The look of every glyph: false the default (macOS stem weight, drawn the
+/// same on every platform), true the thin FreeType look (exact outlines,
+/// light vertical hinting). Takes effect between frames: every glyph is
+/// rasterised again and every memoised subtree laid out again.
+struct SetTextLook {
+    bool thin = false;
+};
+using text_look = jaal::pure_fx<SetTextLook, "text_look">;
+
 /// Every window effect, for a program that wants the whole set.
 template <class Msg>
 using window_cmd = jaal::Cmd<Msg, set_title, write_clipboard, set_fullscreen, set_cursor,

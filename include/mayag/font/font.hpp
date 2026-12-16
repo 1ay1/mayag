@@ -1244,6 +1244,21 @@ class FontStack : public Shaper {
         cur = std::move(feats);
         clear_shape_cache();
     }
+    /// Change the text look (TextLook::standard() / portable() / ...) of a
+    /// stack that is already drawing: stem weight, curve flattening, the
+    /// vertical autohint, centring, glyph merging. Every glyph is rasterised
+    /// again and every run re-shaped, so call it between frames. A no-op when
+    /// the look is the current one.
+    void set_look(const TextLook& l) {
+        FontConfig& c = config_;
+        if (c.smoothing == l.smoothing && c.cg_flattening == l.cg_flattening && c.cg_autohint == l.cg_autohint &&
+            c.oblique_fallback == l.oblique_fallback && c.merge_glyphs == l.merge_glyphs && c.centred == l.centred)
+            return;
+        c.smoothing = l.smoothing; c.cg_flattening = l.cg_flattening; c.cg_autohint = l.cg_autohint;
+        c.oblique_fallback = l.oblique_fallback; c.merge_glyphs = l.merge_glyphs; c.centred = l.centred;
+        atlas_.drop_all();
+        clear_shape_cache();
+    }
     [[nodiscard]] const std::vector<FeatureSetting>& features(FontFamily role) const noexcept {
         return family_features_[index_of(role)];
     }

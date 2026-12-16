@@ -767,6 +767,12 @@ class window_host {
         cfg_.fonts->set_features(e.role, typo::parse_features(e.features));
         if (cfg_.fonts->generation() != before) { memos_.forget_all(); dirty_ = true; }
     }
+    void handle(const SetTextLook& e) {
+        if (!cfg_.fonts) return;
+        const auto before = cfg_.fonts->generation();
+        cfg_.fonts->set_look(e.thin ? typo::TextLook::portable() : typo::TextLook::standard());
+        if (cfg_.fonts->generation() != before) { memos_.forget_all(); dirty_ = true; }
+    }
     void handle(const SetFullscreen& e) {
         if constexpr (platform::has<W, platform::cap::fullscreens>) window_.set_fullscreen(e.on);
     }

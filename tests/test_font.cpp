@@ -513,6 +513,34 @@ void test_atlas() {
     check(stack.atlas().glyph_count() == count_after_first, "a repeat lookup is cached");
     check(g1->atlas_rect == g2->atlas_rect, "and returns the same slot");
 
+    // The text look can change under a running stack: every glyph is drawn
+    // again in the new look (different pixels), and back in the old look it
+    // is exactly what it was.
+    {
+        const auto ink = [&](const typo::CachedGlyph* g) {
+            std::vector<std::uint8_t> v;
+            const auto& a = stack.atlas();
+            for (int y = 0; y < static_cast<int>(g->size.y); ++y)
+                for (int x = 0; x < static_cast<int>(g->size.x); ++x)
+                    v.push_back(a.pixels()[static_cast<std::size_t>(static_cast<int>(g->atlas_rect.top()) + y) * static_cast<std::size_t>(a.width()) +
+                                           static_cast<std::size_t>(static_cast<int>(g->atlas_rect.left()) + x)]);
+            return v;
+        };
+        stack.set_look(typo::TextLook::standard());
+        const auto std_ink = ink(stack.glyph(0, face->glyph_for('o'), 13.0f));
+        const auto epoch = stack.atlas().layout_epoch();
+        stack.set_look(typo::TextLook::portable());
+        check(stack.atlas().layout_epoch() != epoch && stack.atlas().glyph_count() == 0,
+              "a new text look drops every rasterised glyph");
+        const auto thin_ink = ink(stack.glyph(0, face->glyph_for('o'), 13.0f));
+        check(thin_ink != std_ink, "...and draws them in the new look");
+        stack.set_look(typo::TextLook::standard());
+        check(ink(stack.glyph(0, face->glyph_for('o'), 13.0f)) == std_ink, "...and back to the first look, they are what they were");
+        const auto again = stack.atlas().layout_epoch();
+        stack.set_look(typo::TextLook::standard());
+        check(stack.atlas().layout_epoch() == again, "the look it already has is a no-op");
+    }
+
     // Different size, bitmap mode: a distinct entry.
     (void)stack.glyph(0, face->glyph_for('A'), 48.0f);
     check(stack.atlas().glyph_count() > count_after_first,

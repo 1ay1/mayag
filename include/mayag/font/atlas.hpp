@@ -474,6 +474,12 @@ class Atlas {
                          num::lerp(num::byte_unit[r1[x0]], num::byte_unit[r1[x1]], tx), ty);
     }
 
+    /// Forget every glyph: they are rasterised again as they are drawn. For a
+    /// change that alters what a glyph LOOKS like (the text look), which no
+    /// key tells apart. Goes through repack, so anything holding a glyph by
+    /// pointer sees layout_epoch move, exactly as when the atlas fills up.
+    void drop_all() { repack(width_, height_, ~std::uint64_t{0}); }
+
     /// Drop glyphs untouched for `max_age` frames. Called opportunistically;
     /// a UI that stops showing CJK text should not keep paying for it.
     std::size_t collect(std::uint64_t max_age) {
