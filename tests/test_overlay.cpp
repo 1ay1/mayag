@@ -103,6 +103,17 @@ int main() {
               "and it opened ABOVE the anchor rather than being squashed");
     }
 
+    section("a menu taller than the room either side stays whole, over its row");
+    {
+        const Rect anchor{100.0f, kViewport.y * 0.5f - 12.0f, 60.0f, 24.0f};
+        const Vec2 size{120.0f, kViewport.y * 0.8f};
+        const Rect shortened = overlay::resolve(Placement::below_start, anchor, size, kViewport, kGap, {});
+        check(shortened.size.y < size.y, "a dropdown is shortened to keep its trigger clear");
+        const Rect r = overlay::resolve(Placement::below_start, anchor, size, kViewport, kGap, {}, true);
+        check(r.size.y == size.y && r.top() >= 0.0f && r.bottom() <= kViewport.y + 0.01f,
+              "a menu keeps every item, slid inside the window");
+    }
+
     section("a submenu with no room right opens left");
     {
         const Rect anchor{kViewport.x - 50.0f, 100.0f, 40.0f, 24.0f};

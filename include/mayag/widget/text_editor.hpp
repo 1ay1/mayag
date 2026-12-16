@@ -285,6 +285,7 @@ inline void goto_match(TextEditorState& s, int dir) {
 /// ⌘F: the selection (one line of it) becomes the query.
 inline void open_find(TextEditorState& s, bool replace) {
     s.goto_open = false;
+    s.comp_open = false;   // the keyboard moves to the bar: a popup left behind would hang over it
     s.find_open = true;
     s.find_focused = true;
     s.find_field = 0;
@@ -568,7 +569,7 @@ struct EditorCommand {
             {"Save", Key::s, cmd, [](TextEditorState& s) { s.out.push_back({TextEditorAction::Kind::save, {}}); }},
             {"Find", Key::f, cmd, [](TextEditorState& s) { open_find(s, false); }},
             {"Find and replace", Key::h, Mods{.ctrl = true}, [](TextEditorState& s) { open_find(s, true); }},
-            {"Go to line", Key::g, Mods{.ctrl = true}, [](TextEditorState& s) { s.find_focused = false; s.goto_open = true; s.goto_q.set({}); }},
+            {"Go to line", Key::g, Mods{.ctrl = true}, [](TextEditorState& s) { s.find_focused = false; s.comp_open = false; s.goto_open = true; s.goto_q.set({}); }},
             {"Go to symbol in file", Key::o, cmd_sh, [](TextEditorState& s) { open_symbols(s); }},
             {"Undo", Key::z, cmd, [](TextEditorState& s) { s.ed.undo(); }},
             {"Redo", Key::z, cmd_sh, [](TextEditorState& s) { s.ed.redo(); }},
@@ -702,7 +703,7 @@ inline void key(TextEditorState& s, Key k, Mods md) {
     if (cmd && !sh && !alt && k == Key::s) { s.out.push_back({TextEditorAction::Kind::save, {}}); return; }
     if (cmd && !sh && k == Key::f) { open_find(s, alt); return; }
     if (md.ctrl && !md.super && !alt && !sh && k == Key::h) { open_find(s, true); return; }
-    if (goto_key) { s.find_focused = false; s.goto_open = true; s.goto_q.set({}); return; }
+    if (goto_key) { s.find_focused = false; s.comp_open = false; s.goto_open = true; s.goto_q.set({}); return; }
     // find next / previous: ⌘G on the Mac (ctrl+G is go to line there and
     // everywhere), F3 on every platform
     if ((md.super && !md.ctrl && k == Key::g) || k == Key::f3) {

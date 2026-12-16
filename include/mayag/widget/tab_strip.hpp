@@ -121,6 +121,7 @@ struct TabStripOptions {
     bool  activity = true;         ///< the output sparkline
     bool  hue = true;              ///< colour each tab by its directory (else: the accent)
     bool  new_button = true;       ///< the + / menu group
+    bool  new_menu = true;         ///< the ⌄ beside + (a launcher: profiles, hosts); off: + alone
     TabClose close = TabClose::hover;
     TabMotion motion = TabMotion::stretch;
     float stretch = 0.6f;          ///< how far the leading edge runs ahead (0..1)
@@ -435,9 +436,9 @@ template <ControlContext C>
     if (o.new_button) items.push_back((h(h(text<"+"> | glyph_size(fs * 1.1f) | monospace | fg(c.hovered(plus) ? t.text_primary : t.text_secondary))
                            | size(bh, bh) | center | radius(std::min(rad, 3.0f)) | bg(c.hovered(plus) ? mix(t.surface, t.text_primary, 0.07f) : t.surface.fade(0.0f))
                            | pointer_cursor | label("new tab") | id_of(id, part_inc),
-                       h(text<"\u2304"> | glyph_size(fs * 0.8f) | fg(c.hovered(menu) ? t.text_primary : t.text_disabled))
+                       when(o.new_menu, h(text<"\u2304"> | glyph_size(fs * 0.8f) | fg(c.hovered(menu) ? t.text_primary : t.text_disabled))
                            | size(16, bh) | center | radius(std::min(rad, 3.0f)) | bg(c.hovered(menu) ? mix(t.surface, t.text_primary, 0.07f) : t.surface.fade(0.0f))
-                           | pointer_cursor | label("new tab menu") | id_of(id, part_menu))
+                           | pointer_cursor | label("new tab menu") | id_of(id, part_menu)))
                      | gap(t.spaced(1)) | align(Align::center) | margin(0, 0, 0, 4)).build());
     items.push_back((spacer()).build());
     if (o.window_controls) items.push_back(window_controls(c, id, o.height, fs, t.surface));

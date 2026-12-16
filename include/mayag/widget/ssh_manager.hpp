@@ -1160,7 +1160,7 @@ template <ControlContext C, class On>
                                   [i = st.sel](SshManagerState& s) { s.out.push_back({A::Kind::remove, i, {}, {}}); s.confirm_delete = false; }));
         else if (hst.editable || !hst.tags.empty() || hst.pinned || !hst.forwards.empty() || !hst.command.empty() || hst.source == "history")
             acts.push_back(button("delete", hst.editable ? "Delete" : "Forget", "", false, true, [](SshManagerState& s) { s.confirm_delete = true; }));
-        pane.push_back((h_list(std::move(acts), 8.0f) | align(Align::center) | width(pct(100)) | pad(4.0f, 0)).build());
+        pane.push_back((h_list(std::move(acts), 8.0f) | wrap | align(Align::center) | width(pct(100)) | pad(4.0f, 0)).build());   // a narrow pane wraps its buttons to a second line
         // connection
         // ── tabs: what the host is / what is on it ────────────────────────
         {
@@ -1222,7 +1222,7 @@ template <ControlContext C, class On>
             bar.push_back(button("fupload", "Upload", "u", false, false, act(A::Kind::files_put, here)));
             bar.push_back(button("fterm", "Terminal here", "t", false, false, act(A::Kind::files_terminal, here)));
             bar.push_back(button("frefresh", "\u21BB", "r", false, false, act(A::Kind::files_open, here)));
-            pane.push_back((h_list(std::move(bar), 8.0f) | align(Align::center) | width(pct(100)) | pad(6.0f, 0)).build());
+            pane.push_back((h_list(std::move(bar), 8.0f) | wrap | align(Align::center) | width(pct(100)) | pad(6.0f, 0)).build());
             if (!fv.busy.empty() && mine)
                 pane.push_back((h(node(icon_node(Icon::refresh, 13.0f, t.accent)), text_owned(fv.busy) | font(t.type(Tier::small)) | fg(t.accent) | grow())
                                 | gap(8.0f) | align(Align::center) | pad(7.0f, 12.0f) | radius(t.rounded(7.0f)) | bg(t.accent.fade(0.08f)) | width(pct(100))).build());
@@ -1362,7 +1362,9 @@ template <ControlContext C, class On>
 
     // ── footer: what the keys do here ─────────────────────────────────────────
     std::vector<Node> keys;
+    std::vector<float> key_w;   // a hint's rough width, to drop the last ones a narrow window has no room for
     const auto hint = [&](std::string k, std::string what) {
+        key_w.push_back(36.0f + 0.62f * t.type(Tier::small) * static_cast<float>(k.size() + what.size()));
         return (h(h(mono(std::move(k), t.type(Tier::fine), t.text_secondary)) | height(18.0f) | pad(0, 5.0f) | center | radius(4.0f)
                     | bg(mix(paper, ink, 0.06f)) | border(1.0f, line),
                   text_owned(std::move(what)) | font(t.type(Tier::small)) | fg(muted))
@@ -1382,6 +1384,13 @@ template <ControlContext C, class On>
         keys.push_back(hint("i", "import")); keys.push_back(hint("/", "filter")); keys.push_back(hint("esc", "close"));
     }
     std::vector<Node> right;
+    {   // the hints fit beside the buttons or they are not drawn half
+        const float room = p.width - d::kSideW - (st.editing ? 210.0f : 0.0f) - 40.0f;
+        float used = 0.0f;
+        std::size_t fit = 0;
+        for (; fit < keys.size() && used + key_w[fit] + (fit ? 16.0f : 0.0f) <= room; ++fit) used += key_w[fit] + (fit ? 16.0f : 0.0f);
+        keys.resize(std::max<std::size_t>(fit, 1));
+    }
     if (st.editing) {
         right.push_back(button("cancel", "Cancel", "", false, false, [](SshManagerState& s) { o::cancel_edit(s); }));
         right.push_back(button("save", "Save", "\u23CE", true, false, [hp](SshManagerState& s) { o::save(s, *hp); }));

@@ -71,6 +71,7 @@ inline void context_menu(const C& c, std::string_view id, const std::vector<Menu
         .dismiss = Dismiss::on_click_outside,
         .layer = 15,
         .at = at,
+        .may_cover_anchor = true,
     });
 }
 

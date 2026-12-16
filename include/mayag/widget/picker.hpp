@@ -117,10 +117,16 @@ inline void picker(const C& c, std::string_view id, const TextEditState& query, 
     const Theme& t = c.theme;
     const int n = count.shown;
     const int sel = n == 0 ? -1 : std::clamp(chosen, 0, n - 1);
+    Vec2 sz{1200.0f, 800.0f};
+    if constexpr (requires { c.c.size; }) sz = c.c.size;
+    else if constexpr (requires { c.size; }) sz = c.size;
+    // The window is the limit, not the style: the box sits 10% down and spends ~110 px on its
+    // query row, rules and footer, so a short window gets fewer rows rather than a clipped footer.
+    const int max_rows = std::clamp(static_cast<int>((sz.y * 0.9f - 124.0f) / 30.0f), 3, st.max_rows);
     // Keep the selection on screen: a window of max_rows around it.
-    const int top = std::clamp(sel - st.max_rows + 3, 0, std::max(0, n - st.max_rows));
+    const int top = std::clamp(sel - max_rows + 3, 0, std::max(0, n - max_rows));
     std::vector<Node> rows;
-    for (int k = top; k < std::min(n, top + st.max_rows); ++k) {
+    for (int k = top; k < std::min(n, top + max_rows); ++k) {
         const PickerRow pr = row(k);
         const PickerItem& it = pr.item;
         const bool on = k == sel;
@@ -169,9 +175,6 @@ inline void picker(const C& c, std::string_view id, const TextEditState& query, 
         .dismiss = Dismiss::on_click_outside,
         .layer = 10,
         .at = [&] {
-            Vec2 sz{1200.0f, 800.0f};
-            if constexpr (requires { c.c.size; }) sz = c.c.size;
-            else if constexpr (requires { c.size; }) sz = c.size;
             return Vec2{std::max(0.0f, (sz.x - st.width) * 0.5f), std::round(sz.y * 0.10f)};
         }(),
     });

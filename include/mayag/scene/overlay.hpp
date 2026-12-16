@@ -90,6 +90,11 @@ struct Overlay {
     /// popup stays in its editor and flips above the caret rather than
     /// covering the status bar below. 0 means the window.
     std::uint64_t within_id = 0;
+
+    /// A menu taller than the room on both sides of its anchor slides over
+    /// the anchor and stays whole, instead of being shortened to fit one
+    /// side (a dropdown's trigger must stay clickable; a menu's row need not).
+    bool may_cover_anchor = false;
 };
 
 /// The overlay layer for one frame.
@@ -151,7 +156,7 @@ namespace overlay {
 /// system does this and it is the first thing users notice missing.
 [[nodiscard]] inline Rect resolve(Placement placement, const Rect& anchor,
                                   Vec2 size, Vec2 viewport, float gap,
-                                  Vec2 cursor = {}) {
+                                  Vec2 cursor = {}, bool may_cover_anchor = false) {
     Vec2 pos{};
 
     switch (placement) {
@@ -206,7 +211,7 @@ namespace overlay {
     // content clips; scrolling lists stay usable).
     const bool vertical = placement == Placement::below_start || placement == Placement::below_end ||
                           placement == Placement::above_start || placement == Placement::above_end;
-    if (vertical && anchor.size.y > 0.0f && gap >= 0.0f) {   // a negative gap places INSIDE the anchor on purpose
+    if (vertical && !may_cover_anchor && anchor.size.y > 0.0f && gap >= 0.0f) {   // a negative gap places INSIDE the anchor on purpose
         const float below_room = num::max(viewport.y - (anchor.bottom() + gap), 0.0f);
         const float above_room = num::max(anchor.top() - gap, 0.0f);
         const bool overlaps = pos.y < anchor.bottom() && pos.y + size.y > anchor.top();
@@ -222,9 +227,9 @@ namespace overlay {
 /// The same, kept inside `bounds` (an editor's code area, say) rather than
 /// the window: placement, flipping and clamping all happen in that rect.
 [[nodiscard]] inline Rect resolve_within(Placement placement, const Rect& anchor, Vec2 size, const Rect& bounds,
-                                         float gap, Vec2 cursor = {}) {
+                                         float gap, Vec2 cursor = {}, bool may_cover_anchor = false) {
     const Vec2 o = bounds.origin;
-    Rect r = resolve(placement, Rect{anchor.origin - o, anchor.size}, size, bounds.size, gap, cursor - o);
+    Rect r = resolve(placement, Rect{anchor.origin - o, anchor.size}, size, bounds.size, gap, cursor - o, may_cover_anchor);
     r.origin = r.origin + o;
     return r;
 }

@@ -51,7 +51,7 @@ template <ControlContext C>
     const bool none = !query.text.empty() && match_count == 0;
     auto field = [&](const TextEditState& st, std::size_t part, std::string_view ph, bool focused) {
         return (text_field(t, st, focused, part_id(id, part), ph, t.type(Tier::body))
-                | width(300) | border(t.stroke(1), none && part == find_part::query ? t.danger : focused ? t.accent : t.border)).build();
+                | grow() | min_size(90, 0) | max_size(300, 1000) | border(t.stroke(1), none && part == find_part::query ? t.danger : focused ? t.accent : t.border)).build();
     };
     const std::string count = query.text.empty() ? std::string{}
                             : match_count == 0 ? std::string{"No results"}
@@ -67,7 +67,7 @@ template <ControlContext C>
                   node(button_(find_part::next, "\u2193", match_count > 0, "next match")),
                   spacer(),
                   node(button_(find_part::close, "\u00D7", true, "close")))
-              | gap(t.spaced(4)) | align(Align::center) | width(pct(100));
+              | gap(t.spaced(4)) | align(Align::center) | width(pct(100));   // the field gives way first in a narrow editor
     Node row2 = show_replace
         ? (h(strut(26), node(field(replacement, find_part::replace, "Replace", focus_field == 1)),
              node(button_(find_part::replace_one, "\u21B5", match_count > 0, "replace")),
