@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
                 }
             }
             ++n;
-            if (ink_a > 0) { const double e = std::fabs(ink_a - ink_b) / ink_a * 100.0; ink_worst = std::max(ink_worst, e); ink_sum += e; }
+            if (ink_a > 0) { const double e = std::fabs(ink_a - ink_b) / ink_a * 100.0; if (std::getenv("FT_LIST") && e > 3.0) std::printf("   U+%04X ink %.1f%% (ft %.0f mayag %.0f)\n", static_cast<unsigned>(cp), e, ink_a, ink_b); ink_worst = std::max(ink_worst, e); ink_sum += e; }
             if (worst > 2) ++over;
             if (worst > worst_all) { worst_all = worst; worst_cp = cp; }
         }
