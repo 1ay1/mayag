@@ -35,6 +35,7 @@
 #include <atomic>
 #include <chrono>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -153,6 +154,7 @@ class RunLoop {
         make_display_link();
         make_photon_probe();
         make_pointer_probe();
+        make_scroll_probe();
     }
 
     RunLoop(const RunLoop&)            = delete;
@@ -447,6 +449,41 @@ class RunLoop {
         if (ev != nullptr) msg<void>(win_.ns_app(), sel("postEvent:atStart:"), ev, static_cast<BOOL>(NO));
     }
 
+    // MAYAG_SCROLL_PROBE=N[,seconds[,ms[,px]]]: N trackpad scroll steps, one
+    // every 8 ms by default (a trackpad's report rate), at the window's
+    // centre: a swipe up through history and back, its speed rising and
+    // falling as a finger's does, peaking at `px` (default 14) points a step.
+    // Pixel-exact (precise) deltas, so the content follows each step as it
+    // would a finger -- scrolling measured on real presents, with
+    // MAYAG_FRAMESTATS / MAYAG_PHOTON.
+    void make_scroll_probe() {
+        const char* e = std::getenv("MAYAG_SCROLL_PROBE");
+        if (e == nullptr || std::atoi(e) <= 0) return;
+        scroll_left_ = scroll_total_ = std::atoi(e);
+        double delay = 1.0, every_ms = 8.0;
+        if (const char* c1 = std::strchr(e, ','); c1 != nullptr) {
+            delay = std::max(0.05, std::atof(c1 + 1));
+            if (const char* c2 = std::strchr(c1 + 1, ','); c2 != nullptr) {
+                every_ms = std::max(1.0, std::atof(c2 + 1));
+                if (const char* c3 = std::strchr(c2 + 1, ','); c3 != nullptr) scroll_px_ = std::max(0.1, std::atof(c3 + 1));
+            }
+        }
+        CFRunLoopTimerContext tc{};
+        tc.info = this;
+        scroll_probe_ = CFRunLoopTimerCreate(nullptr, CFAbsoluteTimeGetCurrent() + delay, every_ms / 1000.0, 0, 0,
+            [](CFRunLoopTimerRef, void* self) { static_cast<RunLoop*>(self)->scroll_probe(); }, &tc);
+        CFRunLoopAddTimer(rl_, scroll_probe_, kCFRunLoopCommonModes);
+    }
+    void scroll_probe() {
+        if (scroll_left_ <= 0) { CFRunLoopTimerInvalidate(scroll_probe_); return; }
+        const int k = scroll_total_ - scroll_left_--;
+        // one period of a sine over 240 steps: up into history, then back down
+        const double v = scroll_px_ * std::sin(6.283185307179586 * static_cast<double>(k % 240) / 240.0);
+        const Vec2 sz = win_.size();
+        win_.inject(ScrollEvent{Vec2{0.0f, static_cast<float>(v)}, Vec2{sz.x * 0.5f, sz.y * 0.5f}, Mods{}, false, true});
+        turn();
+    }
+
     MacWindow&               win_;
     CFRunLoopRef             rl_ = nullptr;
     CFRunLoopSourceRef       wake_ = nullptr;
@@ -457,6 +494,9 @@ class RunLoop {
     CFRunLoopTimerRef        pointer_probe_ = nullptr;   ///< MAYAG_POINTER_PROBE
     int                      pointer_left_ = 0;
     double                   pointer_path_[4] = {-6.0, 40.0, -6.0, -40.0};   ///< default: down the right edge (a scrollbar)
+    CFRunLoopTimerRef        scroll_probe_ = nullptr;    ///< MAYAG_SCROLL_PROBE
+    int                      scroll_left_ = 0, scroll_total_ = 0;
+    double                   scroll_px_ = 14.0;
     CFFileDescriptorRef      sig_fd_ = nullptr;
     CFRunLoopSourceRef       sig_src_ = nullptr;
     id                       target_ = nullptr;

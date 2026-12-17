@@ -1581,7 +1581,8 @@ class Win32Window {
                 const Vec2 d = vertical ? Vec2{0.0f, px} : Vec2{-px, 0.0f};
                 push(ScrollEvent{d,
                                  Vec2{static_cast<float>(sp.x) * inv, static_cast<float>(sp.y) * inv},
-                                 win32_detail::mods_now(), false});
+                                 win32_detail::mods_now(), false,
+                                 GET_WHEEL_DELTA_WPARAM(wp) % WHEEL_DELTA != 0});   // a precision touchpad: less than a notch
                 return 0;
             }
 

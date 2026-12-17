@@ -315,7 +315,7 @@ class Headless {
 
     void press_key(Key k, Mods m = {}) { push(KeyEvent{k, m, false}); }
 
-    void scroll(Vec2 at, Vec2 delta) { push(ScrollEvent{delta, at, Mods{}, false}); }
+    void scroll(Vec2 at, Vec2 delta, bool precise = false) { push(ScrollEvent{delta, at, Mods{}, false, precise}); }
 
     void resize(Vec2 s, float dpi = 1.0f) {
         size_ = s; dpi_ = dpi;

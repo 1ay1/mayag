@@ -810,6 +810,9 @@ class MacWindow {
     }
     /// The pointer probe (macos_loop.hpp) drives this window's hover.
     void set_pointer_probe(bool on) noexcept { pointer_probe_ = on; }
+    /// A probe's synthetic event, as if AppKit had just delivered it
+    /// (MAYAG_SCROLL_PROBE: AppKit has no public way to make a scroll NSEvent).
+    void inject(Event e) { fed_.push_back(std::move(e)); }
 
     // ── images (image(id) nodes) ────────────────────────────────────────────────
 
@@ -1356,7 +1359,7 @@ class MacWindow {
                 const auto phase = msg<unsigned long>(ev, sel("momentumPhase"));
                 out.push_back(ScrollEvent{
                     Vec2{static_cast<float>(dx) * k, static_cast<float>(dy) * k},
-                    p, mods, phase != 0});
+                    p, mods, phase != 0, precise});
                 break;
             }
 

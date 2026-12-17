@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace mayag::dsl {
@@ -263,22 +264,29 @@ template <ControlContext C>
     // A typed character changes one row: the other rows come back from last
     // frame already cascaded and laid out, and paint reuses them too. The key
     // is everything a row draws from -- its cells, its mark, the selection /
-    // search spans on it, the hovered link, the theme and the metrics, and
-    // its y (a smooth-scroll glide moves every row: they rebuild, as they
-    // must). Built at the origin and placed by `absolute`.
+    // search spans on it, the hovered link, the theme and the metrics -- but
+    // NOT where it is: each row is built at y = 0 and placed by a wrapper, so
+    // a scroll (a glide by the pixel, a whole row, a page) moves last frame's
+    // rows -- layout translates them, paint replays them -- and builds only
+    // the rows that came into view.
     const std::uint64_t frame_key = [&] {
         MemoKey k;
         k.add(cw).add(ch).add(ox).add(oy).add(o.font_size).add(o.marks).add(o.padding).add(dpr)
          .add(cm.ascent).add(cm.descent).add(cm.underline_top).add(cm.underline_size).add(cm.strike_top)
-         .add(static_cast<int>(o.family)).add(o.ligatures).add(o.font_key).add(g.hover_link).add(g.current_match).add(g.cols)
+         .add(static_cast<int>(o.family)).add(o.ligatures).add(o.font_key).add(g.hover_link).add(g.cols)
          .add(th.fg).add(th.bg).add(th.selection_bg).add(th.selection_fg).add(th.match_bg).add(th.match_current_bg)
          .add(th.match_current_fg).add(th.link).add(th.bold_brighten).add(th.mark_prompt).add(th.mark_ok)
          .add(th.mark_error).add(th.mark_running).add(th.min_contrast).add(static_cast<int>(o.layer));
         return static_cast<std::uint64_t>(k);
     }();
-    const auto row_key = [&](int r, const TermRowView& row, float y) {
+    // Two rows with equal keys in one frame (blank rows, a repeated line)
+    // would share one cache entry; the second of them is told apart by its
+    // count, which stays put while the rows scroll together.
+    std::unordered_map<std::uint64_t, int> seen;
+    seen.reserve(static_cast<std::size_t>(std::max(g.rows, 0)) * 2);
+    const auto row_key = [&](int r, const TermRowView& row) {
         MemoKey k;
-        k.add(frame_key).add(r).add(y).add(static_cast<int>(row.mark)).add(row.cells.size());
+        k.add(frame_key).add(static_cast<int>(row.mark)).add(row.cells.size());
         if (row.blinks) k.add(o.text_blink_on ? 2 : 1);
         if (row.version != 0) k.add(row.version);
         else for (const auto& cell : row.cells)
@@ -286,15 +294,19 @@ template <ControlContext C>
              .add(static_cast<int>(cell.ul_style)).add(cell.ul_color).add(cell.width).add(cell.link);
         for (const auto& sp : g.selection) if (sp.row == r) k.add(sp.col).add(sp.len);
         k.add(-1);
-        for (const auto& sp : g.matches) if (sp.row == r) k.add(sp.col).add(sp.len);
-        return static_cast<std::uint64_t>(k);
+        for (std::size_t i = 0; i < g.matches.size(); ++i)
+            if (const auto& sp = g.matches[i]; sp.row == r) k.add(sp.col).add(sp.len).add(static_cast<int>(i) == g.current_match);
+        const auto key = static_cast<std::uint64_t>(k);
+        const int dup = seen[key]++;
+        return dup == 0 ? key : static_cast<std::uint64_t>(MemoKey{}.add(key).add(dup));
     };
-    const Vec2 row_extent{ox + static_cast<float>(g.cols + 2) * cw + margin, row_y(nrows) + ch};
+    const float row_w = ox + static_cast<float>(g.cols + 2) * cw + margin;
     std::vector<Node> all_layers = std::move(layers);
     for (int r = 0; r < nrows; ++r) {
         const auto& row = g.lines[static_cast<std::size_t>(r)];
-        const float y = row_y(r);
-      all_layers.push_back(memo(row_key(r, row, y), [&]() -> Node {
+        constexpr float y = 0.0f;   // the row's own top: the wrapper below places it
+        std::vector<Node> placed;
+        placed.push_back(memo(row_key(r, row), [&]() -> Node {
         layers.clear();
         const int ncols = std::min(g.cols, static_cast<int>(row.cells.size()));
 
@@ -534,8 +546,9 @@ template <ControlContext C>
         }
         // sized by the GRID, not the view: a view resized around an unchanged
         // grid (a pane edge being dragged) keeps every row's layout and paint
-        return (z(h_list(std::move(layers))) | size(row_extent.x, row_extent.y) | absolute(0.0f, 0.0f)).build();
+        return (z(h_list(std::move(layers))) | size(row_w, ch)).build();
       }));
+        all_layers.push_back((z(h_list(std::move(placed))) | size(row_w, ch) | absolute(0.0f, row_y(r))).build());
     }
     layers = std::move(all_layers);
     if (o.layer == TermViewOptions::Layer::backgrounds)

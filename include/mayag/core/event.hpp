@@ -238,6 +238,11 @@ struct ScrollEvent {
     Vec2 position{};
     Mods mods{};
     bool momentum = false;   ///< kinetic phase after the finger lifted
+    /// Pixel-exact deltas (a trackpad, a Magic Mouse, a precision touchpad):
+    /// they already move as the finger does -- content should follow them
+    /// 1:1 at once, not ease toward them (that lags the finger). False for a
+    /// notched wheel, whose coarse jumps want a glide.
+    bool precise = false;
     friend constexpr bool operator==(const ScrollEvent&, const ScrollEvent&) = default;
 };
 

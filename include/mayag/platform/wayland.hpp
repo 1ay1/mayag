@@ -2327,13 +2327,16 @@ class WaylandWindow {
         // frame. Coalescing here means a high-resolution trackpad produces one
         // mayag event per physical gesture step, not three.
         if (w->scroll_accum_.x != 0.0f || w->scroll_accum_.y != 0.0f) {
+            // finger (1) and continuous (2) sources move by the pixel; a wheel (0, 3) by detents
             w->pending_.push_back(ScrollEvent{w->scroll_accum_, w->pointer_pos_,
-                                              w->mods_, false});
+                                              w->mods_, false, w->axis_source_ == 1 || w->axis_source_ == 2});
             w->scroll_accum_ = Vec2{};
         }
+        w->axis_source_ = 0;
     }
 
     static void on_ptr_axis_source(void* data, wl::proxy*, std::uint32_t source) {
+        self(data)->axis_source_ = source;
         if (self(data)->raw_) self(data)->raw_(raw::AxisSource{source});
     }
     static void on_ptr_axis_stop(void* data, wl::proxy*, std::uint32_t time_ms, std::uint32_t axis) {
@@ -2955,6 +2958,7 @@ class WaylandWindow {
 
     Vec2        pointer_pos_{};
     Vec2        scroll_accum_{};
+    std::uint32_t axis_source_ = 0;   ///< this pointer frame's wl_pointer.axis_source (0 = wheel)
     Mods        mods_{};
     CursorShape cursor_ = CursorShape::arrow;
 
