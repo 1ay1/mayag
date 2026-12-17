@@ -116,12 +116,12 @@ int main() {
         std::vector<std::uint8_t> gout;
         if (gpu.render_offscreen(dl, W, H, rgb<0x101418>, gout)) {
             (void)imageio::write_png("/tmp/tex_gpu.png", gout, W, H);
-            double sum=0; int worst=0; long n=0;
+            double sum=0; int worst=0; double samples=0;
             for (std::size_t i=0;i+3<std::min(out.size(),gout.size());i+=4)
                 for (int c=0;c<3;++c){ int d=std::abs(int(out[i+c])-int(gout[i+c]));
-                    sum+=d; if(d>worst) worst=d; ++n; }
-            std::printf("\n  GPU vs software: mean|d|=%.3f  worst=%d\n", n?sum/n:0.0, worst);
-            check(n && sum/n < 3.0, "GPU and software agree on the image");
+                    sum+=d; if(d>worst) worst=d; samples+=1; }
+            std::printf("\n  GPU vs software: mean|d|=%.3f  worst=%d\n", samples>0?sum/samples:0.0, worst);
+            check(samples>0 && sum/samples < 3.0, "GPU and software agree on the image");
         }
     } else {
         std::printf("\n  (no Vulkan device; GPU comparison skipped)\n");

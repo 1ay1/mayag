@@ -1593,7 +1593,7 @@ inline void apply_filter(const Element& f, std::vector<float>& layer, int W, int
             out = std::move(a);
         } else if (n == "feTurbulence") {
             const auto bf = nums("baseFrequency");
-            const double fx = bf.empty() ? 0.0 : std::max(0.0f, bf[0]), fy = bf.empty() ? 0.0 : std::max(0.0f, bf.size() > 1 ? bf[1] : bf[0]);
+            const double fx = bf.empty() ? 0.0 : static_cast<double>(std::max(0.0f, bf[0])), fy = bf.empty() ? 0.0 : static_cast<double>(std::max(0.0f, bf.size() > 1 ? bf[1] : bf[0]));
             const int octaves = std::clamp(static_cast<int>(numd("numOctaves", 1)), 0, 12);
             const std::string* tp = p.attr("type");
             const bool fractal = tp && *tp == "fractalNoise";

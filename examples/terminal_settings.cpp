@@ -94,7 +94,7 @@ constexpr std::array<std::string_view, 12> kMonoCandidates{
 #endif
 }
 
-struct Action { const char* key; Chord fallback; };
+struct Action { const char* key; dsl::Chord fallback; };
 const std::array<Action, 14> kActions{{
     {"new_tab",     {Key::t, primary_mods()}},
     {"close_tab",   {Key::w, primary_mods()}},
@@ -112,7 +112,7 @@ const std::array<Action, 14> kActions{{
     {"zoom_reset",  {Key::n0, primary_mods()}},
 }};
 
-[[nodiscard]] std::string chord_config(Chord ch) {
+[[nodiscard]] std::string chord_config(dsl::Chord ch) {
     if (ch.empty()) return "none";
     std::string s;
     if (ch.mods.ctrl)  s += "ctrl+";
@@ -245,7 +245,7 @@ struct TerminalSettings {
     struct Settings {
         std::array<float, kMaxSpecs>        v{};              // by spec index
         std::string                         shell = "/bin/zsh";
-        std::array<Chord, kActions.size()>  keys{};
+        std::array<dsl::Chord, kActions.size()>  keys{};
         friend bool operator==(const Settings&, const Settings&) = default;
     };
 
@@ -788,7 +788,7 @@ struct TerminalSettings {
         m.recording = -1;
         m.mode = Mode::normal;
         if (k.key == Key::escape && k.mods.none()) { say(m, "recording cancelled"); return {}; }
-        const Chord ch = (k.key == Key::backspace && k.mods.none()) ? Chord{} : Chord{k.key, k.mods};
+        const dsl::Chord ch = (k.key == Key::backspace && k.mods.none()) ? dsl::Chord{} : dsl::Chord{k.key, k.mods};
         const auto slot = static_cast<std::size_t>(spec(m, si).slot);
         if (m.s->keys[slot] != ch) m.s.edit([&](Settings& s) { s.keys[slot] = ch; });
         say(m, spec(m, si).key + " = \"" + chord_config(ch) + "\"" +
@@ -1503,7 +1503,7 @@ int main(int argc, char** argv) {
         rt.press_key(Key::shift, Mods{.shift = true});
         ok(M().mode == TS::Mode::record, "a bare modifier keeps listening");
         rt.press_key(Key::w, primary_mods());
-        ok(M().s->keys[0] == (Chord{Key::w, primary_mods()}), "the chord is recorded (and does NOT quit)");
+        ok(M().s->keys[0] == (dsl::Chord{Key::w, primary_mods()}), "the chord is recorded (and does NOT quit)");
         ok(TS::conflicts(*M().s)[0] && TS::conflicts(*M().s)[1], "a duplicate binding flags both");
         rt.press_key(Key::d);
         ok(!TS::conflicts(*M().s)[0], "d restores the default binding");

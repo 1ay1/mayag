@@ -703,10 +703,10 @@ template <ControlContext C, class On>
                                                    [on](ScrollOp op) { return on(SettingsOp{[op = std::move(op)](SettingsPanelState& x) { op(x.menu_scroll); }}); },
                                                    // the pointer on a row: it is the hot row, and tried live
                                                    // (browsing is trying, as with the arrow keys)
-                                                   [on, i, filtered](int k) {
-                                                       return on(SettingsOp{[i, oi = filtered[static_cast<std::size_t>(k)], k](SettingsPanelState& x) {
-                                                           if (x.menu != static_cast<int>(i) || x.menu_hot == k) return;
-                                                           x.menu_hot = k;
+                                                   [on, i, filtered](int row) {
+                                                       return on(SettingsOp{[i, oi = filtered[static_cast<std::size_t>(row)], row](SettingsPanelState& x) {
+                                                           if (x.menu != static_cast<int>(i) || x.menu_hot == row) return;
+                                                           x.menu_hot = row;
                                                            x.out.push_back({E::Op::set, i, static_cast<float>(oi), 0});
                                                        }});
                                                    }),

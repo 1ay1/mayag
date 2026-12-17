@@ -520,10 +520,10 @@ void test_atlas() {
         const auto ink = [&](const typo::CachedGlyph* g) {
             std::vector<std::uint8_t> v;
             const auto& a = stack.atlas();
-            for (int y = 0; y < static_cast<int>(g->size.y); ++y)
-                for (int x = 0; x < static_cast<int>(g->size.x); ++x)
-                    v.push_back(a.pixels()[static_cast<std::size_t>(static_cast<int>(g->atlas_rect.top()) + y) * static_cast<std::size_t>(a.width()) +
-                                           static_cast<std::size_t>(static_cast<int>(g->atlas_rect.left()) + x)]);
+            for (int ry = 0; ry < static_cast<int>(g->size.y); ++ry)
+                for (int rx = 0; rx < static_cast<int>(g->size.x); ++rx)
+                    v.push_back(a.pixels()[static_cast<std::size_t>(static_cast<int>(g->atlas_rect.top()) + ry) * static_cast<std::size_t>(a.width()) +
+                                           static_cast<std::size_t>(static_cast<int>(g->atlas_rect.left()) + rx)]);
             return v;
         };
         stack.set_look(typo::TextLook::standard());
@@ -550,10 +550,10 @@ void test_atlas() {
         const auto sum = [&](const typo::CachedGlyph* g, int per_px) {
             double t = 0.0;
             const auto& a = stack.atlas();
-            for (int y = 0; y < static_cast<int>(g->size.y); ++y)
-                for (int x = 0; x < static_cast<int>(g->size.x) * per_px; ++x)
-                    t += a.pixels()[static_cast<std::size_t>(static_cast<int>(g->atlas_rect.top()) + y) * static_cast<std::size_t>(a.width()) +
-                                    static_cast<std::size_t>(static_cast<int>(g->atlas_rect.left()) + x)];
+            for (int ry = 0; ry < static_cast<int>(g->size.y); ++ry)
+                for (int rx = 0; rx < static_cast<int>(g->size.x) * per_px; ++rx)
+                    t += a.pixels()[static_cast<std::size_t>(static_cast<int>(g->atlas_rect.top()) + ry) * static_cast<std::size_t>(a.width()) +
+                                    static_cast<std::size_t>(static_cast<int>(g->atlas_rect.left()) + rx)];
             return t / per_px;
         };
         const auto* grey = stack.glyph(0, gid, 17.0f);
@@ -575,10 +575,10 @@ void test_atlas() {
         const auto row = [&](const typo::CachedGlyph* g) {
             std::vector<int> v;
             const auto& a = stack.atlas();
-            const int y = static_cast<int>(g->atlas_rect.top()) + static_cast<int>(g->size.y) / 2;
-            for (int x = 0; x < static_cast<int>(g->size.x) * 3; ++x)
-                v.push_back(a.pixels()[static_cast<std::size_t>(y) * static_cast<std::size_t>(a.width()) +
-                                       static_cast<std::size_t>(static_cast<int>(g->atlas_rect.left()) + x)]);
+            const int ry = static_cast<int>(g->atlas_rect.top()) + static_cast<int>(g->size.y) / 2;
+            for (int rx = 0; rx < static_cast<int>(g->size.x) * 3; ++rx)
+                v.push_back(a.pixels()[static_cast<std::size_t>(ry) * static_cast<std::size_t>(a.width()) +
+                                       static_cast<std::size_t>(static_cast<int>(g->atlas_rect.left()) + rx)]);
             return v;
         };
         const auto rgb_row = row(bar);
@@ -605,10 +605,10 @@ void test_atlas() {
             std::vector<std::uint8_t> v;
             const auto& a = s.atlas();
             const int w = static_cast<int>(g->atlas_rect.width()), h = static_cast<int>(g->atlas_rect.height());
-            for (int y = 0; y < h; ++y)
-                for (int x = 0; x < w; ++x)
-                    v.push_back(a.pixels()[static_cast<std::size_t>(static_cast<int>(g->atlas_rect.top()) + y) * static_cast<std::size_t>(a.width()) +
-                                           static_cast<std::size_t>(static_cast<int>(g->atlas_rect.left()) + x)]);
+            for (int ry = 0; ry < h; ++ry)
+                for (int rx = 0; rx < w; ++rx)
+                    v.push_back(a.pixels()[static_cast<std::size_t>(static_cast<int>(g->atlas_rect.top()) + ry) * static_cast<std::size_t>(a.width()) +
+                                           static_cast<std::size_t>(static_cast<int>(g->atlas_rect.left()) + rx)]);
             return v;
         };
         int bad = 0, n = 0;

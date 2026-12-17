@@ -34,7 +34,6 @@ struct PaneCard {
 template <ControlContext C>
 inline void pane_overview(const C& c, std::string_view id, std::vector<PaneCard> cards, int keyboard = -1,
                           int columns = 3) {
-    const double time = frame_time(c);
     const Theme& t = c.theme;
     std::vector<Node> grid_rows, row;
     for (std::size_t i = 0; i < cards.size(); ++i) {

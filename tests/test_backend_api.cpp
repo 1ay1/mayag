@@ -327,8 +327,9 @@ static int check_inset_shadow_skip() {
                                 if (cov > 0.001f) want.blend(x, y, in.color, cov);
                             }
                         if (got.to_rgba8() != want.to_rgba8()) {
-                            std::printf("  FAIL  inset shadow skip differs: blur %g spread %g r %g off %g,%g rect %g,%g %gx%g\n", blur, spread, r,
-                                        off.x, off.y, rc.origin.x, rc.origin.y, rc.size.x, rc.size.y);
+                            const auto d = [](float v) { return static_cast<double>(v); };
+                            std::printf("  FAIL  inset shadow skip differs: blur %g spread %g r %g off %g,%g rect %g,%g %gx%g\n", d(blur), d(spread), d(r),
+                                        d(off.x), d(off.y), d(rc.origin.x), d(rc.origin.y), d(rc.size.x), d(rc.size.y));
                             ++bad;
                         }
                     }
@@ -353,6 +354,11 @@ struct PlaneSampler final : mayag::backend::CoverageSampler {
     }
     Plane coverage_plane(std::uint32_t) const override { return expose ? Plane{px.data(), w, h} : Plane{}; }
 };
+// 0xRRGGBBAA as a colour.
+mayag::Color<mayag::Srgb> ink_color(std::uint32_t ink) {
+    const auto byte = [ink](int sh) { return static_cast<std::uint8_t>((ink >> sh) & 255u); };
+    return mayag::rgb8(byte(24), byte(16), byte(8), byte(0));
+}
 }  // namespace
 
 static int check_glyph_plane_loop() {
@@ -371,7 +377,7 @@ static int check_glyph_plane_loop() {
             for (const std::uint32_t ink : {0xffffffffu, 0x336699ffu, 0xc08040a0u, 0x00000040u}) {
                 ++cases;
                 DrawList dl;
-                dl.glyph(dst, uv, rgb8(ink >> 24, (ink >> 16) & 255, (ink >> 8) & 255, ink & 255));
+                dl.glyph(dst, uv, ink_color(ink));
                 backend::Framebuffer a{96, 80}, b{96, 80};
                 a.clear(rgba<0x20304fff>);
                 b.clear(rgba<0x20304fff>);
@@ -403,7 +409,7 @@ static int check_lcd_glyph() {
     const Rect dst{3.0f, 2.0f, 8.0f, 4.0f};
     for (const std::uint32_t ink : {0xffffffffu, 0x336699ffu, 0xc08040a0u}) {
         DrawList a, b;
-        const Color<Srgb> col = rgb8(ink >> 24, (ink >> 16) & 255, (ink >> 8) & 255, ink & 255);
+        const Color<Srgb> col = ink_color(ink);
         a.glyph_lcd(dst, Rect{0, 0, 1, 1}, col);
         b.glyph(dst, Rect{0, 0, 1, 1}, col);
         backend::Framebuffer fa{16, 10}, fb{16, 10};
@@ -451,7 +457,7 @@ static int check_linear_glyph() {
             const float c = static_cast<float>(i * 17) / 255.0f;
             const int want = static_cast<int>(std::lround(::mayag::detail::linear_to_srgb(c) * 255.0f));
             if (std::abs(px[static_cast<std::size_t>(i) * 4] - want) > 1) {
-                std::printf("  FAIL  white on black at coverage %.3f: %d, a linear blend gives %d\n", c, px[static_cast<std::size_t>(i) * 4], want);
+                std::printf("  FAIL  white on black at coverage %.3f: %d, a linear blend gives %d\n", static_cast<double>(c), px[static_cast<std::size_t>(i) * 4], want);
                 ++bad;
             }
         }
@@ -468,7 +474,7 @@ static int check_linear_glyph() {
     }
     for (const std::uint32_t ink : {0xffe6c7ffu, 0xcba6f7ffu, 0x808080ffu, 0x40ff40c0u}) {   // plane = virtual
         DrawList dl;
-        dl.glyph(Rect{1.3f, 0.0f, 16.0f, 1.0f}, Rect{0, 0, 1, 1}, rgb8(ink >> 24, (ink >> 16) & 255, (ink >> 8) & 255, ink & 255),
+        dl.glyph(Rect{1.3f, 0.0f, 16.0f, 1.0f}, Rect{0, 0, 1, 1}, ink_color(ink),
                  false, 0.0f, 0.0f, instance_flags::glyph_linear);
         backend::Framebuffer a{20, 1}, b{20, 1};
         a.clear(rgba<0x1b0c18ff>); b.clear(rgba<0x1b0c18ff>);
@@ -480,16 +486,20 @@ static int check_linear_glyph() {
         Instance inst{};
         inst.flags = kernel::FLAG_GLYPH_LINEAR;
         {
-            const float a = static_cast<float>(ink & 255) / 255.0f;
-            const auto ch = [&](int sh) { return ::mayag::detail::srgb_to_linear(static_cast<float>((ink >> sh) & 255) / 255.0f) * a; };
-            inst.color = Vec4{ch(24), ch(16), ch(8), a};
+            const float alpha = static_cast<float>(ink & 255) / 255.0f;
+            const auto ch = [&](int sh) { return ::mayag::detail::srgb_to_linear(static_cast<float>((ink >> sh) & 255) / 255.0f) * alpha; };
+            inst.color = Vec4{ch(24), ch(16), ch(8), alpha};
         }
         const backend::LinearLight lin = backend::linear_light_of(inst);
         const kernel::vec4 kc{inst.color.x, inst.color.y, inst.color.z, inst.color.w};
         for (int i = 0; i <= 64; ++i) {
             const float c = static_cast<float>(i) / 64.0f;
             const float d = std::fabs(lin(c, backend::srgb_lut()) - kernel::linear_light_coverage(c, kc));
-            if (d > 2e-3f) { std::printf("  FAIL  software curve off the kernel's by %.4f (ink %08x, c %.3f)\n", d, ink, c); ++bad; break; }
+            if (d > 2e-3f) {
+                std::printf("  FAIL  software curve off the kernel's by %.4f (ink %08x, c %.3f)\n", static_cast<double>(d), ink, static_cast<double>(c));
+                ++bad;
+                break;
+            }
         }
     }
     std::printf("linear-light glyph: white on black is a linear blend, dark text untouched, CPU curve = kernel: %s\n",

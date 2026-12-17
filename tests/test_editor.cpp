@@ -487,36 +487,36 @@ static void test_change_marks() {
     const auto m = change_marks(big, big2);
     check(m.size() == 1 && m[0].line == 25000 && m[0].kind == K::modified, "a 50k-line file with one edit: one mark");
     {   // the gutter's incremental diff: trims carried across edits agree with a fresh diff
-        std::mt19937 rng(7);
+        std::mt19937 gen(7);
         bool same = true;
         for (int round = 0; round < 60 && same; ++round) {
             std::string text;
             for (int i = 0; i < 40; ++i) text += "line " + std::to_string(i % 7) + "\n";
             EditorState ed;
             ed.set_text(text);
-            const auto base = ed.lines.to_vector();
+            const auto base_text = ed.lines.to_vector();
             ChangeCache cache;
-            cache.base = line_hashes(base);
+            cache.base = line_hashes(base_text);
             cache.update_now(ed.lines, 0, 0);
             std::uint64_t ver = ed.version();
             for (int step = 0; step < 80 && same; ++step) {
-                const int l = static_cast<int>(rng() % static_cast<unsigned>(ed.line_count()));
-                ed.set_cursor({l, static_cast<int>(rng() % static_cast<unsigned>(ed.line_len(l) + 1))});
-                switch (rng() % 7) {
+                const int l = static_cast<int>(gen() % static_cast<unsigned>(ed.line_count()));
+                ed.set_cursor({l, static_cast<int>(gen() % static_cast<unsigned>(ed.line_len(l) + 1))});
+                switch (gen() % 7) {
                     case 0: ed.newline(); break;
                     case 1: ed.backspace(); break;
                     case 2: ed.delete_forward(); break;
                     case 3: ed.delete_lines(); break;
                     case 4: ed.duplicate_lines(); break;
                     case 5: ed.undo(); break;
-                    default: ed.insert_text(rng() % 2 ? "x" : "ine "); break;
+                    default: ed.insert_text(gen() % 2 ? "x" : "ine "); break;
                 }
-                if (rng() % 3 == 0) continue;   // several edits between two frames
+                if (gen() % 3 == 0) continue;   // several edits between two frames
                 const auto [head, tail] = ed.lines_untouched_since(ver);
                 cache.update_now(ed.lines, head, tail);
                 const auto inc = change_marks_hashed(cache.base, cache.now);
                 ver = ed.version();
-                const auto full = change_marks(base, ed.lines);
+                const auto full = change_marks(base_text, ed.lines);
                 same = inc.size() == full.size()
                     && std::equal(inc.begin(), inc.end(), full.begin(), [](const GitMark& p, const GitMark& q) { return p.line == q.line && p.kind == q.kind; });
             }

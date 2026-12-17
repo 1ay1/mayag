@@ -747,7 +747,8 @@ void test_text_run_replay() {
     bool all = true;
     for (int f = 0; f < 4; ++f) {
         stack->begin_frame(2 + static_cast<std::uint64_t>(f));
-        const Rect at{10.25f + 13.0f * f, 5.5f - 3.0f * f, 180, 22};
+        const float ff = static_cast<float>(f);
+        const Rect at{10.25f + 13.0f * ff, 5.5f - 3.0f * ff, 180, 22};
         typo::StackGlyphRenderer fresh{*stack};
         all = all && same(quads(warm, "Replay me, ok", at, st), quads(fresh, "Replay me, ok", at, st));
     }

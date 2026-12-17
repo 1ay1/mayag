@@ -546,13 +546,13 @@ template <ControlContext C>
         // graphemes: a byte cut split UTF-8 and ZWJ sequences into \uFFFD.
         if (title.size() > 28) {
             std::size_t at = 0;
-            int cells = 0;
+            int used = 0;
             bool cut = false;
             while (at < title.size()) {
                 const std::size_t nx = typo::seg::next_grapheme(title, at);
                 const int w = typo::seg::grid_cells(std::string_view{title}.substr(at, nx - at));
-                if (cells + w > 27) { cut = nx < title.size() || cells + w > 28; break; }
-                cells += w;
+                if (used + w > 27) { cut = nx < title.size() || used + w > 28; break; }
+                used += w;
                 at = nx;
             }
             if (cut) title = title.substr(0, at) + "\u2026";

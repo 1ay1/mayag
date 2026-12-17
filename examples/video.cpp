@@ -1045,7 +1045,7 @@ int main(int argc, char** argv) {
             // midpoint, and comparing against that made the assertion vacuous.
             rt.send(Video::Msg{Video::SeekTo{0.0}});
             pump([&] { return !rt.model().seeking; }, 15000);
-            const double before = rt.model().time;
+            const double time_before = rt.model().time;
 
             // Click the widget for real, through hit testing, rather than
             // sending Scrub directly.
@@ -1068,7 +1068,7 @@ int main(int argc, char** argv) {
                "clicking the middle of the track seeks there (" +
                    std::to_string(rt.model().time) + " vs " +
                    std::to_string(want) + ")");
-            ok(rt.model().time != before, "and it actually moved");
+            ok(rt.model().time != time_before, "and it actually moved");
 
             // A click must cost ONE decode, not two.
             //
@@ -1115,8 +1115,8 @@ int main(int argc, char** argv) {
                 constexpr int kClicks = 6;
                 for (int i = 0; i < kClicks; ++i) {
                     const double frac = 0.15 + 0.09 * i;
-                    const double want = rt.model().duration * frac;
-                    rt.send(Video::Msg{Video::SeekTo{want, false}});
+                    const double seek_to = rt.model().duration * frac;
+                    rt.send(Video::Msg{Video::SeekTo{seek_to, false}});
                     // Let the seek land and playback carry on a little.
                     const auto until = std::chrono::steady_clock::now() +
                                        std::chrono::milliseconds(1200);
@@ -1127,7 +1127,7 @@ int main(int argc, char** argv) {
                     // Playing, so at or just after the target -- never back
                     // at the position it was playing from before.
                     const double got = rt.model().time;
-                    if (got >= want - 1.0 && got < want + 15.0) ++landed;
+                    if (got >= seek_to - 1.0 && got < seek_to + 15.0) ++landed;
                 }
                 ok(landed == kClicks,
                    "every seek lands while playing, no repeat clicks needed (" +
@@ -1147,14 +1147,14 @@ int main(int argc, char** argv) {
                 const auto pic = rt.node_rect("picture");
                 ok(pic.has_value(), "the picture is in the laid-out tree");
 
-                const int before = rt.window().fullscreen_calls();
+                const int fs_before = rt.window().fullscreen_calls();
                 const Vec2 c = pic->center();
                 rt.window().push(MouseMove{c, {}, {}});
                 rt.window().push(MouseDown{c, MouseButton::left, {}, 2});
                 rt.window().push(MouseUp{c, MouseButton::left, {}});
                 rt.tick();
 
-                ok(rt.window().fullscreen_calls() == before + 1,
+                ok(rt.window().fullscreen_calls() == fs_before + 1,
                    "a double-click reaches the window as a fullscreen request");
                 ok(rt.window().fullscreen(), "and it asks to go fullscreen");
 
@@ -1264,8 +1264,8 @@ int main(int argc, char** argv) {
             rt.send(Video::Msg{Video::Play{}});
             pump([&] { return rt.model().frames > 0; }, 5000);
 
-            const double target = rt.model().duration * 0.6;
-            rt.send(Video::Msg{Video::SeekTo{target}});
+            const double resume_at = rt.model().duration * 0.6;
+            rt.send(Video::Msg{Video::SeekTo{resume_at}});
             pump([&] { return !rt.model().seeking; }, 15000);
 
             ok(rt.model().playing,

@@ -1193,12 +1193,12 @@ template <ControlContext C, class On, class OnResize = std::nullptr_t>
         {   // tree | list: how the folder is shown (v), right here in the panel
             std::vector<Node> seg;
             for (int k = 0; k < 2; ++k) {
-                const bool is_tree = k == 0, on = p.tree == is_tree;
+                const bool is_tree = k == 0, picked = p.tree == is_tree;
                 const auto lid = part_id(base + ".layout", static_cast<std::size_t>(k));
                 const bool hov = c.hovered(lid);
-                seg.push_back((h(node(icon_node(is_tree ? Icon::list_tree : Icon::menu, 12.0f, on ? t.accent : hov ? ink : muted)))
+                seg.push_back((h(node(icon_node(is_tree ? Icon::list_tree : Icon::menu, 12.0f, picked ? t.accent : hov ? ink : muted)))
                                | size(24.0f, 20.0f) | center | radius(t.rounded(4.0f))
-                               | bg(on ? mix(paper, t.accent, 0.16f) : hov ? mix(paper, ink, 0.08f) : paper.fade(0.0f))
+                               | bg(picked ? mix(paper, t.accent, 0.16f) : hov ? mix(paper, ink, 0.08f) : paper.fade(0.0f))
                                | pointer_cursor
                                | tooltip(is_tree ? "Tree: folders open in place, cd reveals the shell's (v)"
                                                  : "List: one folder at a time, moving with the shell's cd (v)")

@@ -466,8 +466,8 @@ template <ControlContext C>
                     const char32_t ic = term_single_cp(ctext);
                     const bool emoji_seq = ic == 0 && [&] {
                         std::size_t at = 0;
-                        const char32_t c0 = typo::seg::detail::decode_at(ctext, at);
-                        return typo::ucd::is_extended_pictographic(c0) || ctext.find("\xE2\x83\xA3") != std::string_view::npos;   // U+20E3
+                        const char32_t first = typo::seg::detail::decode_at(ctext, at);
+                        return typo::ucd::is_extended_pictographic(first) || ctext.find("\xE2\x83\xA3") != std::string_view::npos;   // U+20E3
                     }();
                     if ((emoji_seq || (ic != 0 && (term_icon(ic) || term_symbol(ic)))) && got == want) {
                         TextStyle st;
