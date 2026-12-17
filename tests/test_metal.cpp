@@ -483,6 +483,43 @@ int main() {
         check(mean_err < 3.0, "mean per-pixel error is under 3/255");
     }
 
+    // The window keeps last frame's pixels and re-shades only the tiles
+    // whose inputs changed (MetalDevice::submit's damage path). Its frames
+    // must be EXACTLY a full draw's: a stale tile is a bug no tolerance
+    // hides. A sequence that moves, recolours, adds and removes things,
+    // under a translucent clear, each frame drawn over the last.
+    section("the damage path draws exactly what a full draw does");
+    {
+        backend::MetalDevice kept;
+        check(kept.init_offscreen(), "a second device for the kept canvas");
+        const auto frame = [&](int k) {
+            DrawList dl = build_scene(w, h);
+            dl.fill_rect(Rect{static_cast<float>(20 + 37 * k), 150, 30, 30}, rgb<0xF59E0B>, Corners{6, 6, 6, 6});   // moves
+            if (k % 2 == 1) dl.circle(Vec2{350, 250}, 20.0f, rgb<0xA855F7>);                                       // comes and goes
+            dl.fill_rect(Rect{0, 0, w, 40}, Color<Srgb>{1.0f, 1.0f, 1.0f, 0.05f});                                 // a wash that stays
+            dl.fill_rect(Rect{60, 200, 50, 20}, Color<Srgb>{0.9f, 0.9f, 1.0f, 0.1f * static_cast<float>(k % 3)});   // one that changes
+            return dl;
+        };
+        bool exact = true, partial = false, none_after_same = false;
+        const Color<Srgb> clear{0.06f, 0.08f, 0.1f, 0.7f};
+        for (int k = 0; k < 6; ++k) {
+            const DrawList dl = frame(k);
+            Rect drawn{};
+            const auto d = kept.render_offscreen_damaged(dl, clear, w, h, &drawn);
+            const auto f = gpu.render_offscreen(dl, clear, w, h);
+            exact = exact && d == f && !d.empty();
+            partial = partial || (k > 0 && !drawn.empty() && drawn.size.x * drawn.size.y < static_cast<float>(w * h));
+        }
+        {   // the same frame again: nothing to draw, and still the same pixels
+            Rect drawn{};
+            const auto d = kept.render_offscreen_damaged(frame(5), clear, w, h, &drawn);
+            none_after_same = drawn.empty() && d == gpu.render_offscreen(frame(5), clear, w, h);
+        }
+        check(exact, "six frames, each drawn over the last: every pixel equals a full draw");
+        check(partial, "...and they re-shaded only part of the frame");
+        check(none_after_same, "...and a frame identical to the last re-shades nothing");
+    }
+
     std::printf("\n%s  %d checks, %d failures\n",
                 failures == 0 ? "PASS" : "FAIL", checks, failures);
     return failures == 0 ? 0 : 1;

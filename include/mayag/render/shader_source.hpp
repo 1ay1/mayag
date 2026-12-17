@@ -189,6 +189,15 @@ inline float3 mg_oklab_to_linear(float3 lab) {
 inline float4 mg_mix_oklch(float4 a, float4 b, float t) {
     float3 ca = a.a > 1e-6 ? a.rgb / a.a : float3(0.0);
     float3 cb = b.a > 1e-6 ? b.rgb / b.a : float3(0.0);
+    // kernel::mix_oklch's two exact shortcuts: a fade (one colour, two
+    // alphas), and two greys (lightness only: a grey's L is its cube root)
+    float alpha_t = mix(a.a, b.a, t);
+    if (a.a > 1e-6 && b.a > 1e-6 && abs(ca.x - cb.x) + abs(ca.y - cb.y) + abs(ca.z - cb.z) < 1e-5)
+        return float4(ca * alpha_t, alpha_t);
+    if (abs(ca.x - ca.y) + abs(ca.y - ca.z) < 1e-5 && abs(cb.x - cb.y) + abs(cb.y - cb.z) < 1e-5) {
+        float lg = mix(pow(max(ca.y, 0.0), 1.0/3.0), pow(max(cb.y, 0.0), 1.0/3.0), t);
+        return float4(float3(lg * lg * lg * alpha_t), alpha_t);
+    }
     float3 la = mg_linear_to_oklab(ca);
     float3 lb = mg_linear_to_oklab(cb);
 

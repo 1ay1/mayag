@@ -152,6 +152,7 @@ class RunLoop {
         observe_window();
         make_display_link();
         make_photon_probe();
+        make_pointer_probe();
     }
 
     RunLoop(const RunLoop&)            = delete;
@@ -170,6 +171,7 @@ class RunLoop {
             msg<void>(target_, sel("release"));
         }
         if (probe_ != nullptr) { CFRunLoopTimerInvalidate(probe_); CFRelease(probe_); }
+        if (pointer_probe_ != nullptr) { CFRunLoopTimerInvalidate(pointer_probe_); CFRelease(pointer_probe_); }
         if (fallback_ != nullptr) { CFRunLoopTimerInvalidate(fallback_); CFRelease(fallback_); }
         if (sig_src_ != nullptr) { CFRunLoopSourceInvalidate(sig_src_); CFRelease(sig_src_); }
         if (sig_fd_ != nullptr) { CFFileDescriptorInvalidate(sig_fd_); CFRelease(sig_fd_); }
@@ -401,6 +403,50 @@ class RunLoop {
         if (ev != nullptr) msg<void>(win_.ns_app(), sel("postEvent:atStart:"), ev, static_cast<BOOL>(NO));
     }
 
+    // MAYAG_POINTER_PROBE=N[,seconds[,ms]]: post N real mouse moves, one every
+    // 8 ms by default (a 125 Hz mouse), sweeping back and forth along
+    // MAYAG_POINTER_PATH=x0,y0,x1,y1 (window points from the top-left; a
+    // negative coordinate counts from the right / bottom edge) -- hovers
+    // measured on real presents, with MAYAG_FRAMESTATS / MAYAG_PHOTON. The
+    // window takes them as over itself whatever the real pointer does.
+    void make_pointer_probe() {
+        const char* e = std::getenv("MAYAG_POINTER_PROBE");
+        if (e == nullptr || std::atoi(e) <= 0) return;
+        pointer_left_ = std::atoi(e);
+        double delay = 1.0, every_ms = 8.0;   // N,seconds,ms: when the first move comes, and how often
+        if (const char* comma = std::strchr(e, ','); comma != nullptr) {
+            delay = std::max(0.05, std::atof(comma + 1));
+            if (const char* c2 = std::strchr(comma + 1, ','); c2 != nullptr) every_ms = std::max(1.0, std::atof(c2 + 1));
+        }
+        if (const char* p = std::getenv("MAYAG_POINTER_PATH"))
+            (void)std::sscanf(p, "%lf,%lf,%lf,%lf", &pointer_path_[0], &pointer_path_[1], &pointer_path_[2], &pointer_path_[3]);
+        win_.set_pointer_probe(true);
+        CFRunLoopTimerContext tc{};
+        tc.info = this;
+        pointer_probe_ = CFRunLoopTimerCreate(nullptr, CFAbsoluteTimeGetCurrent() + delay, every_ms / 1000.0, 0, 0,
+            [](CFRunLoopTimerRef, void* self) { static_cast<RunLoop*>(self)->pointer_probe(); }, &tc);
+        CFRunLoopAddTimer(rl_, pointer_probe_, kCFRunLoopCommonModes);
+    }
+    void pointer_probe() {
+        using namespace objc;
+        if (pointer_left_ <= 0) { CFRunLoopTimerInvalidate(pointer_probe_); return; }
+        const int k = pointer_left_--;
+        const double t = std::fabs(static_cast<double>(k % 120) / 60.0 - 1.0);   // 0..1..0 over 120 moves
+        const Vec2 sz = win_.size();
+        const auto at = [&](double v, double extent) { return v < 0.0 ? extent + v : v; };
+        const double x = at(pointer_path_[0], sz.x) + (at(pointer_path_[2], sz.x) - at(pointer_path_[0], sz.x)) * t;
+        const double y = at(pointer_path_[1], sz.y) + (at(pointer_path_[3], sz.y) - at(pointer_path_[1], sz.y)) * t;
+        const double now = static_cast<double>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) * 1e-9;
+        const long wnum = msg<long>(win_.ns_window(), sel("windowNumber"));
+        using Make = id (*)(id, SEL, unsigned long, CGPoint, unsigned long, double, long, id, long, long, float);
+        id ev = reinterpret_cast<Make>(objc_msgSend)(
+            reinterpret_cast<id>(objc_getClass("NSEvent")),
+            sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+            5ul /* mouseMoved */, CGPoint{x, static_cast<double>(sz.y) - y}, 0ul, now, wnum,
+            static_cast<id>(nullptr), 0l, 0l, 0.0f);
+        if (ev != nullptr) msg<void>(win_.ns_app(), sel("postEvent:atStart:"), ev, static_cast<BOOL>(NO));
+    }
+
     MacWindow&               win_;
     CFRunLoopRef             rl_ = nullptr;
     CFRunLoopSourceRef       wake_ = nullptr;
@@ -408,6 +454,9 @@ class RunLoop {
     CFRunLoopTimerRef        fallback_ = nullptr;
     CFRunLoopTimerRef        probe_ = nullptr;     ///< MAYAG_PHOTON_PROBE
     int                      probe_left_ = 0;
+    CFRunLoopTimerRef        pointer_probe_ = nullptr;   ///< MAYAG_POINTER_PROBE
+    int                      pointer_left_ = 0;
+    double                   pointer_path_[4] = {-6.0, 40.0, -6.0, -40.0};   ///< default: down the right edge (a scrollbar)
     CFFileDescriptorRef      sig_fd_ = nullptr;
     CFRunLoopSourceRef       sig_src_ = nullptr;
     id                       target_ = nullptr;

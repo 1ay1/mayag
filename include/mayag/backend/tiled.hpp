@@ -449,6 +449,92 @@ class Tiled {
         });
     }
 
+    /// render()'s damage keys without the shading: one per tile of a w x h
+    /// frame, a hash of everything that decides the tile's pixels -- the
+    /// clear, `version` (what the glyph atlases hold), the instances from
+    /// the occluder on, each one's scissor, blend and texture, and
+    /// `texture_version(id)` for that texture's contents. Equal keys, equal
+    /// pixels, on every backend: they all run the one kernel. So a GPU that
+    /// keeps last frame's pixels re-shades only the tiles whose key moved.
+    /// All 0 (vouch for nothing) for a frame with a backdrop, which reads
+    /// pixels across tiles. `texture_version` is called from the pool's
+    /// threads: it must only read.
+    template <class TexVersion>
+    static void damage_keys(const DrawList& dl, int w, int h, Color<Srgb> clear, std::uint64_t version,
+                            const TexVersion& texture_version, std::vector<std::uint64_t>& keys,
+                            ThreadPool* pool = &shared_pool()) {
+        const int tiles_x = (w + tile_size - 1) / tile_size;
+        const int tiles_y = (h + tile_size - 1) / tile_size;
+        const int n_tiles = num::max(tiles_x * tiles_y, 0);
+        keys.assign(static_cast<std::size_t>(n_tiles), 0);
+        if (n_tiles == 0) return;
+        const Rect screen{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
+        const auto scissor_of = [&](const Rect& clip) { return clip.intersect(screen).pixel_snap_out().intersect(screen); };
+
+        std::vector<std::vector<std::uint32_t>> bins(static_cast<std::size_t>(n_tiles));
+        std::vector<std::uint32_t> owner(dl.instances().size(), 0);
+        for (std::uint32_t b = 0; b < dl.batches().size(); ++b) {
+            const Batch& batch = dl.batches()[b];
+            const Rect scissor = scissor_of(batch.clip);
+            for (std::uint32_t k = 0; k < batch.count; ++k) {
+                const std::uint32_t gi = batch.first + k;
+                if (gi >= dl.instances().size()) break;
+                owner[gi] = b;
+                const Instance& inst = dl.instances()[gi];
+                if (static_cast<ShapeKind>(inst.kind) == ShapeKind::backdrop) { keys.assign(keys.size(), 0); return; }
+                if (scissor.empty()) continue;
+                const Rect bounds = instance_bounds(inst).intersect(scissor);
+                if (bounds.empty()) continue;
+                const int x0 = num::max(static_cast<int>(bounds.left()) / tile_size, 0);
+                const int y0 = num::max(static_cast<int>(bounds.top()) / tile_size, 0);
+                const int x1 = num::min(static_cast<int>(bounds.right()) / tile_size, tiles_x - 1);
+                const int y1 = num::min(static_cast<int>(bounds.bottom()) / tile_size, tiles_y - 1);
+                for (int ty = y0; ty <= y1; ++ty)
+                    for (int tx = x0; tx <= x1; ++tx) bins[static_cast<std::size_t>(ty) * tiles_x + tx].push_back(gi);
+            }
+        }
+        std::uint64_t frame_seed = 0x9E3779B97F4A7C15ull;
+        {
+            const auto l = clear.to<Linear>();
+            const float cc[4] = {l.c0, l.c1, l.c2, l.a};
+            tile_hash::bytes(frame_seed, cc, sizeof cc);
+            frame_seed = tile_hash::mix(frame_seed, version);
+        }
+        const auto key_tile = [&](std::size_t index) {
+            const int tx = static_cast<int>(index) % tiles_x, ty = static_cast<int>(index) / tiles_x;
+            const Rect tile{static_cast<float>(tx * tile_size), static_cast<float>(ty * tile_size),
+                            static_cast<float>(num::min(tile_size, w - tx * tile_size)),
+                            static_cast<float>(num::min(tile_size, h - ty * tile_size))};
+            const auto& list = bins[index];
+            std::size_t start = 0;   // what an opaque fill covers whole can't show: as render()
+            for (std::size_t k = list.size(); k-- > 0;)
+                if (covers_opaque(dl.instances()[list[k]], tile, dl.batches()[owner[list[k]]])) { start = k; break; }
+            std::uint64_t key = tile_hash::mix(frame_seed, static_cast<std::uint64_t>(tx) << 48 | static_cast<std::uint64_t>(ty) << 32 |
+                                                           static_cast<std::uint64_t>(tile.size.x) << 16 | static_cast<std::uint64_t>(tile.size.y));
+            for (std::size_t k = start; k < list.size(); ++k) {
+                const std::uint32_t gi = list[k];
+                const Batch& batch = dl.batches()[owner[gi]];
+                const Rect scissor = scissor_of(batch.clip).intersect(tile);
+                if (scissor.empty()) continue;
+                const Instance& inst = dl.instances()[gi];
+                if (empty_over(inst, scissor, batch)) continue;
+                if (flat_over(inst, scissor, batch)) {
+                    const float c[5] = {inst.color.x, inst.color.y, inst.color.z, inst.color.w, -1.0f};
+                    tile_hash::bytes(key, c, sizeof c);
+                } else {
+                    tile_hash::bytes(key, &inst, sizeof(Instance));
+                }
+                const float sc[4] = {scissor.origin.x, scissor.origin.y, scissor.size.x, scissor.size.y};
+                tile_hash::bytes(key, sc, sizeof sc);
+                key = tile_hash::mix(key, (static_cast<std::uint64_t>(batch.texture) << 8) | static_cast<std::uint64_t>(batch.blend));
+                if (batch.texture != 0) key = tile_hash::mix(key, static_cast<std::uint64_t>(texture_version(batch.texture)));
+            }
+            keys[index] = key | 1;   // never 0 (0 = unknown)
+        };
+        if (pool != nullptr && n_tiles > 1) pool->parallel_for(static_cast<std::size_t>(n_tiles), key_tile);
+        else for (int i = 0; i < n_tiles; ++i) key_tile(static_cast<std::size_t>(i));
+    }
+
   private:
     [[nodiscard]] static Rect clamp_scissor(const Rect& clip, const Framebuffer& fb) {
         const Rect screen{0.0f, 0.0f, static_cast<float>(fb.width()),

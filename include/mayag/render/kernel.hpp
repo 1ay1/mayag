@@ -282,6 +282,22 @@ inline constexpr u32 FLAG_GLYPH_LCD = 512u;
     const vec4 ca = a.w > 1e-6f ? vec4{a.x / aa, a.y / aa, a.z / aa, 0.0f} : vec4{0, 0, 0, 0};
     const vec4 cb = b.w > 1e-6f ? vec4{b.x / ab, b.y / ab, b.z / ab, 0.0f} : vec4{0, 0, 0, 0};
 
+    // Two cases with the same answer for a fraction of the work -- the full
+    // path below is six cube roots, two atan2, a sin and a cos PER PIXEL,
+    // and a full-window glossy fade (white to transparent, twice) cost the
+    // GPU 3x the rest of a terminal frame (1.0 -> 4.7 ms at 1920x1200).
+    //  * one colour at two alphas: nothing to interpolate but alpha;
+    //  * two greys (a transparent end reads as black here): no chroma and no
+    //    hue, and a grey's Oklab lightness is its cube root, back by a cube.
+    const f32 alpha_t = mg::mix(a.w, b.w, t);
+    if (a.w > 1e-6f && b.w > 1e-6f && mg::abs(ca.x - cb.x) + mg::abs(ca.y - cb.y) + mg::abs(ca.z - cb.z) < 1e-5f) {
+        return vec4{ca.x * alpha_t, ca.y * alpha_t, ca.z * alpha_t, alpha_t};
+    }
+    if (mg::abs(ca.x - ca.y) + mg::abs(ca.y - ca.z) < 1e-5f && mg::abs(cb.x - cb.y) + mg::abs(cb.y - cb.z) < 1e-5f) {
+        const f32 lg = mg::mix(mg::pow(mg::max(ca.y, 0.0f), 1.0f / 3.0f), mg::pow(mg::max(cb.y, 0.0f), 1.0f / 3.0f), t);
+        const f32 grey = lg * lg * lg * alpha_t;
+        return vec4{grey, grey, grey, alpha_t};
+    }
     const vec4 la = linear_to_oklab(ca);
     const vec4 lb = linear_to_oklab(cb);
 

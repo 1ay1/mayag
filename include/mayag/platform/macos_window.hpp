@@ -580,7 +580,9 @@ class MacWindow {
                 ++frames_skipped_;
                 return;
             }
-            gpu_.submit(dl, clear, next_tag());
+            // false: the list changed but no pixel did (the damage keys) --
+            // nothing presented, the same as an identical list
+            if (!gpu_.submit(dl, clear, next_tag())) ++frames_skipped_;
             last_list_.assign_from(dl); last_clear_ = clear; last_had_frame_ = true;
             return;
         }
@@ -619,6 +621,17 @@ class MacWindow {
     [[nodiscard]] bool replaces_queued_frames() const noexcept {
 #if MAYAG_GPU_METAL
         return gpu_enabled_ && gpu_.replaces_queued();
+#else
+        return false;
+#endif
+    }
+    /// A frame drawn now would wait behind the last one, still on the GPU
+    /// (MetalDevice::busy): the host holds it (pacing rule 5) rather than
+    /// stack frames up behind a slow GPU. MAYAG_GPU_BACKPRESSURE=0 turns it off.
+    [[nodiscard]] bool frame_queue_full() const noexcept {
+#if MAYAG_GPU_METAL
+        static const bool off = [] { const char* e = std::getenv("MAYAG_GPU_BACKPRESSURE"); return e != nullptr && *e == '0'; }();
+        return !off && gpu_enabled_ && gpu_.busy();
 #else
         return false;
 #endif
@@ -778,14 +791,25 @@ class MacWindow {
         id c = cursor_ != nullptr ? cursor_ : msg_cls<id>(objc_getClass("NSCursor"), sel("arrowCursor"));
         if (c != nullptr) msg<void>(c, sel("set"));
     }
-    /// Whether this window is the topmost one under the pointer.
+    /// Whether this window is the topmost one under the pointer. A
+    /// WindowServer round trip (~70 us measured on an M-series Mac), and a
+    /// mouse move asked it twice (the move, then the cursor): the answer is
+    /// kept for 12 ms, under a frame -- a pointer that slides onto a window
+    /// in front is noticed by the next frame, not the next event.
     [[nodiscard]] bool under_pointer() const {
         using namespace objc;
         if (window_ == nullptr) return false;
+        if (pointer_probe_) return true;   // MAYAG_POINTER_PROBE's moves are over us, wherever the real pointer is
+        const double now = host_now();
+        if (now - under_at_ < 0.012) return under_;
         const CGPoint at = msg_cls<CGPoint>(objc_getClass("NSEvent"), sel("mouseLocation"));
         const long top = msg_cls<long>(objc_getClass("NSWindow"), sel("windowNumberAtPoint:belowWindowWithWindowNumber:"), at, 0l);
-        return top == msg<long>(window_, sel("windowNumber"));
+        under_ = top == msg<long>(window_, sel("windowNumber"));
+        under_at_ = now;
+        return under_;
     }
+    /// The pointer probe (macos_loop.hpp) drives this window's hover.
+    void set_pointer_probe(bool on) noexcept { pointer_probe_ = on; }
 
     // ── images (image(id) nodes) ────────────────────────────────────────────────
 
@@ -1457,6 +1481,9 @@ class MacWindow {
     id    surface_layer_ = nullptr;  ///< the layer those were applied to (the GPU swaps it)
     CGPoint press_at_{};             ///< the last left press, in window points (begin_move)
     double  press_time_ = 0.0;       ///< ... and its timestamp
+    mutable bool   under_ = false;   ///< under_pointer()'s last answer ...
+    mutable double under_at_ = -1.0; ///< ... and when (host_now)
+    bool    pointer_probe_ = false;  ///< MAYAG_POINTER_PROBE runs
     int   shadow_stale_ = 0;         ///< presents left that re-derive the shadow from the new shape
     bool  right_from_ctrl_ = false;      ///< this left press was reported as right (ctrl-click)
     bool  ctrl_click_is_right_ = false;  ///< off: a terminal's apps see ctrl+click as itself
@@ -1905,7 +1932,7 @@ class MacWindow {
 // What MacWindow can do, stated: checked both ways against what its methods
 // give it (platform/concepts.hpp) -- losing one or gaining one unstated
 // fails the build, naming the capability.
-static_assert(check_capabilities<MacWindow, caps<cap::replaces_queued_frames, cap::counts_skipped_frames, cap::latches_late,
+static_assert(check_capabilities<MacWindow, caps<cap::replaces_queued_frames, cap::reports_queue_full, cap::counts_skipped_frames, cap::latches_late,
                                                         cap::counts_latch_misses, cap::reports_display_timing, cap::fullscreens,
                                                         cap::manages_itself, cap::shapes_backdrop, cap::uploads_images, cap::patches_images,
                                                         cap::moves_image_rows, cap::shares_event_queue, cap::takes_text_input,

@@ -32,6 +32,8 @@
 #include "../render/shader_source.hpp"
 #include "backend.hpp"
 #include "gpu_policy.hpp"
+#include "tiled.hpp"   // Tiled::damage_keys, tile_size
+#include "../core/diag.hpp"
 
 #include <objc/message.h>
 #include <objc/objc.h>
@@ -52,6 +54,7 @@ extern "C" void  objc_autoreleasePoolPop(void*);
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -119,6 +122,11 @@ inline constexpr std::uint64_t storage_mode_shared = 0;
 /// MTLLoadActionClear / MTLStoreActionStore.
 inline constexpr std::uint64_t load_action_clear = 2;
 inline constexpr std::uint64_t store_action_store = 1;
+/// MTLLoadActionDontCare / MTLLoadActionLoad (the damage path's kept canvas).
+inline constexpr std::uint64_t load_action_dont_care = 0;
+inline constexpr std::uint64_t load_action_load = 1;
+/// MTLTextureUsageRenderTarget / MTLTextureUsageShaderRead.
+inline constexpr std::uint64_t usage_render_target = 4, usage_shader_read = 1;
 
 /// MTLPrimitiveTypeTriangleStrip.
 ///
@@ -294,7 +302,9 @@ class MetalDevice {
 
         msg<void>(layer_, sel("setDevice:"), device_);
         msg<void>(layer_, sel("setPixelFormat:"), pixel_format_bgra8_srgb);
-        msg<void>(layer_, sel("setFramebufferOnly:"), static_cast<BOOL>(YES));
+        // framebufferOnly: the drawable is only ever rendered to -- unless
+        // the damage path copies its kept canvas into it
+        msg<void>(layer_, sel("setFramebufferOnly:"), static_cast<BOOL>(damage_on() ? NO : YES));
         msg<void>(layer_, sel("setContentsScale:"), static_cast<double>(dpi_scale));
 
         // `presentsWithTransaction = NO` lets the drawable be presented
@@ -372,33 +382,169 @@ class MetalDevice {
     /// layer shows the newest drawable at the next refresh), so drawing again
     /// never delays the screen. MAYAG_PRESENT=fifo turns this off.
     [[nodiscard]] bool replaces_queued() const noexcept { return valid_ && !fifo_; }
+    /// The last frame submitted is still on the GPU. A frame encoded now
+    /// would queue behind it -- and with input arriving faster than the GPU
+    /// drains (a 125 Hz mouse over a translucent, glossy window: 10-20 ms of
+    /// GPU a frame), the queue filled to every drawable, nextDrawable blocked
+    /// the main thread, and each hover reached the screen 50-100 ms late.
+    /// The window reports this as a full queue, so the host holds the draw
+    /// and the next one carries the freshest input instead.
+    [[nodiscard]] bool busy() const noexcept {
+        const id c = ring_[slot_].last_cmd;
+        return c != nullptr && mtl::msg<std::uint64_t>(c, mtl::sel("status")) < 4;   // < MTLCommandBufferStatusCompleted
+    }
 
     /// Render one frame: one draw call per batch, each with its own scissor.
+    /// Returns false when nothing on screen would change (no tile's inputs
+    /// moved): nothing was drawn or presented.
     ///
     /// The earlier version issued a single draw for the whole list and never
     /// set a scissor rect. That is wrong in a way nothing catches: a scroll
     /// viewport's clip lives in `Batch::clip`, so ignoring it lets list rows
     /// paint straight over the header and off the window. A typical frame is
     /// still 1-3 batches, so honouring the clip costs a draw call, not a pass.
-    void submit(const DrawList& list, Color<Srgb> clear, FrameTag tag = {}) {
+    ///
+    /// Damage. The frame is drawn into a canvas the device keeps, and only
+    /// where it changed: the tiles whose inputs moved (Tiled::damage_keys,
+    /// the software path's own test) are cleared and re-shaded, the rest
+    /// keep last frame's pixels, and the canvas is copied to the drawable.
+    /// A GPU pays for pixels shaded, and a terminal frame is a handful of
+    /// window-sized layers under the text: hovering a scrollbar, blinking a
+    /// cursor or a spinner re-shaded all of them, 1920x1200 every time (on
+    /// an M1 at the clocks a light load runs it, 3-8 ms of GPU a frame).
+    /// Bit-identical to drawing it all: every pixel is the same function of
+    /// the same inputs. MAYAG_GPU_DAMAGE=0 draws every pixel every frame.
+    [[nodiscard]] bool submit(const DrawList& list, Color<Srgb> clear, FrameTag tag = {}) {
         using namespace mtl;
         AutoreleasePool pool;
-        if (!valid_ || list.empty()) { present_empty(clear, tag); return; }
+        if (!valid_ || list.empty()) { canvas_ok_ = false; present_empty(clear, tag); return true; }
 
+        const double t0 = gpu_timing() ? host_seconds() : 0.0;
+        const int pw = static_cast<int>(std::lround(viewport_.x * dpi_)), ph = static_cast<int>(std::lround(viewport_.y * dpi_));
+        Rect region{0.0f, 0.0f, static_cast<float>(pw), static_cast<float>(ph)};
+        if (damage_on()) {
+            const auto r = damage_region(list, clear, pw, ph);
+            if (!r) return false;   // every tile as it is on screen
+            region = *r;
+        }
         id drawable = msg<id>(layer_, sel("nextDrawable"));
-        if (drawable == nullptr) return;   // display disconnected mid-frame
+        if (drawable == nullptr) return false;   // display disconnected mid-frame
+        const double t1 = gpu_timing() ? host_seconds() : 0.0;
         track(drawable, tag);
 
         id texture = msg<id>(drawable, sel("texture"));
-        encode_pass(texture, list, clear, viewport_.x * dpi_, viewport_.y * dpi_,
-                    drawable, /*wait=*/false);
+        if (damage_on() && ensure_canvas(static_cast<int>(msg<std::uint64_t>(texture, sel("width"))),
+                                         static_cast<int>(msg<std::uint64_t>(texture, sel("height"))))) {
+            if (!canvas_ok_) region = Rect{0.0f, 0.0f, static_cast<float>(pw), static_cast<float>(ph)};
+            encode_pass(canvas_, list, clear, viewport_.x * dpi_, viewport_.y * dpi_, drawable, /*wait=*/false, &region, texture);
+            keys_.swap(next_keys_);
+            canvas_ok_ = true;
+            damage_px_ += static_cast<double>(region.size.x) * region.size.y;
+        } else {
+            encode_pass(texture, list, clear, viewport_.x * dpi_, viewport_.y * dpi_, drawable, /*wait=*/false);
+            canvas_ok_ = false;
+            damage_px_ += static_cast<double>(pw) * ph;
+        }
+        if (gpu_timing()) {
+            const double t2 = host_seconds();
+            timing_.drawable += t1 - t0; timing_.encode += t2 - t1; ++timing_.frames;
+            if (t2 - timing_.since > 1.0) {
+                const double n = std::max(1, timing_.frames), g = std::max(1, timing_.gpu_n);
+                ::mayag::diag::say("metal: %d frames  damage+nextDrawable %.2f  encode %.2f (ring wait %.2f)  gpu %.2f ms  shaded %.0f%% of %dx%d px\n",
+                                   timing_.frames, timing_.drawable / n * 1e3, timing_.encode / n * 1e3, timing_.ring_wait / n * 1e3,
+                                   timing_.gpu / g * 1e3, 100.0 * damage_px_ / (n * pw * ph), pw, ph);
+                timing_ = {};
+                timing_.since = t2;
+                damage_px_ = 0.0;
+            }
+        }
+        return true;
+    }
+
+    // MAYAG_GPU_TIMING=1: where a frame's time goes, once a second.
+    static bool gpu_timing() { static const bool on = std::getenv("MAYAG_GPU_TIMING") != nullptr; return on; }
+    struct Timing { double drawable = 0, encode = 0, ring_wait = 0, gpu = 0, since = 0; int frames = 0, gpu_n = 0; } timing_{};
+    double last_gpu_ms_ = 0.0;
+    double damage_px_ = 0.0;   ///< pixels shaded since the last timing report
+    /// The GPU's own time for the last offscreen pass (render_offscreen), ms.
+    [[nodiscard]] double last_gpu_ms() const noexcept { return last_gpu_ms_; }
+
+    static bool damage_on() {
+        static const bool on = [] { const char* e = std::getenv("MAYAG_GPU_DAMAGE"); return e == nullptr || *e != '0'; }();
+        return on;
+    }
+
+    /// The damage path's region for a pw x ph frame of `list`: the tiles
+    /// whose keys moved, as one rect (the whole frame when the canvas can't
+    /// vouch for anything); nullopt when no tile changed. The new keys wait
+    /// in next_keys_ for the frame to be drawn.
+    [[nodiscard]] std::optional<Rect> damage_region(const DrawList& list, Color<Srgb> clear, int pw, int ph) {
+        const Rect whole{0.0f, 0.0f, static_cast<float>(pw), static_cast<float>(ph)};
+        Tiled::damage_keys(list, pw, ph, clear, atlas_epoch_,
+                           [this](std::uint32_t t) { const auto it = tex_version_.find(t); return it == tex_version_.end() ? std::uint64_t{0} : it->second; },
+                           next_keys_);
+        if (!canvas_ok_ || canvas_w_ != pw || canvas_h_ != ph || keys_.size() != next_keys_.size()) return whole;
+        const int tiles_x = (pw + tile_size - 1) / tile_size;
+        int x0 = 1 << 30, y0 = 1 << 30, x1 = -1, y1 = -1;
+        for (std::size_t i = 0; i < next_keys_.size(); ++i)
+            if (next_keys_[i] == 0 || next_keys_[i] != keys_[i]) {
+                const int tx = static_cast<int>(i) % tiles_x, ty = static_cast<int>(i) / tiles_x;
+                x0 = std::min(x0, tx); y0 = std::min(y0, ty); x1 = std::max(x1, tx); y1 = std::max(y1, ty);
+            }
+        if (x1 < 0) return std::nullopt;
+        return Rect{static_cast<float>(x0 * tile_size), static_cast<float>(y0 * tile_size),
+                    static_cast<float>(std::min((x1 + 1) * tile_size, pw) - x0 * tile_size),
+                    static_cast<float>(std::min((y1 + 1) * tile_size, ph) - y0 * tile_size)};
+    }
+
+    /// render_offscreen through the window's damage path: a canvas kept from
+    /// call to call, only the tiles that changed re-shaded, then read back.
+    /// What a test holds against a full draw of the same list (they must be
+    /// identical); `drawn` gets the region re-shaded (empty: none).
+    [[nodiscard]] std::vector<std::uint8_t>
+    render_offscreen_damaged(const DrawList& list, Color<Srgb> clear, int w, int h, Rect* drawn = nullptr) {
+        using namespace mtl;
+        AutoreleasePool pool;
+        if (device_ == nullptr || w <= 0 || h <= 0 || !ensure_canvas(w, h)) return {};
+        const auto r = damage_region(list, clear, w, h);
+        if (drawn != nullptr) *drawn = r ? *r : Rect{};
+        id desc = msg_cls<id>(objc_getClass("MTLTextureDescriptor"), sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+                              pixel_format_bgra8_srgb, static_cast<std::uint64_t>(w), static_cast<std::uint64_t>(h), static_cast<BOOL>(NO));
+        if (desc == nullptr) return {};
+        msg<void>(desc, sel("setUsage:"), usage_render_target | usage_shader_read);
+        msg<void>(desc, sel("setStorageMode:"), static_cast<std::uint64_t>(0));
+        id out = msg<id>(device_, sel("newTextureWithDescriptor:"), desc);
+        if (out == nullptr) return {};
+        const Vec2 saved_vp = viewport_;
+        const float saved_dpi = dpi_;
+        viewport_ = Vec2{static_cast<float>(w), static_cast<float>(h)};
+        dpi_ = 1.0f;
+        // nothing new: a one-pixel redraw of what is there, to copy the canvas out
+        Rect region = r ? *r : Rect{0.0f, 0.0f, 1.0f, 1.0f};
+        encode_pass(canvas_, list, clear, static_cast<float>(w), static_cast<float>(h), nullptr, /*wait=*/true, &region, out);
+        if (r) keys_.swap(next_keys_);
+        canvas_ok_ = true;
+        viewport_ = saved_vp;
+        dpi_ = saved_dpi;
+        std::vector<std::uint8_t> px(static_cast<std::size_t>(w) * h * 4);
+        struct { std::uint64_t x, y, z, w, h, d; } rg{0, 0, 0, static_cast<std::uint64_t>(w), static_cast<std::uint64_t>(h), 1};
+        msg<void>(out, sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), px.data(), static_cast<std::uint64_t>(w) * 4, rg,
+                  static_cast<std::uint64_t>(0));
+        msg<void>(out, sel("release"));
+        for (std::size_t i = 0; i + 3 < px.size(); i += 4) std::swap(px[i], px[i + 2]);   // BGRA -> RGBA
+        return px;
     }
 
     /// Encode and submit one render pass. Shared by the window path and the
     /// offscreen path so the thing CI verifies is the thing the window runs —
     /// a correctness test against a parallel implementation proves nothing.
+    ///
+    /// `region` (the damage path): draw only there, into a `target` that
+    /// keeps its pixels -- cleared by a quad and every scissor cut to it --
+    /// then copy the whole target to `copy_to`, the drawable.
     void encode_pass(id target, const DrawList& list, Color<Srgb> clear,
-                     float vw, float vh, id present_drawable, bool wait) {
+                     float vw, float vh, id present_drawable, bool wait,
+                     const Rect* region = nullptr, id copy_to = nullptr) {
         using namespace mtl;
 
         upload_instances(list);
@@ -410,7 +556,10 @@ class MetalDevice {
                             static_cast<std::uint64_t>(0));
 
         msg<void>(color0, sel("setTexture:"), target);
-        msg<void>(color0, sel("setLoadAction:"), load_action_clear);
+        // the damage path keeps what is outside its region (load); all of it new: nothing to load
+        const bool whole = region == nullptr || (region->left() <= 0.0f && region->top() <= 0.0f &&
+                                                 region->right() >= vw && region->bottom() >= vh);
+        msg<void>(color0, sel("setLoadAction:"), region == nullptr ? load_action_clear : whole ? load_action_dont_care : load_action_load);
         msg<void>(color0, sel("setStoreAction:"), store_action_store);
 
         // Clear in LINEAR light, because the surface is sRGB-encoded on
@@ -421,6 +570,15 @@ class MetalDevice {
 
         id cmd = msg<id>(queue_, sel("commandBuffer"));
         id enc = msg<id>(cmd, sel("renderCommandEncoderWithDescriptor:"), desc);
+
+        // the region's bounds (the damage path), in whole pixels
+        std::uint64_t rx0 = 0, ry0 = 0, rx1 = 0, ry1 = 0;
+        if (region != nullptr) {
+            rx0 = static_cast<std::uint64_t>(std::max(region->left(), 0.0f));
+            ry0 = static_cast<std::uint64_t>(std::max(region->top(), 0.0f));
+            rx1 = static_cast<std::uint64_t>(std::min(region->right(), vw));
+            ry1 = static_cast<std::uint64_t>(std::min(region->bottom(), vh));
+        }
 
         msg<void>(enc, sel("setRenderPipelineState:"), pipeline_);
         msg<void>(enc, sel("setVertexBuffer:offset:atIndex:"),
@@ -450,6 +608,26 @@ class MetalDevice {
         if (bound_image != nullptr)
             msg<void>(enc, sel("setFragmentTexture:atIndex:"), bound_image, static_cast<std::uint64_t>(2));
 
+        // the region's own clear: a quad of the clear colour, written as is
+        // (no blend), past the region on every side so all of the region is
+        // its interior -- the value a clear load writes
+        if (region != nullptr && clear_pipeline_ != nullptr && rx1 > rx0 && ry1 > ry0) {
+            Instance fill{};
+            fill.rect = Vec4{static_cast<float>(rx0) - 2.0f, static_cast<float>(ry0) - 2.0f,
+                             static_cast<float>(rx1 - rx0) + 4.0f, static_cast<float>(ry1 - ry0) + 4.0f};
+            fill.color = Vec4{static_cast<float>(c.r), static_cast<float>(c.g), static_cast<float>(c.b), static_cast<float>(c.a)};
+            fill.kind = static_cast<std::uint32_t>(ShapeKind::rounded_box);
+            msg<void>(enc, sel("setRenderPipelineState:"), clear_pipeline_);
+            msg<void>(enc, sel("setVertexBytes:length:atIndex:"), &fill, sizeof(fill), static_cast<std::uint64_t>(0));
+            msg<void>(enc, sel("setScissorRect:"), ScissorRect{rx0, ry0, rx1 - rx0, ry1 - ry0});
+            msg<void>(enc, sel("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"),
+                      primitive_triangle_strip, static_cast<std::uint64_t>(0), static_cast<std::uint64_t>(4),
+                      static_cast<std::uint64_t>(1), static_cast<std::uint64_t>(0));
+            msg<void>(enc, sel("setRenderPipelineState:"), pipeline_);
+            msg<void>(enc, sel("setVertexBuffer:offset:atIndex:"),
+                      instance_buffer_, static_cast<std::uint64_t>(0), static_cast<std::uint64_t>(0));
+        }
+
         std::uint32_t draws = 0;
         for (const Batch& batch : list.batches()) {
             if (batch.count == 0) continue;
@@ -460,7 +638,14 @@ class MetalDevice {
             // an infinite rect, and an unbounded one resizes to garbage.
             const auto sc = clamp_scissor(batch.clip, vw, vh);
             if (!sc) continue;    // fully offscreen — nothing to draw
-            msg<void>(enc, sel("setScissorRect:"), *sc);
+            ScissorRect cut = *sc;
+            if (region != nullptr) {   // only the damage
+                const std::uint64_t x0 = std::max(cut.x, rx0), y0 = std::max(cut.y, ry0);
+                const std::uint64_t x1 = std::min(cut.x + cut.w, rx1), y1 = std::min(cut.y + cut.h, ry1);
+                if (x1 <= x0 || y1 <= y0) continue;
+                cut = ScissorRect{x0, y0, x1 - x0, y1 - y0};
+            }
+            msg<void>(enc, sel("setScissorRect:"), cut);
             if (batch.texture != 0) {
                 const auto img = images_.find(batch.texture);
                 id want = img != images_.end() ? img->second.texture : fallback_image;
@@ -479,6 +664,11 @@ class MetalDevice {
         }
 
         msg<void>(enc, sel("endEncoding"));
+        if (copy_to != nullptr) {   // the kept canvas, all of it, to the drawable
+            id blit = msg<id>(cmd, sel("blitCommandEncoder"));
+            msg<void>(blit, sel("copyFromTexture:toTexture:"), target, copy_to);
+            msg<void>(blit, sel("endEncoding"));
+        }
         if (present_drawable != nullptr) {
             msg<void>(cmd, sel("presentDrawable:"), present_drawable);
             content_changed_ = false;   // the screen now has every change made so far
@@ -486,7 +676,10 @@ class MetalDevice {
         msg<void>(cmd, sel("commit"));
         if (present_drawable != nullptr) flush_core_animation();
         retire_slot(cmd);
-        if (wait) msg<void>(cmd, sel("waitUntilCompleted"));
+        if (wait) {
+            msg<void>(cmd, sel("waitUntilCompleted"));
+            last_gpu_ms_ = (msg<double>(cmd, sel("GPUEndTime")) - msg<double>(cmd, sel("GPUStartTime"))) * 1e3;
+        }
 
         last_draw_calls_ = draws;
         last_instances_  = static_cast<std::uint32_t>(list.size());
@@ -507,6 +700,7 @@ class MetalDevice {
         using namespace mtl;
         if (device_ == nullptr || rgba == nullptr || w <= 0 || h <= 0 || key == 0) return;
         content_changed_ = true;
+        touch_texture(key);
         auto& img = images_[key];
         if (img.texture == nullptr || img.w != w || img.h != h) {
             if (img.texture != nullptr) msg<void>(img.texture, sel("release"));
@@ -541,6 +735,7 @@ class MetalDevice {
         }
         if (need != packed.size()) return false;
         content_changed_ = true;
+        touch_texture(key);
         std::size_t at = 0;
         for (const auto& r : rects) {
             struct { std::uint64_t x, y, z, w, h, d; } region{
@@ -577,6 +772,7 @@ class MetalDevice {
             scratch_h_ = std::max(h, ih);
         }
         content_changed_ = true;
+        touch_texture(key);
         struct Origin { std::uint64_t x, y, z; };
         struct Size { std::uint64_t w, h, d; };
         const Size size{static_cast<std::uint64_t>(w), static_cast<std::uint64_t>(h), 1};
@@ -621,6 +817,7 @@ class MetalDevice {
         const auto it = images_.find(key);
         if (it == images_.end()) return;
         content_changed_ = true;
+        touch_texture(key);
         if (it->second.texture != nullptr) msg<void>(it->second.texture, sel("release"));
         images_.erase(it);
     }
@@ -683,6 +880,7 @@ class MetalDevice {
             upload_atlas(atlas.pixels().data(), atlas.width(), atlas.height());
             atlas_generation_ = atlas.generation();
             atlas_uploaded_   = true;
+            ++atlas_epoch_;   // glyphs on screen may have moved: no tile is what it was
             atlas.clear_dirty();
             sync_color(atlas, /*full=*/true);
             return;
@@ -705,6 +903,7 @@ class MetalDevice {
         const int w = atlas.width(), h = atlas.height();
         if (full || !atlas.color_dirty_region().empty()) content_changed_ = true;
         if (color_texture_ == nullptr || color_w_ != w || color_h_ != h || full) {
+            ++atlas_epoch_;   // a new colour plane: re-shade everything once
             if (color_texture_ != nullptr) msg<void>(color_texture_, sel("release"));
             id desc = msg_cls<id>(objc_getClass("MTLTextureDescriptor"),
                 sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
@@ -777,9 +976,6 @@ class MetalDevice {
         using namespace mtl;
         AutoreleasePool pool;
         if (device_ == nullptr || w <= 0 || h <= 0) return {};
-
-        // MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead.
-        constexpr std::uint64_t usage_render_target = 4, usage_shader_read = 1;
 
         id desc = msg_cls<id>(objc_getClass("MTLTextureDescriptor"),
             sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
@@ -941,6 +1137,9 @@ class MetalDevice {
 
         pipeline_ = msg<id>(device_, sel("newRenderPipelineStateWithDescriptor:error:"),
                             desc, &err);
+        // the damage path's clear quad: the same program, written as is
+        msg<void>(color0, sel("setBlendingEnabled:"), static_cast<BOOL>(NO));
+        clear_pipeline_ = msg<id>(device_, sel("newRenderPipelineStateWithDescriptor:error:"), desc, &err);
         return pipeline_ != nullptr;
     }
 
@@ -962,8 +1161,13 @@ class MetalDevice {
         Slot& s = ring_[slot_];
         if (s.last_cmd != nullptr) {
             // MTLCommandBufferStatusCompleted = 4, Error = 5
-            if (msg<std::uint64_t>(s.last_cmd, sel("status")) < 4)
+            if (msg<std::uint64_t>(s.last_cmd, sel("status")) < 4) {
+                const double w0 = gpu_timing() ? host_seconds() : 0.0;
                 msg<void>(s.last_cmd, sel("waitUntilCompleted"));
+                if (gpu_timing()) timing_.ring_wait += host_seconds() - w0;
+            }
+            if (gpu_timing())
+                timing_.gpu += msg<double>(s.last_cmd, sel("GPUEndTime")) - msg<double>(s.last_cmd, sel("GPUStartTime")), ++timing_.gpu_n;
             msg<void>(s.last_cmd, sel("release"));
             s.last_cmd = nullptr;
         }
@@ -1072,6 +1276,33 @@ class MetalDevice {
     id    queue_ = nullptr;
     id    layer_ = nullptr;
     id    pipeline_ = nullptr;
+    id    clear_pipeline_ = nullptr;   ///< pipeline_ without blending: the damage path's clear
+    // ── damage (submit): the canvas keeps last frame's pixels, re-shaded where tiles changed ──
+    id    canvas_ = nullptr;
+    int   canvas_w_ = 0, canvas_h_ = 0;
+    bool  canvas_ok_ = false;                    ///< canvas_ holds the frame keys_ describe
+    std::vector<std::uint64_t> keys_, next_keys_;
+    std::uint64_t atlas_epoch_ = 1;              ///< bumped when glyphs already drawn may change (atlas realloc)
+    std::unordered_map<std::uint32_t, std::uint64_t> tex_version_;   ///< image id -> its pixels' version
+    void touch_texture(std::uint32_t key) { ++tex_version_[key]; }
+    /// A canvas w x h in the drawable's format; a new one holds nothing yet.
+    [[nodiscard]] bool ensure_canvas(int w, int h) {
+        using namespace mtl;
+        if (canvas_ != nullptr && canvas_w_ == w && canvas_h_ == h) return true;
+        if (canvas_ != nullptr) msg<void>(canvas_, sel("release"));
+        canvas_ = nullptr;
+        canvas_ok_ = false;
+        id desc = msg_cls<id>(objc_getClass("MTLTextureDescriptor"),
+                              sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+                              pixel_format_bgra8_srgb, static_cast<std::uint64_t>(w), static_cast<std::uint64_t>(h), static_cast<BOOL>(NO));
+        if (desc == nullptr) return false;
+        msg<void>(desc, sel("setUsage:"), usage_render_target | usage_shader_read);
+        msg<void>(desc, sel("setStorageMode:"), static_cast<std::uint64_t>(2));   // private: the GPU's alone
+        canvas_ = msg<id>(device_, sel("newTextureWithDescriptor:"), desc);
+        canvas_w_ = w;
+        canvas_h_ = h;
+        return canvas_ != nullptr;
+    }
     id    sampler_ = nullptr;
     id    instance_buffer_ = nullptr;
     id    atlas_texture_ = nullptr;

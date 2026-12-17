@@ -23,11 +23,20 @@
 #include "../render/draw_list.hpp"
 #include "types.hpp"
 #include "concepts.hpp"   // check_capabilities
+#include "../core/target.hpp"   // MAYAG_GPU_METAL
 
+#if MAYAG_GPU_METAL
+#include "../backend/metal.hpp"   // gpu_replay
+#endif
+
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -79,8 +88,77 @@ class Headless {
     /// Is a test stepping the frame clock by hand (1/60 s per tick)?
     [[nodiscard]] bool driving_frames() const noexcept { return driving_frames_; }
 
+    /// Keep a copy of each presented frame, for gpu_replay. Off by default.
+    void keep_last_frame(bool on) { keep_last_ = on; if (!on) { last_ = DrawList{}; held_ = DrawList{}; } }
+    [[nodiscard]] std::size_t last_frame_instances() const noexcept { return last_.size(); }
+    /// Hold the last kept frame: gpu_replay_damage alternates it with the
+    /// last frame kept after it.
+    void hold_last_frame() { held_.assign_from(last_); held_clear_ = last_clear_; }
+
+    /// The held frame and the last one, one after the other, `runs` times
+    /// through the GPU's damage path (each draws only the tiles that differ
+    /// from the other): the GPU's own time of each, ms, sorted, the share of
+    /// the frame re-shaded -- and how many pixels of the last differ from a
+    /// full draw of it (must be 0).
+    struct DamageReplay { std::vector<double> ms; std::size_t wrong_px = 0; float shaded = 0.0f; };
+    [[nodiscard]] DamageReplay gpu_replay_damage(int runs) {
+        DamageReplay out;
+#if MAYAG_GPU_METAL
+        if (!gpu_) {
+            gpu_ = std::make_shared<backend::MetalDevice>();
+            if (!gpu_->init_offscreen()) gpu_.reset();
+        }
+        if (!gpu_ || runs <= 0 || held_.empty() || last_.empty()) return out;
+        if (atlas_sync_) atlas_sync_(*gpu_);
+        const int w = static_cast<int>(size_.x * dpi_), h = static_cast<int>(size_.y * dpi_);
+        std::vector<std::uint8_t> px;
+        double area = 0.0;
+        for (int i = 0; i < 2 * (runs + 2); ++i) {   // ends on `last_`
+            Rect drawn{};
+            px = gpu_->render_offscreen_damaged(i % 2 == 0 ? held_ : last_, i % 2 == 0 ? held_clear_ : last_clear_, w, h, &drawn);
+            if (i >= 4) { out.ms.push_back(gpu_->last_gpu_ms()); area += static_cast<double>(drawn.size.x) * drawn.size.y; }
+        }
+        std::sort(out.ms.begin(), out.ms.end());
+        out.shaded = static_cast<float>(area / std::max<double>(1.0, static_cast<double>(out.ms.size()) * w * h));
+        const auto full = gpu_->render_offscreen(last_, last_clear_, w, h);
+        for (std::size_t i = 0; i + 3 < std::min(full.size(), px.size()); i += 4)
+            if (std::memcmp(&full[i], &px[i], 4) != 0) ++out.wrong_px;
+        if (full.size() != px.size()) out.wrong_px = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+#else
+        (void)runs;
+#endif
+        return out;
+    }
+
+    /// The last kept frame replayed `runs` times on this machine's GPU,
+    /// through the real backend (Metal, offscreen, at the window's pixel
+    /// size): the GPU's own time of each run, ms, sorted. What a frame
+    /// costs the GPU can't be seen from the software raster this window
+    /// shades with. Empty without a GPU backend here.
+    [[nodiscard]] std::vector<double> gpu_replay(int runs) {
+        std::vector<double> ms;
+#if MAYAG_GPU_METAL
+        if (!gpu_) {
+            gpu_ = std::make_shared<backend::MetalDevice>();
+            if (!gpu_->init_offscreen()) gpu_.reset();
+        }
+        if (!gpu_ || runs <= 0) return ms;
+        if (atlas_sync_) atlas_sync_(*gpu_);
+        const int w = static_cast<int>(size_.x * dpi_), h = static_cast<int>(size_.y * dpi_);
+        for (int i = 0; i < runs + 3; ++i) {   // three to warm up: pipeline, atlas, clocks
+            (void)gpu_->render_offscreen(last_, last_clear_, w, h);
+            if (i >= 3) ms.push_back(gpu_->last_gpu_ms());
+        }
+        std::sort(ms.begin(), ms.end());
+#else
+        (void)runs;
+#endif
+        return ms;
+    }
+
     void present(const DrawList& dl, Color<Srgb> clear) {
         ++frames_presented_;
+        if (keep_last_) { last_.assign_from(dl); last_clear_ = clear; }
         if (!raster_) return;
         const int w = static_cast<int>(size_.x * dpi_);
         const int h = static_cast<int>(size_.y * dpi_);
@@ -313,7 +391,12 @@ class Headless {
     /// so the runtime can call it unconditionally instead of branching on
     /// which window it was compiled against.
     template <typename AtlasT>
-    void set_atlas_source(AtlasT*) noexcept {}
+    void set_atlas_source([[maybe_unused]] AtlasT* atlas) {
+#if MAYAG_GPU_METAL
+        // only gpu_replay's device reads it
+        atlas_sync_ = [atlas](backend::MetalDevice& d) { if (atlas != nullptr) d.sync_atlas(*atlas); };
+#endif
+    }
 
     [[nodiscard]] static constexpr std::string_view renderer_name() noexcept {
         return "software";
@@ -333,6 +416,13 @@ class Headless {
     double tick_seconds_ = 0.5;   ///< > the double-click window (0.4 s)
     bool  driving_frames_ = false;
     bool  raster_ = true;
+    bool  keep_last_ = false;          ///< keep_last_frame
+    DrawList    last_, held_;          ///< the last presented frame (when kept), and one held (hold_last_frame)
+    Color<Srgb> last_clear_{}, held_clear_{};
+#if MAYAG_GPU_METAL
+    std::shared_ptr<backend::MetalDevice> gpu_;   ///< gpu_replay's, made on first use
+    std::function<void(backend::MetalDevice&)> atlas_sync_;
+#endif
 
     std::deque<Event>     queue_;
     backend::Framebuffer  fb_{1024, 640};

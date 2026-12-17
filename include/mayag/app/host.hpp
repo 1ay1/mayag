@@ -425,6 +425,11 @@ class window_host {
         if (window_queue_full() && (held_since_ == time_point{} || now - held_since_ < period_ * 2)) {
             if (held_since_ == time_point{}) held_since_ = now;
             hold_until_ = grid().full_queue_deadline(now);   // pacing rule 5
+            // A replacing swapchain is "full" only while the GPU still works
+            // on the last frame (macOS: MetalDevice::busy), which ends at no
+            // vblank: look again in a millisecond, and draw the moment it is
+            // free -- waiting for the latch point idled a slow GPU.
+            if (window_replaces_queued()) hold_until_ = std::min(hold_until_, now + std::chrono::milliseconds(1));
             draw_owed_ = true;
             return;
         }
