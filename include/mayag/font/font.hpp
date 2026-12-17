@@ -936,6 +936,13 @@ struct TextLook {
     /// pixel on top) and grows only upwards, so every glyph sits ~1 px high
     /// in its row -- measured against alacritty / kitty with the same face.
     bool  centred = true;
+    /// Light text blends in linear light, as kitty and ghostty draw it on
+    /// Linux: a light glyph's antialiased edge on a dark background is as
+    /// bright as the light it really covers, so thin (unsmoothed) stems keep
+    /// their weight instead of fading into the paper. Dark text keeps the
+    /// encoded-space blend it was designed for (kernel::
+    /// linear_light_coverage), so a light theme does not thin out.
+    bool  linear_light = false;
     /// The default everywhere: macOS's stem weight, centred.
     [[nodiscard]] static constexpr TextLook standard() noexcept {
         return {static_cast<float>(cg_autohint::kSmoothingMax), true, true, false, true, false, true};
@@ -946,7 +953,7 @@ struct TextLook {
         l.centred = false;
         return l;
     }
-    [[nodiscard]] static constexpr TextLook portable() noexcept { return {0.0f, false, true, true, false, false, true}; }
+    [[nodiscard]] static constexpr TextLook portable() noexcept { return {0.0f, false, true, true, false, false, true, true}; }
     /// The platform's own text (an opt-in): DirectWrite coverage on Windows
     /// (natural symmetric, the font's hinting, the user's contrast setting),
     /// the portable look wherever the native rasteriser cannot serve a glyph
@@ -985,6 +992,7 @@ struct FontConfig {
         c.oblique_fallback = l.oblique_fallback; c.merge_glyphs = l.merge_glyphs;
         c.native_raster = l.native_raster;
         c.centred = l.centred;
+        c.linear_light = l.linear_light;
         return c;
     }
 
@@ -1052,6 +1060,8 @@ struct FontConfig {
     bool       native_raster = TextLook::platform().native_raster;
     /// Glyphs centred in their line (TextLook::centred).
     bool       centred = TextLook::platform().centred;
+    /// Light text blended in linear light (TextLook::linear_light).
+    bool       linear_light = TextLook::platform().linear_light;
     /// Subpixel antialiasing (see LcdMode). Only outline coverage glyphs use
     /// it (not SDF tiers, colour glyphs, synthetic bold or OS-rasterised
     /// ones); the backend must be able to blend per channel.
@@ -1265,10 +1275,12 @@ class FontStack : public Shaper {
     void set_look(const TextLook& l) {
         FontConfig& c = config_;
         if (c.smoothing == l.smoothing && c.cg_flattening == l.cg_flattening && c.cg_autohint == l.cg_autohint &&
-            c.oblique_fallback == l.oblique_fallback && c.merge_glyphs == l.merge_glyphs && c.centred == l.centred)
+            c.oblique_fallback == l.oblique_fallback && c.merge_glyphs == l.merge_glyphs && c.centred == l.centred &&
+            c.linear_light == l.linear_light)
             return;
         c.smoothing = l.smoothing; c.cg_flattening = l.cg_flattening; c.cg_autohint = l.cg_autohint;
         c.oblique_fallback = l.oblique_fallback; c.merge_glyphs = l.merge_glyphs; c.centred = l.centred;
+        c.linear_light = l.linear_light;
         atlas_.drop_all();
         clear_shape_cache();
     }
@@ -3315,6 +3327,7 @@ class StackGlyphRenderer final : public render::GlyphRenderer {
                        g.size.x, g.size.y};
         }
 
+        const std::uint32_t linear_flag = stack_->config().linear_light ? instance_flags::glyph_linear : 0u;
         if (g.is_color) {
             // Colour glyph: sample RGBA verbatim, tinted only by the run's
             // opacity (from the text colour's alpha), never by its hue.
@@ -3339,16 +3352,16 @@ class StackGlyphRenderer final : public render::GlyphRenderer {
             const float grow_px = stack_->smoothing_px(st.size, FontStack::smoothing_level(st.color)) - baked_px;
             const float grow = grow_px * per_px;
             if (!stack_->config().centred) dst.origin.y -= grow_px;   // CoreGraphics: the growth goes up
-            dl.glyph(dst, g.uv, st.color, true, edge, grow);
+            dl.glyph(dst, g.uv, st.color, true, edge, grow, linear_flag);
         } else if (g.is_native) {   // only ever set where os_raster::available
             static const os_raster::TextParams tp = os_raster::text_params();
             dl.glyph_native(dst, g.uv, st.color,
                             Vec4{tp.gamma_ratios[0], tp.gamma_ratios[1], tp.gamma_ratios[2], tp.gamma_ratios[3]},
                             tp.grayscale_contrast);
         } else if (g.is_lcd) {
-            dl.glyph_lcd(dst, g.uv, st.color);
+            dl.glyph_lcd(dst, g.uv, st.color, linear_flag);
         } else {
-            dl.glyph(dst, g.uv, st.color, false);
+            dl.glyph(dst, g.uv, st.color, false, 0.0f, 0.0f, linear_flag);
         }
     }
 

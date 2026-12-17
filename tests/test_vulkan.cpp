@@ -390,6 +390,36 @@ int main() {
         stack->set_lcd(typo::LcdMode::off);
     }
 
+    // ── linear-light text (the FreeType look): GPU = CPU ──────────────────
+    // Light text's coverage is reshaped (kernel::linear_light_coverage); the
+    // software path uses a table encode, the shader the exact curve.
+    section("linear-light text");
+    {
+        const int W = 420, H = 150;
+        auto stack = typo::system::default_stack();
+        auto ui = v(
+            h(text<"Light on dark: wWmM 0123"> | font(15) | fg(rgb<0xFFE6C7>)) | bg(rgb<0x1B0C18>) | pad(6),
+            h(text<"Mauve on base gjpqy"> | font(15) | fg(rgb<0xCBA6F7>)) | bg(rgb<0x1E1E2E>) | pad(6),
+            h(text<"Dark on light is untouched"> | font(15) | fg(rgb<0x202020>)) | bg(rgb<0xF5F5F5>) | pad(6)
+        ) | gap(4) | pad(8) | width(420) | height(150);
+        Node n = ui.build();
+        typo::StackMeasurer measurer{*stack};
+        layout::layout_tree(n, {static_cast<float>(W), static_cast<float>(H)}, measurer);
+        stack->set_look(typo::TextLook::portable());
+        const Diff grey = compare(dev, n, W, H, rgb<0x808080>, stack.get());
+        std::printf("  greyscale: mean|d|=%.3f max=%d over8=%.2f%%\n", grey.mean, grey.max, grey.frac_over8 * 100.0);
+        check(grey.mean <= 0.35, "linear-light text matches the reference (mean)");
+        check(grey.frac_over8 <= 0.002, "linear-light text: almost no pixel off by more than 8");
+        if (dev.lcd_text()) {
+            stack->set_lcd(typo::LcdMode::rgb);
+            const Diff lcd = compare(dev, n, W, H, rgb<0x808080>, stack.get());
+            std::printf("  lcd:       mean|d|=%.3f max=%d over8=%.2f%%\n", lcd.mean, lcd.max, lcd.frac_over8 * 100.0);
+            check(lcd.mean <= grey.mean + 0.05, "linear-light subpixel text matches the reference (mean)");
+            stack->set_lcd(typo::LcdMode::off);
+        }
+        stack->set_look(typo::TextLook::standard());
+    }
+
     // ── the pass planner keeps painter order ──────────────────────────────
     section("frame planner");
     {

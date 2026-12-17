@@ -429,9 +429,78 @@ static int check_lcd_glyph() {
     return bad;
 }
 
+// Linear-light text (FLAG_GLYPH_LINEAR, the FreeType look): white text over
+// black is EXACTLY a linear blend of the raw coverage, black text is
+// untouched, the plane loop agrees with the virtual sample, and the
+// software's table curve agrees with the kernel's (the shader's) exact one.
+static int check_linear_glyph() {
+    using namespace mayag;
+    int bad = 0;
+    PlaneSampler s;
+    s.w = 16; s.h = 1; s.px.resize(16);
+    for (int i = 0; i < 16; ++i) s.px[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(i * 17);
+    const Rect dst{0.0f, 0.0f, 16.0f, 1.0f};
+    {   // white on black: the encoded result is enc(c)
+        DrawList dl;
+        dl.glyph(dst, Rect{0, 0, 1, 1}, rgb8(255, 255, 255, 255), false, 0.0f, 0.0f, instance_flags::glyph_linear);
+        backend::Framebuffer f{16, 1};
+        f.clear(rgba<0x000000ff>);
+        backend::Software::render(dl, f, &s);
+        const auto px = f.to_rgba8();
+        for (int i = 0; i < 16; ++i) {
+            const float c = static_cast<float>(i * 17) / 255.0f;
+            const int want = static_cast<int>(std::lround(::mayag::detail::linear_to_srgb(c) * 255.0f));
+            if (std::abs(px[static_cast<std::size_t>(i) * 4] - want) > 1) {
+                std::printf("  FAIL  white on black at coverage %.3f: %d, a linear blend gives %d\n", c, px[static_cast<std::size_t>(i) * 4], want);
+                ++bad;
+            }
+        }
+    }
+    {   // black on white: the flag changes nothing
+        DrawList a, b;
+        a.glyph(dst, Rect{0, 0, 1, 1}, rgb8(0, 0, 0, 255), false, 0.0f, 0.0f, instance_flags::glyph_linear);
+        b.glyph(dst, Rect{0, 0, 1, 1}, rgb8(0, 0, 0, 255));
+        backend::Framebuffer fa{16, 1}, fb{16, 1};
+        fa.clear(rgba<0xffffffff>); fb.clear(rgba<0xffffffff>);
+        backend::Software::render(a, fa, &s);
+        backend::Software::render(b, fb, &s);
+        if (fa.to_rgba8() != fb.to_rgba8()) { std::printf("  FAIL  dark text changed by the linear-light flag\n"); ++bad; }
+    }
+    for (const std::uint32_t ink : {0xffe6c7ffu, 0xcba6f7ffu, 0x808080ffu, 0x40ff40c0u}) {   // plane = virtual
+        DrawList dl;
+        dl.glyph(Rect{1.3f, 0.0f, 16.0f, 1.0f}, Rect{0, 0, 1, 1}, rgb8(ink >> 24, (ink >> 16) & 255, (ink >> 8) & 255, ink & 255),
+                 false, 0.0f, 0.0f, instance_flags::glyph_linear);
+        backend::Framebuffer a{20, 1}, b{20, 1};
+        a.clear(rgba<0x1b0c18ff>); b.clear(rgba<0x1b0c18ff>);
+        s.expose = true;  backend::Software::render(dl, a, &s);
+        s.expose = false; backend::Software::render(dl, b, &s);
+        s.expose = true;
+        if (a.to_rgba8() != b.to_rgba8()) { std::printf("  FAIL  linear glyph: plane loop differs (ink %08x)\n", ink); ++bad; }
+        // the software curve against the kernel's exact one
+        Instance inst{};
+        inst.flags = kernel::FLAG_GLYPH_LINEAR;
+        {
+            const float a = static_cast<float>(ink & 255) / 255.0f;
+            const auto ch = [&](int sh) { return ::mayag::detail::srgb_to_linear(static_cast<float>((ink >> sh) & 255) / 255.0f) * a; };
+            inst.color = Vec4{ch(24), ch(16), ch(8), a};
+        }
+        const backend::LinearLight lin = backend::linear_light_of(inst);
+        const kernel::vec4 kc{inst.color.x, inst.color.y, inst.color.z, inst.color.w};
+        for (int i = 0; i <= 64; ++i) {
+            const float c = static_cast<float>(i) / 64.0f;
+            const float d = std::fabs(lin(c, backend::srgb_lut()) - kernel::linear_light_coverage(c, kc));
+            if (d > 2e-3f) { std::printf("  FAIL  software curve off the kernel's by %.4f (ink %08x, c %.3f)\n", d, ink, c); ++bad; break; }
+        }
+    }
+    std::printf("linear-light glyph: white on black is a linear blend, dark text untouched, CPU curve = kernel: %s\n",
+                bad == 0 ? "ok" : "DIFFERS");
+    return bad;
+}
+
 int main() {
     if (check_glyph_plane_loop() != 0) return 1;
     if (check_lcd_glyph() != 0) return 1;
+    if (check_linear_glyph() != 0) return 1;
     if (check_metal_mirrors() != 0) return 1;
     if (check_transfer_functions() != 0) return 1;
     if (check_inset_shadow_skip() != 0) return 1;

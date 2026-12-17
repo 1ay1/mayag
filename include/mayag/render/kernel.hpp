@@ -137,6 +137,8 @@ inline constexpr u32 FLAG_GLYPH_DWRITE = 256u;
 /// Subpixel text: the atlas entry holds three texels per pixel (R, G, B
 /// coverage, already FIR-filtered), blended per channel.
 inline constexpr u32 FLAG_GLYPH_LCD = 512u;
+/// Light text blended in linear light (linear_light_coverage).
+inline constexpr u32 FLAG_GLYPH_LINEAR = 1024u;
 
 // ── instance reach ──────────────────────────────────────────────────────────
 // How far past its rect an instance can paint, in px: a 1 px antialiasing
@@ -665,6 +667,34 @@ struct Env {
     return mg::clamp(c + c * (1.0f - c) * ((g.x * i + g.y) * c + (g.z * i + g.w)), 0.0f, 1.0f);
 }
 
+/// Linear-light weight for light text (FLAG_GLYPH_LINEAR, TextLook::
+/// linear_light): the coverage that, blended in ENCODED space over a black
+/// backdrop, gives exactly what a LINEAR blend of the raw coverage gives,
+///
+///   enc(L) * c' = enc(L * c)   =>   c' = enc(L * c) / enc(L)
+///
+/// with L the text's linear luminance. That is how kitty (0.28+) and ghostty
+/// draw text on Linux, and why thin unsmoothed stems hold their weight there
+/// on a dark theme: a half-covered pixel of white text is as bright as half
+/// the light, not a half-way grey. It applies to light text only -- dark
+/// text on a light paper keeps the encoded blend it was drawn for (a linear
+/// blend thins it) -- with the same cross-fade over mid-grey text as
+/// apply_text_gamma. A function of coverage and ink only: every backend
+/// draws it identically.
+[[nodiscard]] inline f32 linear_light_coverage(f32 cov, vec4 premul_color) noexcept {
+    if (cov <= 0.0f) return cov;
+    if (cov >= 1.0f) return cov;
+    const f32 a = premul_color.w > 1e-4f ? premul_color.w : 1.0f;
+    const f32 lum = mg::clamp((0.2126f * premul_color.x +
+                               0.7152f * premul_color.y +
+                               0.0722f * premul_color.z) / a, 0.0f, 1.0f);
+    const f32 enc = linear_to_srgb(lum);
+    if (enc <= 0.35f) return cov;
+    const f32 lit = linear_to_srgb(cov * lum) / enc;
+    const f32 t = mg::smoothstep(0.35f, 0.65f, enc);
+    return mg::clamp(mg::mix(cov, lit, t), 0.0f, 1.0f);
+}
+
 /// Coverage of one glyph fragment, before any blending decision.
 [[nodiscard]] inline f32 glyph_coverage(const Fragment& f, const Env& env) noexcept {
     // A bitmap entry IS coverage. A distance-field entry becomes exact box
@@ -675,7 +705,8 @@ struct Env {
     if ((f.flags & FLAG_GLYPH_SDF) != 0u) {
         const f32 rx = env.atlas_r(env.ctx, vec2{f.uv.x + f.params.z, f.uv.y});
         const f32 ry = env.atlas_r(env.ctx, vec2{f.uv.x, f.uv.y + f.params.w});
-        return sdf_glyph_coverage(raw, rx, ry, f.params);
+        const f32 field_cov = sdf_glyph_coverage(raw, rx, ry, f.params);
+        return (f.flags & FLAG_GLYPH_LINEAR) != 0u ? linear_light_coverage(field_cov, f.color) : field_cov;
     }
     // A coverage bitmap already contains its antialiasing; the instance's
     // 1 px skirt (quad_pad) lies OUTSIDE it and must be empty. On the GPU
@@ -686,6 +717,7 @@ struct Env {
     // and smeared. Deciding it here makes both paths agree by construction.
     if (f.norm.x < 0.0f || f.norm.x > 1.0f || f.norm.y < 0.0f || f.norm.y > 1.0f) return 0.0f;
     if ((f.flags & FLAG_GLYPH_DWRITE) != 0u) return dwrite_text_alpha(raw, f.color, f.params, f.axis.x);
+    if ((f.flags & FLAG_GLYPH_LINEAR) != 0u) return linear_light_coverage(raw, f.color);
     return raw;
 }
 
@@ -700,6 +732,12 @@ struct Env {
     const f32 r = env.atlas_r(env.ctx, vec2{f.uv.x - f.params.z, f.uv.y});
     const f32 g = env.atlas_r(env.ctx, f.uv);
     const f32 b = env.atlas_r(env.ctx, vec2{f.uv.x + f.params.z, f.uv.y});
+    if ((f.flags & FLAG_GLYPH_LINEAR) != 0u) {
+        const f32 lr = linear_light_coverage(r, f.color);
+        const f32 lg = linear_light_coverage(g, f.color);
+        const f32 lb = linear_light_coverage(b, f.color);
+        return vec4{lr, lg, lb, (lr + lg + lb) * 0.33333334f};
+    }
     return vec4{r, g, b, (r + g + b) * 0.33333334f};
 }
 

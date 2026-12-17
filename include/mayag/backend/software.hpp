@@ -123,6 +123,27 @@ struct TextInk {
     return TextInk{l.enc(c.x / a), l.enc(c.y / a), l.enc(c.z / a), a};
 }
 
+/// kernel::linear_light_coverage with its per-ink part hoisted out of the
+/// pixel loop and the sRGB encode from the table (1e-4 of the exact curve):
+/// the same coverage the GPU computes, without a pow per pixel.
+struct LinearLight {
+    float lum = 0.0f, inv_enc = 0.0f, t = 0.0f;   ///< t = 0: off
+    [[nodiscard]] float operator()(float cov, const detail::SrgbFloatTables& l) const noexcept {
+        if (t <= 0.0f || cov <= 0.0f || cov >= 1.0f) return cov;
+        return num::saturate(cov + (l.enc(cov * lum) * inv_enc - cov) * t);
+    }
+};
+[[nodiscard]] inline LinearLight linear_light_of(const Instance& inst) noexcept {
+    if ((inst.flags & kernel::FLAG_GLYPH_LINEAR) == 0u) return {};
+    const Vec4 c = inst.color;
+    const float a = c.w > 1e-4f ? c.w : 1.0f;
+    const float lum = num::saturate((0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z) / a);
+    const float enc = ::mayag::detail::linear_to_srgb(lum);
+    if (enc <= 0.35f) return {};
+    const float s = num::saturate((enc - 0.35f) / 0.3f);
+    return LinearLight{lum, 1.0f / enc, s * s * (3.0f - 2.0f * s)};
+}
+
 /// A linear-light RGBA framebuffer. Compositing happens here, in linear space,
 /// premultiplied — the encode to sRGB is a single final pass.
 class Framebuffer {
@@ -770,6 +791,7 @@ class Software {
             const TextInk ink = text_ink(inst.color);
             if (pl.px == nullptr || pl.w <= 0 || pl.h <= 0 || ink.a <= 0.0f) return;
             const detail::SrgbFloatTables& lut = srgb_lut();
+            const LinearLight lin = linear_light_of(inst);
             const int qx = static_cast<int>(std::lround(shape.left())), qy = static_cast<int>(std::lround(shape.top()));
             const int qw = static_cast<int>(std::lround(shape.width())), qh = static_cast<int>(std::lround(shape.height()));
             const int tx = static_cast<int>(std::lround(inst.uv.x * static_cast<float>(pl.w)));
@@ -782,8 +804,8 @@ class Software {
                     const int c = tx + 3 * (x - qx);
                     if (c < 0 || c + 2 >= pl.w) continue;
                     if ((src[c] | src[c + 1] | src[c + 2]) == 0) continue;
-                    fb.blend_text_lcd(x, y, ink, num::byte_unit[src[c]], num::byte_unit[src[c + 1]],
-                                      num::byte_unit[src[c + 2]], lut);
+                    fb.blend_text_lcd(x, y, ink, lin(num::byte_unit[src[c]], lut), lin(num::byte_unit[src[c + 1]], lut),
+                                      lin(num::byte_unit[src[c + 2]], lut), lut);
                 }
             }
             return;
@@ -801,6 +823,7 @@ class Software {
             const TextInk ink = text_ink(inst.color);
             if (ink.a <= 0.0f) return;
             const detail::SrgbFloatTables& lut = srgb_lut();
+            const LinearLight lin = linear_light_of(inst);
             const float left = center.x - half.x, top = center.y - half.y;
             const float w2 = half.x * 2.0f, h2 = half.y * 2.0f;
             // `sample` is a bilinear read of a byte plane. When the sampler
@@ -836,7 +859,7 @@ class Software {
                         const float cov = num::lerp(num::lerp(num::byte_unit[r0[px0]], num::byte_unit[r0[px1]], tx),
                                                     num::lerp(num::byte_unit[r1[px0]], num::byte_unit[r1[px1]], tx), ty);
                         if (cov <= 0.001f) continue;
-                        fb.blend_text(x, y, ink, cov, lut);
+                        fb.blend_text(x, y, ink, lin(cov, lut), lut);
                     }
                     continue;
                 }
@@ -846,7 +869,7 @@ class Software {
                     const float u = num::lerp(inst.uv.x, inst.uv.z, num::saturate(nx));
                     const float cov = sampler->sample(inst.texture_slot, u, v);
                     if (cov <= 0.001f) continue;
-                    fb.blend_text(x, y, ink, cov, lut);
+                    fb.blend_text(x, y, ink, lin(cov, lut), lut);
                 }
             }
             return;
