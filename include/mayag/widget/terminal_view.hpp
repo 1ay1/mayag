@@ -362,15 +362,20 @@ template <ControlContext C>
                 Color<Srgb> f = inv ? (cell.default_bg ? rgb_of(th.bg) : rgb_of(cell.bg))
                                     : (cell.default_fg ? rgb_of(th.fg) : rgb_of(cell.fg));
                 f = bright(f, (cell.flags & term_attr::bold) != 0 && (cell.flags & term_attr::exact) == 0);
-                if (th.min_contrast > 1.0f && (cell.flags & term_attr::hidden) == 0) {
-                    // against the cell's own background (inverse: its fg colour); the
-                    // last pair is remembered -- a run's cells share both colours
+                const bool faint = (cell.flags & term_attr::dim) != 0;
+                if (faint || (th.min_contrast > 1.0f && (cell.flags & term_attr::hidden) == 0)) {
                     const auto [has_bg, under] = cell_bg(col);
                     const Color<Srgb> b = has_bg ? under : rgb_of(th.bg);
-                    if (!(f == mc_in_f) || !(b == mc_in_b)) { mc_in_f = f; mc_in_b = b; mc_out = legible(f, b, th.min_contrast); }
-                    f = mc_out;
+                    if (th.min_contrast > 1.0f && (cell.flags & term_attr::hidden) == 0) {
+                        // against the cell's own background (inverse: its fg colour); the
+                        // last pair is remembered -- a run's cells share both colours
+                        if (!(f == mc_in_f) || !(b == mc_in_b)) { mc_in_f = f; mc_in_b = b; mc_out = legible(f, b, th.min_contrast); }
+                        f = mc_out;
+                    }
+                    // faint: 60% of the way from its background, as xterm and kitty mix it -- an opaque
+                    // colour, so on a translucent window the text does not take on the desktop behind
+                    if (faint) f = Color<Srgb>{b.c0 + (f.c0 - b.c0) * 0.6f, b.c1 + (f.c1 - b.c1) * 0.6f, b.c2 + (f.c2 - b.c2) * 0.6f, f.a};
                 }
-                if ((cell.flags & term_attr::dim) != 0) f = f.fade(0.6f);   // faint stays faint: it asked to be
                 if (cell.link != 0 && cell.link == g.hover_link) f = rgb_of(th.link);
                 return f;
             };
