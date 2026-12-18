@@ -421,6 +421,115 @@ namespace detail {
     return c.to<Srgb>();
 }
 
+// ── Okhsv ───────────────────────────────────────────────────────────────────────
+// Björn Ottosson's Okhsv ("Two new color spaces for color picking", 2021; MIT):
+// HSV's square -- every saturation x value at a hue is a colour sRGB has,
+// so a picker's area is full to its corners -- built on Oklab, so its hue
+// is perceptual (a yellow and a blue of one value look equally light, hue
+// is kept as saturation falls). h in degrees (Oklch's), s and v 0..1.
+
+struct Okhsv { float h = 0.0f, s = 0.0f, v = 0.0f; };
+
+namespace detail::okhsv {
+/// The most saturation (C / L) sRGB has along the unit hue (a, b) (one Halley step on a fit).
+[[nodiscard]] constexpr float max_saturation(float a, float b) noexcept {
+    float k0, k1, k2, k3, k4, wl, wm, ws;
+    if (-1.88170328f * a - 0.80936493f * b > 1.0f) {          // red runs out first
+        k0 = 1.19086277f; k1 = 1.76576728f; k2 = 0.59662641f; k3 = 0.75515197f; k4 = 0.56771245f;
+        wl = 4.0767416621f; wm = -3.3077115913f; ws = 0.2309699292f;
+    } else if (1.81444104f * a - 1.19445276f * b > 1.0f) {    // green
+        k0 = 0.73956515f; k1 = -0.45954404f; k2 = 0.08285427f; k3 = 0.12541070f; k4 = 0.14503204f;
+        wl = -1.2684380046f; wm = 2.6097574011f; ws = -0.3413193965f;
+    } else {                                                   // blue
+        k0 = 1.35733652f; k1 = -0.00915799f; k2 = -1.15130210f; k3 = -0.50559606f; k4 = 0.00692167f;
+        wl = -0.0041960863f; wm = -0.7034186147f; ws = 1.7076147010f;
+    }
+    float S = k0 + k1 * a + k2 * b + k3 * a * a + k4 * a * b;
+    const float kl = 0.3963377774f * a + 0.2158037573f * b;
+    const float km = -0.1055613458f * a - 0.0638541728f * b;
+    const float ks = -0.0894841775f * a - 1.2914855480f * b;
+    const float l_ = 1.0f + S * kl, m_ = 1.0f + S * km, s_ = 1.0f + S * ks;
+    const float l = l_ * l_ * l_, m = m_ * m_ * m_, s = s_ * s_ * s_;
+    const float ldS = 3.0f * kl * l_ * l_, mdS = 3.0f * km * m_ * m_, sdS = 3.0f * ks * s_ * s_;
+    const float ldS2 = 6.0f * kl * kl * l_, mdS2 = 6.0f * km * km * m_, sdS2 = 6.0f * ks * ks * s_;
+    const float f = wl * l + wm * m + ws * s;
+    const float f1 = wl * ldS + wm * mdS + ws * sdS;
+    const float f2 = wl * ldS2 + wm * mdS2 + ws * sdS2;
+    return S - f * f1 / (f1 * f1 - 0.5f * f * f2);
+}
+struct Cusp { float l, c; };
+/// The most chromatic colour sRGB has at this hue.
+[[nodiscard]] constexpr Cusp cusp(float a, float b) noexcept {
+    const float S = max_saturation(a, b);
+    const auto rgb = oklab_to_linear_unclamped(Color<Oklab>{1.0f, S * a, S * b, 1.0f});
+    const float l = num::cbrt(1.0f / num::max(num::max(rgb.c0, rgb.c1), rgb.c2));
+    return {l, l * S};
+}
+inline constexpr float k1 = 0.206f, k2 = 0.03f, k3 = (1.0f + k1) / (1.0f + k2);
+/// Oklab's L bent so its dark end is spaced as CIELab's is (Ottosson's toe).
+[[nodiscard]] constexpr float toe(float x) noexcept {
+    return 0.5f * (k3 * x - k1 + num::sqrt((k3 * x - k1) * (k3 * x - k1) + 4.0f * k2 * k3 * x));
+}
+[[nodiscard]] constexpr float toe_inv(float x) noexcept { return (x * x + k1 * x) / (k3 * (x + k2)); }
+}  // namespace detail::okhsv
+
+/// An Okhsv colour in sRGB (always inside: the space is the gamut).
+[[nodiscard]] constexpr Color<Srgb> okhsv_to_srgb(Okhsv c) noexcept {
+    using namespace detail::okhsv;
+    const float s = num::saturate(c.s), v = num::saturate(c.v);
+    if (v <= 0.0f) return {0.0f, 0.0f, 0.0f, 1.0f};
+    const float hr = num::radians(c.h);
+    const float a = num::cos(hr), b = num::sin(hr);
+    const Cusp cu = cusp(a, b);
+    const float Smax = cu.c / cu.l, Tmax = cu.c / (1.0f - cu.l);
+    constexpr float S0 = 0.5f;
+    const float k = 1.0f - S0 / Smax;
+    // as if the gamut were a triangle; then the toe and its curved top
+    const float Lv = 1.0f - s * S0 / (S0 + Tmax - Tmax * k * s);
+    const float Cv = s * Tmax * S0 / (S0 + Tmax - Tmax * k * s);
+    float L = v * Lv, C = v * Cv;
+    const float Lvt = toe_inv(Lv), Cvt = Cv * Lvt / Lv;
+    const float Lnew = toe_inv(L);
+    C = C * Lnew / L;
+    L = Lnew;
+    const auto scale = detail::oklab_to_linear_unclamped(Color<Oklab>{Lvt, a * Cvt, b * Cvt, 1.0f});
+    const float sL = num::cbrt(1.0f / num::max(num::max(scale.c0, scale.c1), num::max(scale.c2, 0.0f)));
+    L *= sL;
+    C *= sL;
+    return Color<Oklab>{L, C * a, C * b, 1.0f}.to<Srgb>();
+}
+
+/// A colour in Okhsv; a grey (no hue of its own) keeps `keep_h`.
+template <ColorSpace S>
+[[nodiscard]] constexpr Okhsv srgb_to_okhsv(Color<S> in, float keep_h = 0.0f) noexcept {
+    using namespace detail::okhsv;
+    const auto lab = in.template to<Oklab>();
+    const float C = num::sqrt(lab.c1 * lab.c1 + lab.c2 * lab.c2);
+    float L = lab.c0;
+    if (L <= 1e-6f) return {keep_h, 0.0f, 0.0f};
+    if (C < 1e-4f) return {keep_h, 0.0f, num::saturate(toe(L))};
+    const float a = lab.c1 / C, b = lab.c2 / C;
+    float h = num::degrees(num::atan2(b, a));
+    if (h < 0.0f) h += 360.0f;
+    const Cusp cu = cusp(a, b);
+    const float Smax = cu.c / cu.l, Tmax = cu.c / (1.0f - cu.l);
+    constexpr float S0 = 0.5f;
+    const float k = 1.0f - S0 / Smax;
+    const float t = Tmax / (C + L * Tmax);
+    const float Lv = t * L, Cv = t * C;
+    const float Lvt = toe_inv(Lv), Cvt = Cv * Lvt / Lv;
+    const auto scale = detail::oklab_to_linear_unclamped(Color<Oklab>{Lvt, a * Cvt, b * Cvt, 1.0f});
+    const float sL = num::cbrt(1.0f / num::max(num::max(scale.c0, scale.c1), num::max(scale.c2, 0.0f)));
+    L /= sL;
+    float Cs = C / sL;
+    Cs = Cs * toe(L) / L;
+    L = toe(L);
+    const float v = L / Lv;
+    const float s = (S0 + Tmax) * Cv / (Tmax * S0 + Tmax * k * Cv);
+    (void)Cs;
+    return {h, num::saturate(s), num::saturate(v)};
+}
+
 /// APCA lightness contrast (APCA-W3 0.0.98G) of `text` on `bg`: Lc about
 /// 106 (black on white) to -108 (white on black); its sign is the polarity.
 /// Read |Lc|: 90 fluent body text, 75 body text, 60 content, 45 large or
@@ -477,6 +586,10 @@ static_assert(luminance(colors::white) > 0.99f);
 static_assert(in_srgb_gamut(colors::red.to<Oklch>()) && !in_srgb_gamut(oklch(0.5f, 0.35f, 140.0f)));
 static_assert(near(gamut_map(oklch(0.7f, 0.4f, 150.0f)).to<Oklch>().c0, 0.7f, 5e-3f));   // lightness kept
 static_assert(num::abs(apca_contrast(colors::black, colors::white) - 106.04f) < 0.6f);
+// Okhsv: a colour comes back from it; its corners are white and the hue's cusp
+static_assert(near(okhsv_to_srgb(srgb_to_okhsv(probe)).c0, probe.c0, 3e-3f) &&
+              near(okhsv_to_srgb(srgb_to_okhsv(probe)).c2, probe.c2, 3e-3f));
+static_assert(near(okhsv_to_srgb({123.0f, 0.0f, 1.0f}).c1, 1.0f));
 static_assert(num::abs(apca_contrast(colors::white, colors::black) + 107.88f) < 0.6f);
 
 // The whole point of Oklch mixing: red -> blue must not pass through grey.

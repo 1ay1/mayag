@@ -8,6 +8,10 @@
 // grey, where a colour has none of its own).
 //
 //   color_ramp(stops, w, h)                       any number of stops as one strip
+//   color_area(c, id, okhsv, on, {...})           the design-tool square: saturation x value at a
+//                                                 hue, in Okhsv (perceptual, full to its corners)
+//   hue_slider(c, id, okhsv, on, {...})           Okhsv's hue, evenly stepped
+//   gradient_slider(c, id, stops, at, knob, on, name)  any one axis as a bar and a knob
 //   color_plane(c, id, v, on, {...})              lightness x chroma at the hue; past sRGB's edge
 //                                                 the plane is empty, so the gamut is its shape
 //   color_channel(c, id, ColorChannel::hue, v, on, {...})
@@ -181,6 +185,88 @@ template <ControlContext C, class On>
             | label(ch == ColorChannel::hue ? "hue" : ch == ColorChannel::chroma ? "chroma" : "lightness") | id_of(id)
             | on_slide([on, pick](Vec2 q) { return on(pick(q), true); })
             | on_release([on, pick](const Released& r) { return on(pick(r.local), false); })).build();
+}
+
+// ── the Okhsv area: what a production picker is ─────────────────────────────────
+// The square every design tool has -- saturation across, value up, full to
+// its corners -- in Okhsv, so the hue holds as a colour pales or darkens
+// and two hues at one value look equally light.
+
+struct ColorAreaProps {
+    float width = 280.0f, height = 180.0f;
+    int   rows = 48;    ///< bands of value
+    int   stops = 9;    ///< colours along each band (sRGB between them: Okhsv bends little within a ninth)
+};
+
+template <ControlContext C, class On>
+[[nodiscard]] inline Node color_area(const C& c, std::string_view id, const Okhsv& v, On on, const ColorAreaProps& p = {}) {
+    const Theme& t = c.theme;
+    const auto nid = node_id(id);
+    const bool grab = c.pressed(nid), hot = grab || c.hovered(nid);
+    const float W = p.width, H = p.height, rh = H / static_cast<float>(std::max(p.rows, 1));
+    const int n = std::clamp(p.stops, 2, 16);
+    std::vector<Node> parts;
+    parts.reserve(static_cast<std::size_t>(p.rows) + 2);
+    std::array<GradientStop, 16> st{};
+    for (int y = 0; y < p.rows; ++y) {
+        const float val = 1.0f - (static_cast<float>(y) + 0.5f) / static_cast<float>(p.rows);
+        for (int i = 0; i < n; ++i) {
+            const float f = static_cast<float>(i) / static_cast<float>(n - 1);
+            st[static_cast<std::size_t>(i)] = {f, okhsv_to_srgb({v.h, f, val})};
+        }
+        parts.push_back((node(color_ramp(std::span{st.data(), static_cast<std::size_t>(n)}, W, rh + 0.6f))
+                         | absolute(0.0f, static_cast<float>(y) * rh)).build());
+    }
+    // the pick: a white ring around the colour itself, shadowed so it reads on any of them
+    const float mx = std::clamp(v.s, 0.0f, 1.0f) * W, my = (1.0f - std::clamp(v.v, 0.0f, 1.0f)) * H;
+    const float d = grab ? 22.0f : hot ? 20.0f : 18.0f;
+    parts.push_back((box() | size(d, d) | radius(d * 0.5f) | bg(okhsv_to_srgb(v)) | border(3.0f, colors::white)
+                     | shadow(6.0f, colors::black.fade(0.5f), {0.0f, 1.0f}) | absolute(mx - d * 0.5f, my - d * 0.5f)).build());
+    const auto at = [v, W, H](Vec2 q) { return Okhsv{v.h, std::clamp(q.x / W, 0.0f, 1.0f), std::clamp(1.0f - q.y / H, 0.0f, 1.0f)}; };
+    char val[48];
+    std::snprintf(val, sizeof val, "saturation %.0f%%, value %.0f%%", static_cast<double>(v.s * 100.0f), static_cast<double>(v.v * 100.0f));
+    return (z(std::move(parts)) | size(W, H) | radius(t.rounded(10.0f)) | clip
+            | border(t.stroke(1), colors::black.fade(0.25f))
+            | CursorMod{CursorShape::crosshair} | role(a11y::Role::slider) | label(val) | id_of(id)
+            | on_slide([on, at](Vec2 q) { return on(at(q), true); })
+            | on_release([on, at](const Released& r) { return on(at(r.local), false); })).build();
+}
+
+struct GradientSliderProps {
+    float width = 280.0f;
+    float height = 14.0f;   ///< the bar; the row is the knob's height
+};
+
+/// A bar through `stops` with a knob at `at` (0..1) filled with `knob`:
+/// a hue, an alpha, any one axis. `on(f, held)` gets the place under the pointer.
+template <ControlContext C, class On>
+[[nodiscard]] inline Node gradient_slider(const C& c, std::string_view id, std::span<const GradientStop> stops, float at,
+                                          Color<Srgb> knob, On on, std::string_view name, const GradientSliderProps& p = {}) {
+    const Theme& t = c.theme;
+    const auto nid = node_id(id);
+    const bool grab = c.pressed(nid), hot = grab || c.hovered(nid);
+    const float W = p.width, row = p.height + 8.0f, k = grab ? row + 2.0f : hot ? row + 1.0f : row, span = W - row;
+    auto bar = (node(color_ramp(stops, span + row, p.height)) | radius(p.height * 0.5f) | clip
+                | border(t.stroke(1), colors::black.fade(0.22f)) | absolute(0.0f, (row - p.height) * 0.5f)).build();
+    const float x = row * 0.5f + std::clamp(at, 0.0f, 1.0f) * span;
+    auto dot = (box() | size(k, k) | radius(k * 0.5f) | bg(knob) | border(3.0f, colors::white)
+                | shadow(hot ? 7.0f : 4.0f, colors::black.fade(0.5f), {0.0f, 1.0f}) | absolute(x - k * 0.5f, (row - k) * 0.5f)).build();
+    const auto f_of = [row, span](Vec2 q) { return std::clamp((q.x - row * 0.5f) / span, 0.0f, 1.0f); };
+    return (z(std::move(bar), std::move(dot)) | size(W, row) | pointer_cursor | role(a11y::Role::slider) | label(name) | id_of(id)
+            | on_slide([on, f_of](Vec2 q) { return on(f_of(q), true); })
+            | on_release([on, f_of](const Released& r) { return on(f_of(r.local), false); })).build();
+}
+
+/// Okhsv's hue as a slider: a rainbow whose steps look even.
+template <ControlContext C, class On>
+[[nodiscard]] inline Node hue_slider(const C& c, std::string_view id, const Okhsv& v, On on, const GradientSliderProps& p = {}) {
+    std::array<GradientStop, 25> st{};
+    for (std::size_t i = 0; i < st.size(); ++i) {
+        const float f = static_cast<float>(i) / static_cast<float>(st.size() - 1);
+        st[i] = {f, okhsv_to_srgb({f * 360.0f, 0.85f, 0.95f})};
+    }
+    return gradient_slider(c, id, st, v.h / 360.0f, okhsv_to_srgb({v.h, 0.85f, 0.95f}),
+                           [on, v](float f, bool held) { return on(Okhsv{f * 360.0f, v.s, v.v}, held); }, "hue", p);
 }
 
 // ── a palette slot ────────────────────────────────────────────────────────
