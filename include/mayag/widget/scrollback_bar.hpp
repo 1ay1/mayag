@@ -3,20 +3,28 @@
 //
 //   scrollback_bar(c, "sb", info, height_px)
 //
-//      ┃▬▬▬ ▬▬▬▬▬            ←  history, drawn as its own coloured text runs
-//      ┃▬▬▬▬▬▬ ▬▬            (one bar per line, or per bucket of lines once
-//    ──┼──────────────       the history is taller than the strip)
-//      ┃▬▬ ▬▬▬▬▬▬▬▬▬▬▬▬    ▬ ←  search hits on the right edge
-//     ┌┃──────────────────┐
-//     │┃▬▬▬▬▬ ▬▬▬         │  ←  the viewport: a frame with corner ticks
-//     └┃──────────────────┘
-//      ┃▬▬▬▬▬▬▬▬▬
-//      ^ command spans: green ok, red failed, blue running; a hairline at each prompt
+//      ▏▬▬▬ ▬▬▬▬▬            ←  history, drawn as its own coloured text runs
+//      ▏▬▬▬▬▬▬ ▬▬            (one bar per line, or per bucket of lines once
+//     ──────────────        the history is taller than the strip)
+//      ▏▬▬ ▬▬▬▬▬▬▬▬▬▬▬▬   ┃ ←  search hits on the right edge, merged
+//     ╭┃────────────────╮
+//     │┃▬▬▬▬▬ ▬▬▬         │  ←  the viewport: a lens with a grip; the rest
+//     ╰┃────────────────╯     of the history dimmed around it
+//      ▏▬▬▬▬▬▬▬▬▬
+//      ^ command stripes: green ok, red failed, blue running; a hairline at each prompt
 //
 // Rows are abstract line indices (0 = oldest kept line), so it works with
 // any scrollback store; the app summarises its lines into `runs`. At rest it
-// is a slim strip; `expanded` (the app sets it while the pointer is near)
-// draws the full minimap. The history always spans the full height.
+// is a slim strip (the view a pill in it once you scroll back); `expanded`
+// (the app sets it while the pointer is near) draws the full minimap. The
+// history always spans the full height.
+//
+// It stays legible at any length: marks are merged per pixel row -- a long
+// history has hundreds of prompts, failures and hits on the same few pixels,
+// and one box each drew a wall -- prompt hairlines are drawn only where
+// there's room between them, hits run together into pills, and the command
+// stripes are run-length merged. That also bounds the nodes by the strip's
+// height, not the history's length.
 //
 // Interaction: Pressed / Dragged on node_id(id) carry local.y; the first line
 // to show is scrollback_line_at(info, local.y, height).
@@ -25,6 +33,7 @@
 #include "../render/draw_list.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -69,6 +78,13 @@ struct ScrollbackInfo {
     float width = 84.0f;     ///< when expanded
     float rest_width = 14.0f;
     float line_px = 2.0f;    ///< max px per line
+    // what to draw -- an app's settings (hand: scrollback.minimap_*)
+    bool  text = true;       ///< the history's own text runs (off: marks only, a classic scrollbar)
+    bool  status = true;     ///< each command's stripe down the left: green ok, red failed, blue running
+    bool  prompts = true;    ///< open: a hairline at each prompt, where there's room for one
+    bool  matches = true;    ///< search hits, on the right edge
+    float shade = 0.38f;     ///< open: how far the history outside the view is dimmed (0 none .. 1)
+    float opacity = 0.97f;   ///< open: the map's body over the terminal (0 clear .. 1 solid)
 };
 
 /// The scale: px per line. The history always spans the whole strip, like a
@@ -120,16 +136,20 @@ template <ControlContext C>
     const bool scrolled = s.first + s.visible < s.total;
 
     std::vector<Node> parts;
-    // the body: a hairline down the left, the paper behind when open
-    parts.push_back((box() | size(w, height_px) | bg(open ? mix(paper, ink, 0.035f).fade(0.97f) : paper.fade(0.0f))).build());
+    // the body: the paper behind when open (its opacity the app's), and a
+    // hairline down the left -- with a faint light beside it open, so the
+    // map reads as a panel laid over the text, not a smear on it
+    parts.push_back((box() | size(w, height_px)
+                     | bg(open ? mix(paper, ink, 0.035f).fade(std::clamp(s.opacity, 0.0f, 1.0f)) : paper.fade(0.0f))).build());
     parts.push_back((box() | size(1.0f, height_px) | absolute(0.0f, 0.0f)
                      | bg(mix(paper, ink, open ? 0.16f : 0.07f))).build());
+    if (open) parts.push_back((box() | size(1.0f, height_px) | absolute(1.0f, 0.0f) | bg(ink.fade(0.035f))).build());
 
     // text runs: one bar per minimap row -- hundreds of nodes. Built once per
     // content change (memo), not every frame: scrolling and hovering redraw
     // the frame and marks over the same layer.
     const float x_l = open ? 7.0f : 4.0f, x_r = w - (open ? 6.0f : 3.0f);
-    if (s.buckets > 0) {
+    if (s.text && s.buckets > 0) {
         const float bh = used / static_cast<float>(s.buckets);
         // a line is a thin bar however spread out the history is: text, not blocks
         const float row_h = std::clamp(bh - (bh >= 2.0f ? 0.6f : 0.0f), 0.7f, 2.5f);
@@ -180,64 +200,118 @@ template <ControlContext C>
             parts.push_back(build_runs());
         }
     }
-    // command spans: a status stripe down the left edge. A failure is worth
-    // seeing from across the room; a command still running (it spans to the
-    // last row, often the whole strip) is a tick where it began until the map
-    // opens -- a full accent line read as a stray line down the window's edge.
-    for (const auto& sp : s.spans) {
+    // Everything below is merged per pixel row of the strip: a long history
+    // puts hundreds of prompts, failures and hits on the same few pixels.
+    const int rows_px = std::max(1, static_cast<int>(std::ceil(height_px)));
+    const auto row_of = [&](double line) { return std::clamp(static_cast<int>(line * k), 0, rows_px - 1); };
+
+    // command stripes down the left edge, one state per pixel row (a failure
+    // wins over a running command, which wins over a success), drawn as runs.
+    // A failure is worth seeing from across the room; a command still running
+    // (it spans to the last row, often the whole strip) is a tick where it
+    // began until the map opens -- a full accent line read as the window's edge.
+    if (s.status && !s.spans.empty()) {
         using K = ScrollbackSpan::Kind;
-        const auto col = sp.kind == K::error ? t.danger : sp.kind == K::running ? t.accent : t.success;
-        const float y0 = static_cast<float>(sp.first) * k, y1 = static_cast<float>(sp.last + 1) * k;
-        const float a = sp.kind == K::error ? 0.9f : sp.kind == K::running ? (open ? 0.75f : 0.6f) : (open ? 0.55f : 0.35f);
-        // at rest a running command marks where it began (a tick), not the
-        // whole way down: a full-height stripe read as the window's border
-        const float hgt = sp.kind == K::running && !open ? std::min(y1 - y0, 8.0f) : y1 - y0;
-        parts.push_back((box() | size(2.0f, std::max(hgt, 1.0f)) | absolute(1.0f, y0) | bg(col.fade(a))).build());
-    }
-    // marks: prompts as hairlines across, errors as a red notch, search hits on the right edge
-    for (const auto& m : s.marks) {
-        using K = ScrollbackMark::Kind;
-        const float y = static_cast<float>(m.line) * k;
-        switch (m.kind) {
-            case K::prompt:
-                if (open) parts.push_back((box() | size(w - 4.0f, 1.0f) | absolute(3.0f, y) | bg(mix(paper, ink, 0.22f))).build());
-                break;
-            case K::error:
-                parts.push_back((box() | size(open ? 6.0f : 4.0f, 2.0f) | absolute(1.0f, y) | bg(t.danger)).build());
-                break;
-            case K::match: case K::current_match: {
-                const bool cur = m.kind == K::current_match;
-                const float mw = cur ? (open ? 10.0f : 6.0f) : (open ? 6.0f : 4.0f);
-                parts.push_back((box() | size(mw, 2.0f) | absolute(w - mw, y)
-                                 | bg(cur ? t.warning : t.warning.fade(0.6f))).build());
-                break;
+        std::vector<std::uint8_t> st(static_cast<std::size_t>(rows_px), 0);
+        for (const auto& sp : s.spans) {
+            const int y0 = row_of(sp.first);
+            int y1 = std::max(y0 + 1, std::min(rows_px, static_cast<int>(std::ceil(static_cast<double>(sp.last + 1) * k))));
+            if (sp.kind == K::running && !open) y1 = std::min(y1, y0 + 8);
+            const std::uint8_t v = sp.kind == K::error ? 3 : sp.kind == K::running ? 2 : 1;
+            for (int y = y0; y < y1; ++y) st[static_cast<std::size_t>(y)] = std::max(st[static_cast<std::size_t>(y)], v);
+        }
+        const float sw = open ? 3.0f : 2.0f;
+        for (int y = 0; y < rows_px;) {
+            const std::uint8_t v = st[static_cast<std::size_t>(y)];
+            int e = y + 1;
+            while (e < rows_px && st[static_cast<std::size_t>(e)] == v) ++e;
+            if (v != 0) {
+                const auto col = v == 3 ? t.danger : v == 2 ? t.accent : t.success;
+                const float a = v == 3 ? 0.9f : v == 2 ? (open ? 0.75f : 0.6f) : (open ? 0.5f : 0.32f);
+                parts.push_back((box() | size(sw, static_cast<float>(e - y)) | absolute(1.0f, static_cast<float>(y)) | bg(col.fade(a))).build());
             }
-            case K::bookmark:
-                parts.push_back((box() | size(w - 2.0f, 1.0f) | absolute(1.0f, y) | bg(t.accent)).build());
-                break;
+            y = e;
         }
     }
-    // the viewport: a frame in the accent with a grip down its left edge and
-    // corner ticks (always when open; else only when scrolled back). Open,
-    // the history outside it is shaded, so the lit band reads at a glance
-    // however long the scrollback is.
+
+    // marks: sorted pixel rows per kind
+    std::vector<int> prompt_y, error_y, match_y, book_y;
+    int current_y = -1;
+    for (const auto& m : s.marks) {
+        using K = ScrollbackMark::Kind;
+        const int y = row_of(m.line);
+        switch (m.kind) {
+            case K::prompt: prompt_y.push_back(y); break;
+            case K::error: prompt_y.push_back(y); error_y.push_back(y); break;
+            case K::match: match_y.push_back(y); break;
+            case K::current_match: current_y = y; break;
+            case K::bookmark: book_y.push_back(y); break;
+        }
+    }
+    const auto unique_sorted = [](std::vector<int>& v) { std::ranges::sort(v); v.erase(std::unique(v.begin(), v.end()), v.end()); };
+    unique_sorted(prompt_y); unique_sorted(error_y); unique_sorted(match_y); unique_sorted(book_y);
+    // a hairline at each prompt, open -- only one that stands clear of its
+    // neighbours on both sides: where prompts come every few pixels a line
+    // each is a hatching, not a mark (the stripes and notches still show them)
+    if (open && s.prompts) {
+        for (std::size_t i = 0; i < prompt_y.size(); ++i) {
+            const int y = prompt_y[i];
+            const int before = i > 0 ? y - prompt_y[i - 1] : 1 << 20, after = i + 1 < prompt_y.size() ? prompt_y[i + 1] - y : 1 << 20;
+            if (before < 8 || after < 8) continue;
+            parts.push_back((box() | size(w - 9.0f, 1.0f) | absolute(5.0f, static_cast<float>(y)) | bg(mix(paper, ink, 0.2f))).build());
+        }
+    }
+    // a failed command's prompt: a red notch over its stripe
+    for (const int y : error_y)
+        parts.push_back((box() | size(open ? 6.0f : 4.0f, 2.0f) | absolute(1.0f, static_cast<float>(y)) | bg(t.danger)).build());
+    for (const int y : book_y)
+        parts.push_back((box() | size(w - 2.0f, 1.0f) | absolute(1.0f, static_cast<float>(y)) | bg(t.accent)).build());
+    // search hits: on the right edge, hits within a couple of pixels run
+    // together into one pill; a long run (hits all down a long history) is
+    // thin and faint -- "everywhere" isn't a place -- and the current one
+    // stands out
+    if (s.matches) {
+        const float mw = open ? 4.0f : 3.0f;
+        for (std::size_t i = 0; i < match_y.size();) {
+            std::size_t j = i;
+            while (j + 1 < match_y.size() && match_y[j + 1] - match_y[j] <= 3) ++j;
+            const float y0 = static_cast<float>(match_y[i]), y1 = static_cast<float>(match_y[j]) + 2.0f;
+            const bool longrun = y1 - y0 > 24.0f;
+            const float ww = longrun ? 2.0f : mw;
+            parts.push_back((box() | size(ww, y1 - y0) | absolute(w - ww - 1.0f, y0) | radius(ww * 0.5f)
+                             | bg(t.warning.fade(longrun ? 0.35f : 0.75f))).build());
+            i = j + 1;
+        }
+        if (current_y >= 0) {
+            const float cw = open ? 9.0f : 6.0f;
+            parts.push_back((box() | size(cw, 3.0f) | absolute(w - cw - 1.0f, static_cast<float>(current_y) - 0.5f) | radius(1.5f)
+                             | bg(t.warning)).build());
+        }
+    }
+
+    // the viewport. Open: a lens -- a soft accent wash in a rounded outline,
+    // a grip down its left -- with the history around it dimmed, so the lit
+    // band reads at a glance however long the scrollback is. At rest, once
+    // you've scrolled back: a pill, like a system scrollbar's thumb.
     if (open || scrolled) {
         const float fy = std::clamp(vy + (vh_true - vh) * 0.5f, 0.0f, std::max(height_px - vh, 0.0f));
         const auto tone = t.accent;
         if (open) {
-            parts.push_back((box() | size(w - 1.0f, fy) | absolute(1.0f, 0.0f) | bg(paper.fade(0.38f))).build());
-            parts.push_back((box() | size(w - 1.0f, std::max(height_px - fy - vh, 0.0f)) | absolute(1.0f, fy + vh)
-                             | bg(paper.fade(0.38f))).build());
-        }
-        parts.push_back((box() | size(w - 2.0f, vh) | absolute(1.0f, fy)
-                         | bg(tone.fade(open ? 0.14f : 0.18f))
-                         | border(open ? 1.5f : 1.0f, tone.fade(held ? 1.0f : open ? 0.9f : 0.75f))).build());
-        parts.push_back((box() | size(open ? 3.0f : 2.0f, vh) | absolute(1.0f, fy) | bg(tone)).build());   // the grip
-        if (open) {   // corner ticks: a frame you can read at a glance
-            const float tk = 6.0f;
-            for (float cx : {1.0f, w - 1.0f - tk})
-                for (float cy : {fy - 1.0f, fy + vh - 1.0f})
-                    parts.push_back((box() | size(tk, 2.0f) | absolute(cx, cy) | bg(tone)).build());
+            const float sh = std::clamp(s.shade, 0.0f, 1.0f);
+            if (sh > 0.0f) {
+                parts.push_back((box() | size(w - 2.0f, fy) | absolute(2.0f, 0.0f) | bg(paper.fade(sh))).build());
+                parts.push_back((box() | size(w - 2.0f, std::max(height_px - fy - vh, 0.0f)) | absolute(2.0f, fy + vh)
+                                 | bg(paper.fade(sh))).build());
+            }
+            parts.push_back((box() | size(w - 5.0f, vh) | absolute(3.0f, fy) | radius(4.0f)
+                             | bg(tone.fade(held ? 0.16f : 0.1f))
+                             | border(1.0f, tone.fade(held ? 0.95f : 0.6f))).build());
+            parts.push_back((box() | size(3.0f, std::max(vh - 8.0f, 4.0f)) | absolute(5.0f, fy + std::min(4.0f, vh * 0.25f))
+                             | radius(1.5f) | bg(tone)).build());   // the grip
+        } else {
+            const float pw = std::max(s.rest_width - 6.0f, 3.0f);
+            parts.push_back((box() | size(pw, vh) | absolute(s.rest_width - pw - 2.0f, fy) | radius(pw * 0.5f)
+                             | bg(tone.fade(held ? 0.95f : 0.7f))).build());
         }
     }
     return (z(std::move(parts)) | size(w, height_px) | clip | pointer_cursor
