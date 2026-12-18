@@ -10,6 +10,7 @@
 // border; inner shadows paint after children for the same reason.
 
 #include "../layout/text_metrics.hpp"
+#include "../scene/cascade.hpp"
 #include "../scene/node.hpp"
 #include "draw_list.hpp"
 
@@ -95,6 +96,42 @@ inline void paint_node(const Node& node, DrawList& dl, const PaintOptions& opts,
                        float inherited_opacity, Frame2 xf);
 
 }  // namespace detail
+
+/// What a canvas callback can ask of the painter (DrawList::canvas_context()
+/// during the call): enough to draw text exactly as a text node in its place
+/// would -- the same glyph renderer, opacity, transform and inherited text
+/// style. A widget with thousands of styled runs (a terminal's dense row)
+/// draws them from one canvas instead of a node each.
+struct CanvasContext {
+    const GlyphRenderer* glyphs  = nullptr;
+    float                opacity = 1.0f;   ///< inherited, times the canvas's own
+    float                dpi     = 1.0f;
+    detail::Frame2       xf{};             ///< the canvas's accumulated transform
+    const TextStyle*     text    = nullptr;   ///< the canvas node's cascaded text style
+    Rect                 frame{};          ///< the canvas's own frame, logical px (as laid out)
+};
+
+[[nodiscard]] inline const CanvasContext* canvas_context(const DrawList& dl) noexcept {
+    return static_cast<const CanvasContext*>(dl.canvas_context());
+}
+
+/// From a canvas: draw `s` as a text node with style `own` (its explicit
+/// fields, as the DSL sets them) and frame `box` would be drawn. `box` is in
+/// logical px from the canvas's own top-left. The rest of the style is
+/// inherited from the canvas's, then sized, gridded and faded as paint_node
+/// does. Draws nothing outside a canvas callback.
+inline void canvas_text(DrawList& dl, std::string_view s, const Rect& box, TextStyle own) {
+    const CanvasContext* cx = canvas_context(dl);
+    if (cx == nullptr || cx->glyphs == nullptr || s.empty()) return;
+    if (cx->text != nullptr) cascade_detail::inherit_text(own, *cx->text);
+    TextStyle ts = own;
+    ts.variations.auto_optical_size(own.size);   // logical, before DPI scaling
+    ts.size = own.size * cx->dpi * cx->xf.sy;
+    ts.cell_px = own.cell_px * cx->dpi * cx->xf.sx;
+    ts.color = detail::apply_opacity(own.color, cx->opacity);
+    const Rect at{Vec2{cx->frame.origin.x + box.origin.x, cx->frame.origin.y + box.origin.y}, box.size};
+    cx->glyphs->draw_text(dl, s, cx->xf.map(at.scale(cx->dpi)), ts);
+}
 
 /// Reuse what a memo() subtree painted last frame.
 ///
@@ -345,7 +382,11 @@ inline void paint_node(const Node& node, DrawList& dl, const PaintOptions& opts,
         // No user data: the callback gets the node's own Style, so a stateless
         // function can still be parameterised (and nothing can dangle when
         // the tree is copied).
+        const CanvasContext cx{opts.glyphs, alpha, opts.dpi_scale, xf, &st.text, node.frame()};
+        const void* outer = dl.canvas_context();
+        dl.set_canvas_context(&cx);
         node.canvas()(dl, frame, node.canvas_user() != nullptr ? node.canvas_user() : static_cast<const void*>(&st));
+        dl.set_canvas_context(outer);
     }
 
     if (opts.debug_bounds) {

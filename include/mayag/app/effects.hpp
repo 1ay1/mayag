@@ -269,6 +269,17 @@ struct SetTextLcd {
 };
 using text_lcd = jaal::pure_fx<SetTextLcd, "text_lcd">;
 
+/// The program is behind a flood of input it folds (a terminal under `cat`
+/// of a big file): while on, the host spaces frames so drawing takes at most
+/// a quarter of the time (never closer than a refresh, never further apart
+/// than 100 ms) and the program gets the rest. Input it acts on still draws
+/// at once, and nothing is dropped: a held frame is owed. Off when caught up,
+/// and the owed frame comes at once.
+struct SetBacklog {
+    bool on = false;
+};
+using backlog = jaal::pure_fx<SetBacklog, "backlog">;
+
 /// Every window effect, for a program that wants the whole set.
 template <class Msg>
 using window_cmd = jaal::Cmd<Msg, set_title, write_clipboard, set_fullscreen, set_cursor,

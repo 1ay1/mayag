@@ -373,6 +373,23 @@ class window_host {
         // time too, never earlier than it was (a re-anchor must not step back).
         time_ = std::max(time_, std::chrono::duration<double>(display_time(now) - start_).count());
         struct ArmAfter { window_host& h; ~ArmAfter() { h.pace_clock(); } } arm_after{*this};   // every exit below
+        // The program is behind a flood (SetBacklog): space the frames so
+        // drawing takes at most a quarter of the time, and the rest goes to
+        // folding the flood. A frame that rasterises a screen of glyphs never
+        // seen before (a firehose of CJK, `cat` of a binary) costs tens of
+        // milliseconds; drawn every refresh, it left the program a sliver of
+        // each refresh to fold in, and the flood's writer blocked on the pty
+        // for it. Input the program acted on still draws at once; nothing is
+        // dropped, only spaced: the frame is owed and comes at the deadline.
+        if (backlog_ && now < backlog_until_ && !input_since_render_ && last_draw_ != time_point{}) {
+            const auto gap = std::clamp(last_draw_cost_ * 3, period_,
+                                        std::chrono::duration_cast<duration_t>(std::chrono::milliseconds(100)));
+            if (now < last_draw_ + gap) {
+                hold_until_ = last_draw_ + gap;
+                draw_owed_ = true;
+                return;
+            }
+        }
         // Input that the program acted on, while something animates: its
         // answer usually moves in the frame tick (a smooth scroll, a fade, a
         // drag that scrolls), so waiting for the vblank-grid tick held every
@@ -783,6 +800,13 @@ class window_host {
     void handle(const SetTextLcd& e) {
         lcd_want_ = e.mode == 1 ? typo::LcdMode::rgb : e.mode == 2 ? typo::LcdMode::bgr : typo::LcdMode::off;
         sync_lcd();
+    }
+    void handle(const SetBacklog& e) {
+        backlog_ = e.on;
+        // it lapses unless renewed: a program that stops saying so (its
+        // flood's source went away) never leaves frames spaced
+        backlog_until_ = now_() + std::chrono::duration_cast<duration_t>(std::chrono::milliseconds(250));
+        if (!backlog_) hold_until_ = {};   // caught up: the owed frame comes now
     }
     /// Subpixel text is on when asked for AND this window's renderer can
     /// blend it; checked every pump, because the renderer can change under
@@ -1379,6 +1403,8 @@ class window_host {
         dclock_->boost(want && input_since_render_ && animating());
     }
     static constexpr std::chrono::nanoseconds kPollPeriod{8'000'000};
+    /// A flood's rasterising budget per frame, ms (SetBacklog; FontStack::set_raster_budget).
+    static constexpr double kFloodRasterMs = 4.0;
 
     // For fd-less windows: pump through the context attach() captured.
     struct erased_cx {
@@ -2030,6 +2056,10 @@ class window_host {
         dpi_  = window_.dpi_scale();
 
         if (frame_counter_ == 0) startup::mark("first draw begins");
+        // A flood (SetBacklog): rasterise at most a few ms of new glyphs a
+        // frame; the rest come in the frames after (FontStack::set_raster_budget).
+        cfg_.fonts->set_raster_budget(backlog_ && now_() < backlog_until_ ? kFloodRasterMs : 0.0);
+        const std::uint64_t deferred0 = cfg_.fonts->deferred();
         cfg_.fonts->begin_frame(frame_counter_++);
         FrameTiming frame{};
         frame.coalesced_moves = std::exchange(coalesced_moves_, 0);
@@ -2164,8 +2194,11 @@ class window_host {
             // Reused memo subtrees replay last frame's instances (PaintCache):
             // a typed character repaints its row, not the screen.
             const auto atlas_epoch = [&] { return cfg_.fonts ? cfg_.fonts->atlas().layout_epoch() : 0; };
+            // The frame before skipped glyphs for the budget: its recordings
+            // miss them, so nothing it painted is replayed.
+            const bool owed = std::exchange(glyphs_owed_, false);
             if (memo_on_ && !cfg_.debug_bounds) {
-                paint_cache_.begin_frame(frame_counter_, atlas_epoch());
+                paint_cache_.begin_frame(frame_counter_, owed ? ~0ull : atlas_epoch());
                 po.cache = &paint_cache_;
             }
             render::paint(tree_, draws_, po);
@@ -2182,6 +2215,9 @@ class window_host {
             }
             paint_cache_.end_frame();
             memos_.end_frame();
+            // Glyphs skipped for the flood's budget: owed, so draw again (the
+            // budget resets each frame) until every one is in.
+            if (cfg_.fonts->deferred() != deferred0) glyphs_owed_ = true;
             if (!overlays_.empty()) {
                 auto sorted = overlays_.items();
                 std::stable_sort(sorted.begin(), sorted.end(),
@@ -2240,6 +2276,7 @@ class window_host {
         motion_pending_ = animation_was_requested() || tracked_.animating() ||
                           tip_waiting_ ||
                           geometry_owed ||
+                          glyphs_owed_ ||   // glyphs skipped for a flood's budget come next frame
                           // A `starting(...)` look lasts exactly one frame;
                           // the next one is owed or it would stick forever.
                           starting_pending_;
@@ -2274,6 +2311,9 @@ class window_host {
             startup::mark("first frame presented");
         }
         latency_.record(frame);
+        // The frame's own CPU work, not its wall time: a present that waits
+        // for the vblank is not a cost a flood should space frames by.
+        last_draw_cost_ = std::chrono::duration_cast<duration_t>(std::chrono::duration<double, std::milli>(frame.cpu_ms()));
         // MAYAG_SLOW_MS=N: every frame whose CPU work took over N ms, by stage.
         static const double slow_ms = [] { const char* e = std::getenv("MAYAG_SLOW_MS"); return e ? std::atof(e) : 0.0; }();
         if (slow_ms > 0.0 && frame.cpu_ms() > slow_ms)
@@ -2346,6 +2386,9 @@ class window_host {
     int                 draws_in_slot_ = 0;     // frames drawn in drawn_slot_
     bool                tick_pending_ = false;  // a frame tick was dispatched; draw it next
     time_point   last_draw_{};
+    duration_t   last_draw_cost_{};         // how long the last draw took (SetBacklog spaces frames by it)
+    bool         backlog_ = false;          // SetBacklog: the program is behind a flood
+    time_point   backlog_until_{};          // ...until then, unless renewed
     time_point   hold_until_{};             // a draw held behind a full queue (see present())
     pacing::Hold<time_point> hold_;         // a held draw's deadline, decided once (pacing rule 1)
     time_point   held_since_{};
@@ -2476,6 +2519,7 @@ class window_host {
     static constexpr int kGeometryRetries = 4;
     int                 geometry_streak_ = 0;
     bool                geometry_warned_ = false;
+    bool                glyphs_owed_ = false;   // the last frame skipped glyphs for a flood's budget
 };
 
 }  // namespace mayag

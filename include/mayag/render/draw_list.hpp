@@ -291,6 +291,16 @@ class DrawList {
         }
     }
 
+    // ── the canvas being painted ───────────────────────────────────────
+
+    /// What the painter knows while a canvas callback runs (render::
+    /// CanvasContext: the glyph renderer, the inherited opacity, the frame's
+    /// transform, the cascaded text style), so a canvas can draw text exactly
+    /// as a text node there would. Opaque here: the painter owns the type.
+    /// Null outside a canvas callback.
+    void set_canvas_context(const void* c) noexcept { canvas_context_ = c; }
+    [[nodiscard]] const void* canvas_context() const noexcept { return canvas_context_; }
+
     // ── emission ────────────────────────────────────────────────────────
 
     void push(const Instance& inst, std::uint32_t texture = 0,
@@ -627,6 +637,7 @@ class DrawList {
     }
 
     std::vector<Instance> instances_;
+    const void*           canvas_context_ = nullptr;   // see set_canvas_context
     Color<Srgb>           last_srgb_{0.0f, 0.0f, 0.0f, 0.0f};
     Vec4                  last_premul_{0.0f, 0.0f, 0.0f, 0.0f};
     std::vector<Batch>    batches_;

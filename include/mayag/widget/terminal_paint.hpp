@@ -24,12 +24,14 @@
 #include "control.hpp"
 #include "../layout/text_metrics.hpp"
 #include "../render/draw_list.hpp"
+#include "../render/painter.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -444,10 +446,15 @@ struct TermRowPaint {
     struct Fill { int c0 = 0, c1 = 0; Color<Srgb> col; };
     struct Cell { int at = 0; char32_t cp = 0; Color<Srgb> col; };   ///< at: the column
     struct Line { int c0 = 0, c1 = 0; Deco kind = Deco::single; Color<Srgb> col; };
+    /// A shaped run, drawn as the text node it stands for would be
+    /// (render::canvas_text): `x` logical px from the canvas's left, `w` its
+    /// cells' width, `st` its own style (what the DSL modifiers set).
+    struct Text { std::string s; float x = 0.0f, w = 0.0f; TextStyle st; };
     std::vector<Fill> fills;   ///< backgrounds
     std::vector<Cell> cells;   ///< drawn characters (term_drawn)
     std::vector<Line> lines;   ///< decorations
-    [[nodiscard]] bool empty() const noexcept { return fills.empty() && cells.empty() && lines.empty(); }
+    std::vector<Text> texts;   ///< glyph runs
+    [[nodiscard]] bool empty() const noexcept { return fills.empty() && cells.empty() && lines.empty() && texts.empty(); }
 };
 
 namespace term_detail {
@@ -464,6 +471,10 @@ inline void paint_row(DrawList& dl, const Rect& f, const void* user) {
         if (x1 > x0 && y1 > y0) dl.fill_rect(Rect::from_bounds({x0, y0}, {x1, y1}), c);
     };
     for (const auto& b : p.fills) R(X(b.c0), top, X(b.c1), bot, b.col);
+    // glyph runs: one canvas for a row's runs, not a node (and its style,
+    // cascade, layout and hit ids) per run -- a row where every cell has its
+    // own colours (vtebench's dense_cells) built ~300 nodes
+    for (const auto& t : p.texts) render::canvas_text(dl, t.s, Rect{t.x, 0.0f, t.w, m.cell_h}, t.st);
 
     const float t = std::max(1.0f, std::round(m.underline_size * k));     // the font's stroke weight
     for (const auto& c : p.cells) term_paint_cell(dl, c.cp, X(c.at), top, X(c.at + 1) - X(c.at), bot - top, t, c.col);

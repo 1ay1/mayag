@@ -320,9 +320,10 @@ template <ControlContext C>
         // ── backgrounds: merged runs of equal colour, painted with the
         // drawn characters and decorations by the row's canvases ──
         auto below = std::make_shared<TermRowPaint>();   // under the text: backgrounds
+        auto glyphs = std::make_shared<TermRowPaint>();  // the text: shaped runs
         auto over = std::make_shared<TermRowPaint>();    // above it: drawn characters, decorations
-        below->m = over->m = cm;
-        below->cols = over->cols = g.cols;
+        below->m = glyphs->m = over->m = cm;
+        below->cols = glyphs->cols = over->cols = g.cols;
         const std::size_t below_at = layers.size();
         int run_start = 0;
         Color<Srgb> run_bg{};
@@ -410,7 +411,10 @@ template <ControlContext C>
                 }
             }
             constexpr int kGap = 4;   // this many blank cells end a segment
-            // One shaped node: `cells` columns from `col`, nudged by `shift`, at `scale` of the size.
+            // One shaped run: `cells` columns from `col`, nudged by `shift`, at
+            // `scale` of the size -- painted by the row's glyph canvas exactly
+            // as a text node there would be (render::canvas_text), with the
+            // style these modifiers give one.
             const auto emit = [&](std::string text, int col, int cells, float shift, float scale = 1.0f) {
                 // The line box is exactly the cell: the baseline lands where
                 // text_first_baseline puts it for a box `ch` tall (half the
@@ -419,16 +423,15 @@ template <ControlContext C>
                 // The grid is cells, not text roles: its size IS the cell metric (cw, ch are
                 // measured from o.font_size), so it is never a tier and never snapped.
                 const float fs = o.font_size * scale;
-                auto t = text_owned(std::move(text)) | font(fs) | family(o.family) | fg(fa) | ligatures(o.ligatures)
-                       | clip_text
-                       | cell_grid(cw)   // every cluster exactly its cells: a fallback glyph never shifts the row
-                       | line_height(ch / fs)
-                       | (((a.flags & term_attr::bold) != 0) ? bold : weight(FontWeight::regular));
-                Node n = t.build();
-                if ((a.flags & term_attr::italic) != 0) n.style().text.italic = true;
+                Style run;
+                font(fs).apply(run); family(o.family).apply(run); fg(fa).apply(run); ligatures(o.ligatures).apply(run);
+                clip_text.apply(run);
+                cell_grid(cw).apply(run);   // every cluster exactly its cells: a fallback glyph never shifts the row
+                line_height(ch / fs).apply(run);
+                (((a.flags & term_attr::bold) != 0) ? bold : weight(FontWeight::regular)).apply(run);
+                if ((a.flags & term_attr::italic) != 0) run.text.italic = true;
                 const float w = static_cast<float>(std::max(cells, 1)) * cw;
-                layers.push_back((h(node(std::move(n))) | size(w + cw, ch) | align(Align::center)
-                                  | absolute(col_x(col) + shift, y)).build());
+                glyphs->texts.push_back({std::move(text), col_x(col) + shift - ox, w, run.text});
             };
             int s = c0;
             while (!hidden_run && s < c1) {
@@ -542,6 +545,7 @@ template <ControlContext C>
                 layers.erase(layers.begin(), layers.begin() + static_cast<std::ptrdiff_t>(below_at));
             else if (!below->empty())
                 layers.insert(layers.begin() + static_cast<std::ptrdiff_t>(below_at), term_row_canvas(std::move(below), ox, y));
+            if (!glyphs->empty()) layers.push_back(term_row_canvas(std::move(glyphs), ox, y));
             if (!over->empty()) layers.push_back(term_row_canvas(std::move(over), ox, y));
         }
         // sized by the GRID, not the view: a view resized around an unchanged

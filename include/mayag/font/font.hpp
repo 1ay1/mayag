@@ -39,6 +39,7 @@
 
 #include <atomic>
 #include <algorithm>
+#include <chrono>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -1486,6 +1487,7 @@ class FontStack : public Shaper {
 
     void begin_frame(std::uint64_t frame) {
         atlas_.set_frame(frame);
+        raster_spent_ = 0.0;
         if (frame % 120 == 0) atlas_.collect(config_.glyph_ttl_frames);
         atlas_.maintain();   // move glyphs only here, before anything paints
         shapes_.with([](ShapeCache& c, std::uint64_t f, std::uint64_t ttl) {
@@ -1493,6 +1495,16 @@ class FontStack : public Shaper {
             if (f % 120 == 0) c.evict(f, ttl);
         }, frame, std::uint64_t{config_.glyph_ttl_frames});
     }
+
+    /// A frame's rasterising budget, ms (0: none, the default). Once a frame
+    /// has spent it, a glyph not yet in the atlas is skipped -- glyph()
+    /// returns nullptr -- and counted in deferred(); the host draws again and
+    /// the glyph comes in a later frame. For floods only (mayag SetBacklog):
+    /// a screen of glyphs never seen before (CJK pouring past) took 100-230
+    /// ms to rasterise in one frame, and everything waited behind it.
+    void set_raster_budget(double ms) noexcept { raster_budget_ = ms; }
+    /// How many glyphs were skipped for the budget so far (it only grows).
+    [[nodiscard]] std::uint64_t deferred() const noexcept { return deferred_; }
 
     /// Which face can render `codepoint`, and its glyph id.
     [[nodiscard]] std::pair<std::size_t, std::uint16_t>
@@ -2173,6 +2185,15 @@ class FontStack : public Shaper {
 
         if (const CachedGlyph* hit = atlas_.find(key)) return hit;
 
+        // Not in the atlas: rasterising it is the expensive part. Over a
+        // flood's budget it waits for a later frame (set_raster_budget).
+        if (raster_budget_ > 0.0 && raster_spent_ >= raster_budget_) { ++deferred_; return nullptr; }
+        struct Spend {
+            double& spent;
+            std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+            ~Spend() { spent += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); }
+        } spend{raster_spent_};
+
         if (native_face) {
             const float phase = static_cast<float>(x_phase) / static_cast<float>(subpixel_phases_for(size_px));
             const float quantised = size_of_bucket(key.size_bucket);
@@ -2419,6 +2440,9 @@ class FontStack : public Shaper {
   private:
     FontConfig                          config_;
     Atlas                               atlas_;
+    double                              raster_budget_ = 0.0;   ///< ms a frame may rasterise (set_raster_budget)
+    double                              raster_spent_ = 0.0;    ///< ...spent this frame
+    std::uint64_t                       deferred_ = 0;          ///< glyphs skipped for it, ever
     std::vector<std::shared_ptr<Face>>  faces_;
     /// Variable-face instances by (face, axis values): see instance_for.
     struct InstanceKey {
@@ -3048,11 +3072,13 @@ class StackGlyphRenderer final : public render::GlyphRenderer {
         std::vector<const CachedGlyph*> used;
         rec_ = &used;
         const std::size_t first = dl.size();
+        const std::uint64_t deferred0 = stack_->deferred();
         draw_uncached(dl, s, box, st);
         rec_ = nullptr;
         // A run that moved the atlas mid-draw holds stale uvs (the host
-        // redraws such a frame): not worth keeping.
-        if (atlas.layout_epoch() != epoch) return;
+        // redraws such a frame), and one that skipped glyphs for the frame's
+        // rasterising budget is missing them: neither is worth keeping.
+        if (atlas.layout_epoch() != epoch || stack_->deferred() != deferred0) return;
         Run& r = runs_[h];
         r.text.assign(s); r.style = st; r.size = box.size; r.frac = frac; r.origin = whole;
         r.epoch = epoch; r.gen = gen; r.frame = now;
