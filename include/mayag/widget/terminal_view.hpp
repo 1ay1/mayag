@@ -134,7 +134,7 @@ struct TermTheme {
     /// background: faint text on a program's panel dims toward the panel.
     float         faint = 0.6f;
     /// >1: a glyph whose colours BOTH come from the palette (the default, an
-    /// index) and are indistinguishable on each other -- under 1.5:1, the
+    /// index) and are indistinguishable on each other -- under 2:1, the
     /// same slot as text and as ground, a scheme whose bright black is its
     /// black -- is lifted to this contrast, its hue kept (Windows Terminal's
     /// adjustIndistinguishableColors "indexed"). A program that named a true
@@ -399,7 +399,7 @@ template <ControlContext C>
                     // against the cell's own background (inverse: its fg colour); the
                     // last pair is remembered -- a run's cells share both colours
                     float want = th.min_contrast > 1.0f && shown ? th.min_contrast : 1.0f;
-                    if (fix_pair && want < th.distinguish && contrast_ratio(f, b) < 1.5f) want = th.distinguish;
+                    if (fix_pair && want < th.distinguish && contrast_ratio(f, b) < 2.0f) want = th.distinguish;
                     if (want > 1.0f) {
                         if (!(f == mc_in_f) || !(b == mc_in_b) || mc_want != want) { mc_in_f = f; mc_in_b = b; mc_want = want; mc_out = legible(f, b, want); }
                         f = mc_out;
