@@ -73,7 +73,7 @@ struct TermCell {
     bool          default_fg = true, default_bg = true;
     std::uint16_t flags = 0;
     TermUnderline ul_style = TermUnderline::none;
-    std::uint32_t ul_color = 0;        ///< 0: same as fg
+    std::uint32_t ul_color = 0;        ///< 0: same as fg (black: 0x01000000, a bit above the colour says "set")
     std::uint8_t  width = 1;           ///< 2 left half of a wide char, 0 right half
     std::uint16_t link = 0;            ///< hyperlink id, 0 none
 };
@@ -115,7 +115,7 @@ struct TermGrid {
 /// Colours of the terminal surface.
 struct TermTheme {
     std::uint32_t fg = 0xC0CAF5, bg = 0x1A1B26, cursor = 0xC0CAF5, cursor_text = 0x1A1B26;
-    std::uint32_t selection_bg = 0x33467C, selection_fg = 0;   ///< 0: keep the cell's fg
+    std::uint32_t selection_bg = 0x33467C, selection_fg = 0;   ///< 0: keep the cell's fg (black: 0x01000000, any bit above the 24 colour bits says "set")
     std::uint32_t match_bg = 0x3D59A1, match_current_bg = 0xE0AF68, match_current_fg = 0x1A1B26;
     std::uint32_t hint_bg = 0xE0AF68, hint_fg = 0x1A1B26, hint_typed_fg = 0x8C4351;
     std::uint32_t mark_prompt = 0x565F89, mark_ok = 0x9ECE6A, mark_error = 0xF7768E, mark_running = 0x7AA2F7;

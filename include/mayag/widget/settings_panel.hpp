@@ -70,12 +70,16 @@ struct SettingSpec {
         toggle,   ///< switch
         choice,   ///< a few options: segmented
         cycle,    ///< many options: a searchable select
+        page,     ///< a whole page the app draws (SettingsPanelProps::page_body); this row only stands for it
     };
     std::string section;            ///< group ("font"): a heading on its page
     std::string section_icon;       ///< a glyph for the group (Nerd Font / any)
     /// The sidebar entry this row lives on ("Appearance"). Rows of one page
     /// must be contiguous. Empty everywhere: one page per section, as before.
     std::string page;
+    /// Sidebar order: this page goes right after that one, wherever its rows
+    /// sit in the table (empty: in the order the page first appears).
+    std::string page_after;
     Icon        page_icon = Icon::count_;   ///< drawn in the sidebar; count_ = none
     std::string key;                ///< config key ("line_height"); unique within its section
     std::string label;              ///< display title; empty: derived from key ("Line height")
@@ -129,6 +133,10 @@ struct SettingsPanelProps {
     std::string brand = "\u276F_";  ///< the logo tile's glyphs
     std::optional<Node> logo;       ///< a drawn logo instead of the glyph tile (any size)
     std::optional<Node> wordmark;   ///< a landscape logo: it stands in for the tile and the title, the subtitle under it
+    /// The body of a page the app draws (its row is SettingSpec::Kind::page):
+    /// shown under the page's title while that page is selected. Build it
+    /// only then -- it is ignored on every other page.
+    std::optional<Node> page_body;
     std::string footer;             ///< e.g. the config file path
     float       width = 900.0f, height = 620.0f;
     /// The panel IS a window (a settings window): it fills it edge to edge,
@@ -165,6 +173,7 @@ inline constexpr std::size_t kSetMenuPart = 0x7FFF0000u;
 
 [[nodiscard]] inline bool setting_matches(const SettingSpec& s, std::string_view query) {
     if (query.empty()) return true;
+    if (s.kind == SettingSpec::Kind::page) return false;   // no row of its own to show
     const auto low = [](std::string_view v) {
         std::string o;
         for (char ch : v) o.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
@@ -197,8 +206,12 @@ inline constexpr std::size_t kSetMenuPart = 0x7FFF0000u;
         seen.push_back(k);
         return seen.size() - 1;
     };
-    std::vector<std::pair<std::size_t, std::size_t>> key(specs.size());
-    for (std::size_t i = 0; i < specs.size(); ++i) key[i] = {rank(pages, setting_page(specs, i)), rank(sections, specs[i].section)};
+    std::vector<std::pair<double, std::size_t>> key(specs.size());
+    for (std::size_t i = 0; i < specs.size(); ++i) key[i] = {static_cast<double>(rank(pages, setting_page(specs, i))), rank(sections, specs[i].section)};
+    for (std::size_t i = 0; i < specs.size(); ++i)   // a page placed after another: just behind it
+        if (!specs[i].page_after.empty())
+            if (const auto it = std::find(pages.begin(), pages.end(), std::string_view{specs[i].page_after}); it != pages.end())
+                key[i].first = static_cast<double>(it - pages.begin()) + 0.5;
     std::vector<std::size_t> v(specs.size());
     for (std::size_t i = 0; i < v.size(); ++i) v[i] = i;
     std::stable_sort(v.begin(), v.end(), [&](std::size_t a, std::size_t b) { return key[a] < key[b]; });
@@ -424,6 +437,7 @@ inline void ensure_visible_selection(SettingsPanelState& st, const std::vector<S
     if (at < 0) return std::nullopt;
     const std::size_t i = vis[static_cast<std::size_t>(at)];
     const SettingSpec& s = specs[i];
+    if (s.kind == SettingSpec::Kind::page) return std::nullopt;   // the app's page has the rest of the keys
     const int mult = m.shift ? 10 : 1;
     switch (k) {
         case Key::right: return SettingsOp{[i, mult](SettingsPanelState& x) { x.out.push_back({E::Op::step, i, 0.0f, mult}); }};
@@ -603,7 +617,9 @@ template <ControlContext C, class On>
     // Window"): a map of the page before the first row. Searching: what
     // was found, and for what.
     std::string subtitle;
+    const bool custom = !searching && has_sel && specs[static_cast<std::size_t>(st.selected)].kind == SettingSpec::Kind::page;
     if (searching) subtitle = st.query.empty() ? std::string{"type to filter every page"} : "matching \u201C" + st.query + "\u201D on every page";
+    else if (custom) subtitle = specs[static_cast<std::size_t>(st.selected)].hint;
     else {
         std::size_t groups = 0, changed = 0;
         std::string names;
@@ -625,6 +641,10 @@ template <ControlContext C, class On>
                         text_owned(subtitle) | font(t.type(Tier::small)) | fg(muted) | ellipsis | width(pct(100)))
                       | gap(4.0f) | justify(Justify::end) | height(kSetPageH) | pad(0, 4.0f, 6.0f, 4.0f) | width(pct(100))).build());
     std::size_t k = 0;
+    if (custom) {   // the app's own page: its body, no rows
+        k = vis.size();
+        if (p.page_body) blocks.push_back(*p.page_body);
+    }
     while (k < vis.size()) {
         const SettingSpec& first = specs[vis[k]];
         std::vector<Node> rows;
@@ -725,6 +745,7 @@ template <ControlContext C, class On>
                     }
                     break;
                 }
+                case SettingSpec::Kind::page: break;   // never a row: its page draws itself
             }
 
             const auto xid = part_id(rid, 9);

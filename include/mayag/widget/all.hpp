@@ -27,6 +27,7 @@
 #include "checkbox.hpp"
 #include "code_view.hpp"
 #include "color_swatch.hpp"
+#include "color_picker.hpp"
 #include "command_block.hpp"
 #include "completion_menu.hpp"
 #include "confirm_dialog.hpp"

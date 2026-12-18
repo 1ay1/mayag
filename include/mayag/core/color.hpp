@@ -376,6 +376,74 @@ template <ColorSpace S>
     return darker ? colors::black.fade(fg.a) : colors::white.fade(fg.a);
 }
 
+// ── gamut ────────────────────────────────────────────────────────────────────
+// Oklch reaches colours sRGB can't show; `.to<Srgb>()` clamps each channel,
+// which shifts the hue. A picker wants to know where the edge is, and to land
+// on it the way CSS Color 4 does: lightness and hue kept, chroma reduced.
+
+namespace detail {
+/// Oklab to linear sRGB without the clamp: out of [0, 1] = out of gamut.
+[[nodiscard]] constexpr Color<Linear> oklab_to_linear_unclamped(Color<Oklab> c) noexcept {
+    const float l_ = c.c0 + 0.3963377774f * c.c1 + 0.2158037573f * c.c2;
+    const float m_ = c.c0 - 0.1055613458f * c.c1 - 0.0638541728f * c.c2;
+    const float s_ = c.c0 - 0.0894841775f * c.c1 - 1.2914855480f * c.c2;
+    const float l = l_ * l_ * l_, m = m_ * m_ * m_, s = s_ * s_ * s_;
+    return {4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s,
+            -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s,
+            -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s, c.a};
+}
+}  // namespace detail
+
+/// Whether an Oklch colour is inside sRGB (to a hair: float round-off at the edge).
+[[nodiscard]] constexpr bool in_srgb_gamut(Color<Oklch> c) noexcept {
+    const auto l = detail::oklab_to_linear_unclamped(c.to<Oklab>());
+    constexpr float e = 2e-5f;
+    return l.c0 >= -e && l.c0 <= 1.0f + e && l.c1 >= -e && l.c1 <= 1.0f + e && l.c2 >= -e && l.c2 <= 1.0f + e;
+}
+
+/// The most chroma sRGB holds at this lightness and hue (bisection, ~1e-6).
+[[nodiscard]] constexpr float max_srgb_chroma(float l, float h) noexcept {
+    float lo = 0.0f, hi = 0.4f;
+    for (int i = 0; i < 22; ++i) {
+        const float mid = (lo + hi) * 0.5f;
+        (in_srgb_gamut({l, mid, h, 1.0f}) ? lo : hi) = mid;
+    }
+    return lo;
+}
+
+/// An Oklch colour in sRGB: inside the gamut as is; outside, its chroma
+/// reduced to the edge, lightness and hue kept (CSS Color 4's gamut mapping,
+/// by bisection on chroma).
+[[nodiscard]] constexpr Color<Srgb> gamut_map(Color<Oklch> c) noexcept {
+    c.c0 = num::saturate(c.c0);
+    c.c1 = num::max(c.c1, 0.0f);
+    if (!in_srgb_gamut(c)) c.c1 = num::min(c.c1, max_srgb_chroma(c.c0, c.c2));
+    return c.to<Srgb>();
+}
+
+/// APCA lightness contrast (APCA-W3 0.0.98G) of `text` on `bg`: Lc about
+/// 106 (black on white) to -108 (white on black); its sign is the polarity.
+/// Read |Lc|: 90 fluent body text, 75 body text, 60 content, 45 large or
+/// heavy text, 30 the least for any text, 15 the least for anything seen.
+template <ColorSpace A, ColorSpace B>
+[[nodiscard]] constexpr float apca_contrast(Color<A> text, Color<B> bg) noexcept {
+    const auto y = [](const Color<Srgb>& s) {
+        // APCA's own luminance: a plain 2.4 power, a soft clamp near black
+        float v = 0.2126729f * num::pow(num::saturate(s.c0), 2.4f) + 0.7151522f * num::pow(num::saturate(s.c1), 2.4f) +
+                  0.0721750f * num::pow(num::saturate(s.c2), 2.4f);
+        if (v < 0.022f) v += num::pow(0.022f - v, 1.414f);
+        return v;
+    };
+    const float yt = y(text.template to<Srgb>()), yb = y(bg.template to<Srgb>());
+    if (num::abs(yb - yt) < 0.0005f) return 0.0f;
+    if (yb > yt) {   // dark text on a light ground
+        const float s = (num::pow(yb, 0.56f) - num::pow(yt, 0.57f)) * 1.14f;
+        return s < 0.1f ? 0.0f : (s - 0.027f) * 100.0f;
+    }
+    const float s = (num::pow(yb, 0.65f) - num::pow(yt, 0.62f)) * 1.14f;   // light text on a dark ground
+    return s > -0.1f ? 0.0f : (s + 0.027f) * 100.0f;
+}
+
 // ── packing for upload ──────────────────────────────────────────────────
 
 /// Pack to 0xAABBGGRR — the byte order every GPU API calls RGBA8_UNORM on a
@@ -406,6 +474,10 @@ static_assert(pack_rgba8(colors::white) == 0xFFFFFFFF);
 static_assert(pack_rgba8(colors::black) == 0xFF000000);
 static_assert(contrast_ratio(colors::black, colors::white) > 20.9f);
 static_assert(luminance(colors::white) > 0.99f);
+static_assert(in_srgb_gamut(colors::red.to<Oklch>()) && !in_srgb_gamut(oklch(0.5f, 0.35f, 140.0f)));
+static_assert(near(gamut_map(oklch(0.7f, 0.4f, 150.0f)).to<Oklch>().c0, 0.7f, 5e-3f));   // lightness kept
+static_assert(num::abs(apca_contrast(colors::black, colors::white) - 106.04f) < 0.6f);
+static_assert(num::abs(apca_contrast(colors::white, colors::black) + 107.88f) < 0.6f);
 
 // The whole point of Oklch mixing: red -> blue must not pass through grey.
 constexpr auto muddy = mix(colors::red.to<Linear>(), colors::blue.to<Linear>(), 0.5f);

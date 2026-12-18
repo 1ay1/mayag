@@ -39,6 +39,8 @@ enum class Icon : std::uint8_t {
     panel_left, panel_right, panel_bottom, split_h, split_v, maximize, layout,
     // status
     circle_alert, circle_x, triangle_alert, info, bell, sparkles, clock, home, arrow_up, arrow_down, power,
+    // colour
+    palette,
     count_
 };
 
@@ -121,6 +123,7 @@ inline const Prog& program(Icon i) {
         /* arrow_up */    {L, 8.f, 14.f, 8.f, 2.5f, P, 2, 3.5f, 7.f, 8.f, 2.5f, 12.5f, 7.f, END},
         /* arrow_down */  {L, 8.f, 2.f, 8.f, 13.5f, P, 2, 3.5f, 9.f, 8.f, 13.5f, 12.5f, 9.f, END},
         /* power */       {A, 8.f, 8.75f, 5.5f, 0.86f, 0.78f, L, 8.f, 1.75f, 8.f, 7.5f, END},
+        /* palette */     {A, 8.f, 8.f, 6.25f, 0.08f, 0.84f, P, 2, 13.9f, 10.f, 11.f, 10.f, 9.8f, 12.2f, D, 4.9f, 8.5f, 1.05f, D, 6.2f, 5.f, 1.05f, D, 9.6f, 4.5f, 1.05f, D, 12.f, 6.6f, 1.05f, END},
     };
     return k[static_cast<int>(i)];
 }
@@ -209,7 +212,7 @@ template <ControlContext C>
         "chevron_down", "chevron_right", "chevron_left", "chevron_up", "close", "plus", "minus", "check", "more", "more_vertical",
         "menu", "settings", "command", "filter", "refresh", "undo", "external", "copy", "trash", "pencil", "eye", "pin", "star",
         "panel_left", "panel_right", "panel_bottom", "split_h", "split_v", "maximize", "layout",
-        "circle_alert", "circle_x", "triangle_alert", "info", "bell", "sparkles", "clock", "home", "arrow_up", "arrow_down", "power"};
+        "circle_alert", "circle_x", "triangle_alert", "info", "bell", "sparkles", "clock", "home", "arrow_up", "arrow_down", "power", "palette"};
     const auto k = static_cast<std::size_t>(i);
     return k < std::size(n) ? n[k] : "?";
 }
