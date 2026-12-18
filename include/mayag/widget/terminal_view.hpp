@@ -43,7 +43,9 @@ namespace term_attr {
 inline constexpr std::uint16_t bold = 1 << 0, dim = 1 << 1, italic = 1 << 2, inverse = 1 << 3,
                                hidden = 1 << 4, strike = 1 << 5, overline = 1 << 6, link = 1 << 7,
                                blink = 1 << 8,   ///< SGR 5/6: drawn only in TermViewOptions::text_blink_on
-                               exact = 1 << 9;   ///< the foreground is a colour the program chose exactly (true colour, 256-colour cube): bold never brightens it
+                               exact = 1 << 9,   ///< the foreground is a colour the program chose exactly (true colour, 256-colour cube): bold never brightens it
+                               rgb_fg = 1 << 10, ///< the foreground is a true colour (not the default or a palette index)
+                               rgb_bg = 1 << 11; ///< the background is a true colour
 }
 enum class TermUnderline : std::uint8_t { none, single, double_, curly, dotted, dashed };
 enum class TermCursorShape : std::uint8_t { block, beam, underscore };
@@ -126,6 +128,18 @@ struct TermTheme {
     /// lightness moves, and only as far as it must -- a program's yellow on
     /// a white scheme stays yellow and becomes readable. 1 = off.
     float         min_contrast = 1.0f;
+    /// Faint (SGR 2) text: how far it stays from the colour behind it, 0..1
+    /// (kitty's dim_opacity, Ghostty's faint-opacity). Mixed in Oklab, so
+    /// every hue dims by the same perceived step, against the cell's own
+    /// background: faint text on a program's panel dims toward the panel.
+    float         faint = 0.6f;
+    /// >1: a glyph whose colours BOTH come from the palette (the default, an
+    /// index) and are indistinguishable on each other -- under 1.5:1, the
+    /// same slot as text and as ground, a scheme whose bright black is its
+    /// black -- is lifted to this contrast, its hue kept (Windows Terminal's
+    /// adjustIndistinguishableColors "indexed"). A program that named a true
+    /// colour meant it: never touched. 0 = off.
+    float         distinguish = 0.0f;
 };
 
 struct TermViewOptions {
@@ -229,6 +243,17 @@ template <class C>
     return false;
 }
 
+/// A glyph that draws a SHAPE in its colour rather than a letter: box drawing,
+/// block elements, braille, Powerline. A TUI paints a groove or a half-block
+/// picture with them in the same colour as the ground on purpose; lifting
+/// that colour would draw a seam, so `distinguish` leaves them be.
+[[nodiscard]] inline bool drawn_shape(const std::string& t) noexcept {
+    if (t.size() != 3) return false;
+    const auto u = [&](std::size_t i) { return static_cast<unsigned char>(t[i]); };
+    const char32_t cp = static_cast<char32_t>((u(0) & 0x0F) << 12 | (u(1) & 0x3F) << 6 | (u(2) & 0x3F));
+    return (cp >= 0x2500 && cp <= 0x259F) || (cp >= 0x2800 && cp <= 0x28FF) || (cp >= 0xE0B0 && cp <= 0xE0D7);
+}
+
 }  // namespace detail
 
 template <ControlContext C>
@@ -276,7 +301,7 @@ template <ControlContext C>
          .add(static_cast<int>(o.family)).add(o.ligatures).add(o.font_key).add(g.hover_link).add(g.cols)
          .add(th.fg).add(th.bg).add(th.selection_bg).add(th.selection_fg).add(th.match_bg).add(th.match_current_bg)
          .add(th.match_current_fg).add(th.link).add(th.bold_brighten).add(th.mark_prompt).add(th.mark_ok)
-         .add(th.mark_error).add(th.mark_running).add(th.min_contrast).add(static_cast<int>(o.layer));
+         .add(th.mark_error).add(th.mark_running).add(th.min_contrast).add(th.faint).add(th.distinguish).add(static_cast<int>(o.layer));
         return static_cast<std::uint64_t>(k);
     }();
     // Two rows with equal keys in one frame (blank rows, a repeated line)
@@ -351,6 +376,7 @@ template <ControlContext C>
         // ── glyphs: merged runs of equal style ──
         std::vector<Node> runs;
         Color<Srgb> mc_in_f{-1.0f, 0.0f, 0.0f, 0.0f}, mc_in_b{}, mc_out{};   // min_contrast: the last pair fixed
+        float mc_want = 0.0f;
         int c0 = 0;
         while (c0 < ncols) {
             const TermCell& a = row.cells[static_cast<std::size_t>(c0)];
@@ -363,18 +389,30 @@ template <ControlContext C>
                                     : (cell.default_fg ? rgb_of(th.fg) : rgb_of(cell.fg));
                 f = bright(f, (cell.flags & term_attr::bold) != 0 && (cell.flags & term_attr::exact) == 0);
                 const bool faint = (cell.flags & term_attr::dim) != 0;
-                if (faint || (th.min_contrast > 1.0f && (cell.flags & term_attr::hidden) == 0)) {
+                const bool shown = (cell.flags & term_attr::hidden) == 0;
+                // both colours the palette's (whichever way inverse swaps them): a pair the scheme made, not the program
+                const bool palette_pair = (cell.flags & (term_attr::rgb_fg | term_attr::rgb_bg)) == 0;
+                const bool fix_pair = th.distinguish > 1.0f && palette_pair && shown && !detail::drawn_shape(cell.text);
+                if (faint || fix_pair || (th.min_contrast > 1.0f && shown)) {
                     const auto [has_bg, under] = cell_bg(col);
                     const Color<Srgb> b = has_bg ? under : rgb_of(th.bg);
-                    if (th.min_contrast > 1.0f && (cell.flags & term_attr::hidden) == 0) {
-                        // against the cell's own background (inverse: its fg colour); the
-                        // last pair is remembered -- a run's cells share both colours
-                        if (!(f == mc_in_f) || !(b == mc_in_b)) { mc_in_f = f; mc_in_b = b; mc_out = legible(f, b, th.min_contrast); }
+                    // against the cell's own background (inverse: its fg colour); the
+                    // last pair is remembered -- a run's cells share both colours
+                    float want = th.min_contrast > 1.0f && shown ? th.min_contrast : 1.0f;
+                    if (fix_pair && want < th.distinguish && contrast_ratio(f, b) < 1.5f) want = th.distinguish;
+                    if (want > 1.0f) {
+                        if (!(f == mc_in_f) || !(b == mc_in_b) || mc_want != want) { mc_in_f = f; mc_in_b = b; mc_want = want; mc_out = legible(f, b, want); }
                         f = mc_out;
                     }
-                    // faint: 60% of the way from its background, as xterm and kitty mix it -- an opaque
-                    // colour, so on a translucent window the text does not take on the desktop behind
-                    if (faint) f = Color<Srgb>{b.c0 + (f.c0 - b.c0) * 0.6f, b.c1 + (f.c1 - b.c1) * 0.6f, b.c2 + (f.c2 - b.c2) * 0.6f, f.a};
+                    // faint: th.faint of the way from its background, mixed in Oklab (an even perceived
+                    // step for every hue) -- an opaque colour, so on a translucent window the text does
+                    // not take on the desktop behind
+                    if (faint) {
+                        const float k = th.faint < 0.0f ? 0.0f : th.faint > 1.0f ? 1.0f : th.faint;
+                        const auto fo = f.to<Oklab>(), bo = b.to<Oklab>();
+                        const auto m = Color<Oklab>{bo.c0 + (fo.c0 - bo.c0) * k, bo.c1 + (fo.c1 - bo.c1) * k, bo.c2 + (fo.c2 - bo.c2) * k, f.a}.to<Srgb>();
+                        f = Color<Srgb>{m.c0, m.c1, m.c2, f.a};
+                    }
                 }
                 if (cell.link != 0 && cell.link == g.hover_link) f = rgb_of(th.link);
                 return f;
