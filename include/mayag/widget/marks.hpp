@@ -47,4 +47,44 @@ template <ControlContext C>
     return (z(std::move(parts)) | size(px, px)).build();
 }
 
+/// The landscape logo: "hand" in the same 6 x 8 pixel font, accent -> info
+/// from the first letter to the last, on whatever it sits on. `px` is its
+/// height; it is 27/8 of that wide. res/wordmark.svg (tools/logo.py) is the same.
+template <ControlContext C>
+[[nodiscard]] inline Node hand_wordmark(const C& c, float px) {
+    static constexpr const char* rows[4][8] = {
+        {"XX....", "XX....", "XX....", "XXXXXX", "XX..XX", "XX..XX", "XX..XX", "XX..XX"},   // h
+        {"......", "......", "......", "XXXXXX", "....XX", ".XXXXX", "XX..XX", "XXXXXX"},   // a
+        {"......", "......", "......", "XXXXXX", "XX..XX", "XX..XX", "XX..XX", "XX..XX"},   // n
+        {"....XX", "....XX", "....XX", "XXXXXX", "XX..XX", "XX..XX", "XX..XX", "XXXXXX"},   // d
+    };
+    const Theme& t = c.theme;
+    const float q = px / 8.0f, total = 27.0f;
+    const auto c1 = t.accent, c2 = mix(t.accent, t.info, 0.55f);
+    const auto at = [&](float x) { return mix(c1, c2, std::clamp(x / total, 0.0f, 1.0f)); };
+    std::vector<Node> parts;
+    for (int g = 0; g < 4; ++g) {
+        bool used[8][6] = {};
+        for (int y = 0; y < 8; ++y) {
+            for (int x = 0; x < 6;) {   // a run of lit pixels is one box; equal runs below it join it, so no seams
+                if (rows[g][y][x] != 'X' || used[y][x]) { ++x; continue; }
+                int e = x, y2 = y + 1;
+                while (e < 6 && rows[g][y][e] == 'X') ++e;
+                const auto same = [&](int yy) {
+                    for (int i = std::max(x - 1, 0); i <= std::min(e, 5); ++i) if ((rows[g][yy][i] == 'X') != (i >= x && i < e)) return false;
+                    return true;
+                };
+                while (y2 < 8 && same(y2)) ++y2;
+                for (int yy = y; yy < y2; ++yy) for (int i = x; i < e; ++i) used[yy][i] = true;
+                const float X = static_cast<float>(g * 7 + x), W = static_cast<float>(e - x);
+                const float over = y2 < 8 ? 0.5f : 0.0f;   // under the next row: abutting boxes at fractional pixels leave a hairline
+                parts.push_back((box() | size(W * q, static_cast<float>(y2 - y) * q + over) | absolute(X * q, static_cast<float>(y) * q)
+                                 | linear_gradient(at(X), at(X + W), {0.0f, 0.0f}, {1.0f, 0.0f})).build());
+                x = e;
+            }
+        }
+    }
+    return (z(std::move(parts)) | size(total * q, px)).build();
+}
+
 }  // namespace mayag::dsl

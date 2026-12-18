@@ -128,6 +128,7 @@ struct SettingsPanelProps {
     std::string subtitle;           ///< under the title in the sidebar
     std::string brand = "\u276F_";  ///< the logo tile's glyphs
     std::optional<Node> logo;       ///< a drawn logo instead of the glyph tile (any size)
+    std::optional<Node> wordmark;   ///< a landscape logo: it stands in for the tile and the title, the subtitle under it
     std::string footer;             ///< e.g. the config file path
     float       width = 900.0f, height = 620.0f;
     /// The panel IS a window (a settings window): it fills it edge to edge,
@@ -534,14 +535,19 @@ template <ControlContext C, class On>
                              }});
                          })).build());
     }
-    Node mark = p.logo ? *p.logo
-                       : (h(text_owned(p.brand) | font(t.type(Tier::body)) | semibold | fg(t.on_accent))
-                          | size(26.0f, 26.0f) | center | radius(t.rounded(6.0f)) | bg(t.accent)).build();
-    auto brand = h(node(std::move(mark)),
-                   v(text_owned(p.title) | font(fs * (p.logo ? 1.35f : 1.05f)) | semibold | fg(t.text_primary),
-                     text_owned(p.subtitle) | font(t.type(Tier::small)) | fg(muted))
-                       | gap(1.0f))
-               | gap(12.0f) | align(Align::center) | height(p.logo ? 76.0f : 52.0f) | pad(0, 14.0f);
+    Node brand = [&]() -> Node {
+        if (p.wordmark)   // the landscape logo says the name; the subtitle sits under it
+            return (v(node(std::move(*p.wordmark)), text_owned(p.subtitle) | font(t.type(Tier::small)) | fg(muted))
+                    | gap(7.0f) | align(Align::start) | justify(Justify::center) | height(76.0f) | pad(0, 16.0f)).build();
+        Node mark = p.logo ? *p.logo
+                           : (h(text_owned(p.brand) | font(t.type(Tier::body)) | semibold | fg(t.on_accent))
+                              | size(26.0f, 26.0f) | center | radius(t.rounded(6.0f)) | bg(t.accent)).build();
+        return (h(node(std::move(mark)),
+                  v(text_owned(p.title) | font(fs * (p.logo ? 1.35f : 1.05f)) | semibold | fg(t.text_primary),
+                    text_owned(p.subtitle) | font(t.type(Tier::small)) | fg(muted))
+                      | gap(1.0f))
+                | gap(12.0f) | align(Align::center) | height(p.logo ? 76.0f : 52.0f) | pad(0, 14.0f)).build();
+    }();
     auto sidebar = v(std::move(brand), v(std::move(nav)) | gap(1.0f) | pad(0, 8.0f), spacer(),
                      text_owned(p.footer) | font(t.type(Tier::fine)) | fg(muted) | ellipsis | width(pct(100)) | pad(12.0f, 16.0f))
                  | width(kSetSidebarW) | height(pct(100)) | bg(mix(t.background, t.text_primary, 0.02f))
