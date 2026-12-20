@@ -71,6 +71,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -276,10 +277,19 @@ class Win32Window {
         if (cls == 0) return std::nullopt;
         startup::mark("win32: class registered");
 
-        // Convert the requested LOGICAL size to physical pixels for the
-        // monitor we are about to appear on, then ask for a client area of
-        // exactly that size.
-        const UINT dpi = dpi_for_new_window();
+        // Use the DPI of the saved monitor when restoring a window there, then
+        // request the remembered LOGICAL client size on that monitor.
+        POINT origin{};
+        bool use_saved_position = false;
+        if (cfg.screen_position && std::isfinite(cfg.screen_position->x) && std::isfinite(cfg.screen_position->y) &&
+            cfg.screen_position->x >= -100000.0f && cfg.screen_position->x <= 100000.0f &&
+            cfg.screen_position->y >= -100000.0f && cfg.screen_position->y <= 100000.0f) {
+            origin.x = static_cast<LONG>(std::lround(cfg.screen_position->x));
+            origin.y = static_cast<LONG>(std::lround(cfg.screen_position->y));
+            use_saved_position = ::MonitorFromPoint(origin, MONITOR_DEFAULTTONULL) != nullptr;
+        }
+        const std::optional<POINT> saved_origin = use_saved_position ? std::optional<POINT>{origin} : std::nullopt;
+        const UINT dpi = dpi_for_new_window(saved_origin);
         w.state_->dpi = static_cast<float>(dpi) / 96.0f;
         // Undecorated is still WS_OVERLAPPEDWINDOW: the caption is removed in
         // WM_NCCALCSIZE instead of by WS_POPUP, which keeps every native
@@ -302,8 +312,10 @@ class Win32Window {
         const bool may_fall_back = !gpu_expected || w.gpu_wait_budget_ms() == 0;
         w.state_->no_redirection = gpu_expected && !may_fall_back;
         const DWORD ex = w.state_->no_redirection ? WS_EX_NOREDIRECTIONBITMAP : 0;
+        const int x = use_saved_position ? origin.x : CW_USEDEFAULT;
+        const int y = use_saved_position ? origin.y : CW_USEDEFAULT;
         const HWND hwnd = ::CreateWindowExW(ex, L"mayag.window", win32_detail::widen(cfg.title).c_str(), style,
-                                            CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top,
+                                            x, y, r.right - r.left, r.bottom - r.top,
                                             nullptr, nullptr, inst, w.state_.get());
         if (hwnd == nullptr) return std::nullopt;
         ::DragAcceptFiles(hwnd, TRUE);   // files dropped from Explorer: WM_DROPFILES -> DropEvent
@@ -328,6 +340,8 @@ class Win32Window {
         w.bind_callbacks();
         startup::mark("win32: callbacks bound");
         ::ShowWindow(hwnd, SW_SHOW);   // still cloaked: revealed by frame one
+        if (const auto p = normal_screen_position(hwnd, w.state_.get()))
+            w.state_->queue.push_back(ResizeEvent{w.state_->size, w.state_->dpi, p});
         startup::mark("win32: ShowWindow (cloaked)");
         return w;
     }
@@ -1183,7 +1197,21 @@ class Win32Window {
         return f != nullptr ? f(idx, dpi) : ::GetSystemMetrics(idx);
     }
 
-    [[nodiscard]] static UINT dpi_for_new_window() {
+    [[nodiscard]] static UINT dpi_for_new_window(std::optional<POINT> origin) {
+        if (origin) {
+            const HMONITOR monitor = ::MonitorFromPoint(*origin, MONITOR_DEFAULTTONULL);
+            if (monitor != nullptr) {
+                const HMODULE shcore = ::LoadLibraryW(L"shcore.dll");
+                if (shcore != nullptr) {
+                    using Fn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+                    const auto f = reinterpret_cast<Fn>(reinterpret_cast<void*>(::GetProcAddress(shcore, "GetDpiForMonitor")));
+                    UINT x = 0, y = 0;
+                    const HRESULT hr = f != nullptr ? f(monitor, 0 /* MDT_EFFECTIVE_DPI */, &x, &y) : E_FAIL;
+                    ::FreeLibrary(shcore);
+                    if (SUCCEEDED(hr) && x != 0) return x;
+                }
+            }
+        }
         using Fn = UINT(WINAPI*)();
         const HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
         if (user32 != nullptr) {
@@ -1256,6 +1284,13 @@ class Win32Window {
         return Vec2{static_cast<float>(GET_X_LPARAM(lp)) * inv, static_cast<float>(GET_Y_LPARAM(lp)) * inv};
     }
 
+    [[nodiscard]] static std::optional<Vec2> normal_screen_position(HWND hwnd, const State* st) {
+        if (st == nullptr || st->fullscreen || st->minimized || ::IsIconic(hwnd) || ::IsZoomed(hwnd)) return std::nullopt;
+        RECT r{};
+        if (!::GetWindowRect(hwnd, &r)) return std::nullopt;
+        return Vec2{static_cast<float>(r.left), static_cast<float>(r.top)};
+    }
+
     static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) {
             const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lp);
@@ -1326,6 +1361,7 @@ class Win32Window {
                 if (st->modal_timer != 0) { ::KillTimer(hwnd, st->modal_timer); st->modal_timer = 0; }
                 // The window may have been dragged onto another monitor.
                 st->monitor_changed = true;
+                if (const auto p = normal_screen_position(hwnd, st)) push(ResizeEvent{st->size, st->dpi, p});
                 return 0;
             case WM_TIMER:
                 if (wp == 0x6D61 && st->in_modal && st->live_draw) {
@@ -1352,7 +1388,7 @@ class Win32Window {
                 if (sz == st->size && !st->in_modal) return 0;
                 st->size = sz;
                 st->resized = true;   // dispatch() rebuilds the swapchain
-                push(ResizeEvent{st->size, st->dpi});
+                push(ResizeEvent{st->size, st->dpi, normal_screen_position(hwnd, st)});
                 if (st->in_modal && st->live_draw) {
                     // Inside the drag: dispatch() is not running, so rebuild
                     // and draw now. This is what makes resize live instead of
@@ -1375,9 +1411,15 @@ class Win32Window {
             }
 
             case WM_DISPLAYCHANGE:
-            case WM_MOVE:
-                // A new mode or a new monitor: the refresh rate may differ.
+                // A new mode: the refresh rate may differ.
                 st->monitor_changed = true;
+                break;
+            case WM_MOVE:
+                // A new monitor: the refresh rate may differ. During native
+                // dragging, defer the position update until WM_EXITSIZEMOVE.
+                st->monitor_changed = true;
+                if (!st->in_modal)
+                    if (const auto p = normal_screen_position(hwnd, st)) push(ResizeEvent{st->size, st->dpi, p});
                 break;
 
             // ── frameless, but still a native window ───────────────────────────
@@ -1419,7 +1461,7 @@ class Win32Window {
                         st->drawing_ahead = true;
                         st->size = sz;
                         st->sized_ahead = true;
-                        push(ResizeEvent{st->size, st->dpi});
+                        push(ResizeEvent{st->size, st->dpi, normal_screen_position(hwnd, st)});
                         if (st->on_resize) st->on_resize();
                         st->gpu->present_for_resize();
                         st->live_draw();
@@ -1473,7 +1515,7 @@ class Win32Window {
                                 static_cast<float>(rc.bottom - rc.top) * i2};
                 st->resized = true;
                 st->monitor_changed = true;
-                push(ResizeEvent{st->size, st->dpi});
+                push(ResizeEvent{st->size, st->dpi, normal_screen_position(hwnd, st)});
                 return 0;
             }
 

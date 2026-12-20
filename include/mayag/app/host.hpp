@@ -135,6 +135,8 @@ template <Program P>
 struct AppConfig {
     std::string title = "mayag";
     Vec2        size{1024, 640};
+    /// Optional outer-frame origin in physical screen pixels; ignored by platforms without a windowed restore position.
+    std::optional<Vec2> screen_position;
     Vec2        min_size{};      ///< the smallest the window resizes to (0: the platform's floor)
     bool        resizable = true;
     bool        vsync     = true;   ///< false: async presents (tearing), input drawn at once: lowest latency

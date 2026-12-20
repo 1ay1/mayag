@@ -10,6 +10,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace mayag::platform {
@@ -49,6 +50,8 @@ struct PhotonStats {
 struct WindowConfig {
     std::string title = "mayag";
     Vec2        size{1024, 640};
+    /// Optional outer-frame origin in physical screen pixels; ignored when unsupported.
+    std::optional<Vec2> screen_position;
     /// the smallest the user can resize it to, logical px (0: the platform's floor)
     Vec2        min_size{};
     bool        resizable   = true;

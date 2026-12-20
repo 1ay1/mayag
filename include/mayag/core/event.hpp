@@ -249,8 +249,9 @@ struct ScrollEvent {
 // ── window ──────────────────────────────────────────────────────────────
 
 struct ResizeEvent {
-    Vec2  size{};            ///< logical size
+    Vec2  size{};            ///< logical client size
     float dpi_scale = 1.0f;  ///< physical / logical
+    std::optional<Vec2> screen_position; ///< normal outer-frame origin in physical screen pixels, when known
     friend constexpr bool operator==(const ResizeEvent&, const ResizeEvent&) = default;
 };
 
