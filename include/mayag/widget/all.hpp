@@ -81,6 +81,7 @@
 #include "tab_launcher.hpp"
 #include "tab_peek.hpp"
 #include "tab_strip.hpp"
+#include "telemetry.hpp"
 #include "term_search.hpp"
 #include "term_tabs.hpp"
 #include "terminal_view.hpp"
