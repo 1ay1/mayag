@@ -151,6 +151,9 @@ struct TermViewOptions {
     /// An app that centres the grid in its space (equal gaps both sides)
     /// passes the origin it fitted the columns to.
     float origin_x = -1.0f;
+    /// Where row 0 starts (logical px); < 0: padding. An app that splits the
+    /// leftover of a cell between top and bottom passes the origin it fitted.
+    float origin_y = -1.0f;
     bool  focused = true;
     bool  cursor_on = true;         ///< blink phase (the app's clock)
     float dim_unfocused = 0.0f;     ///< 0..1 darken when not focused (splits)
@@ -267,7 +270,7 @@ template <ControlContext C>
     // smooth-scroll offset, so column n starts at exactly origin + n * cw.
     const auto snap = [&](float v) { return std::round(v * dpr) / dpr; };
     const float margin = o.marks ? 10.0f : 0.0f;
-    const float ox = snap(o.origin_x >= 0.0f ? o.origin_x : o.padding + margin), oy = snap(o.padding);
+    const float ox = snap(o.origin_x >= 0.0f ? o.origin_x : o.padding + margin), oy = snap(o.origin_y >= 0.0f ? o.origin_y : o.padding);
     const float yoff = snap(o.y_offset);
     if (out_metrics != nullptr) {
         out_metrics->cell_w = cw; out_metrics->cell_h = ch;
