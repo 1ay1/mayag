@@ -75,6 +75,16 @@ def esc_bytes(data, width=100):
             if i + 1 < n and 0x30 <= data[i + 1] <= 0x37:
                 o = o.rjust(3, "0")
             piece = "\\" + o
+            # and close the literal when any decimal digit follows: "\003" "0"
+            # (MSVC's C4125 warns on a digit right after an octal escape,
+            # even a complete three-digit one)
+            if i + 1 < n and 0x30 <= data[i + 1] <= 0x39:
+                cur.append(piece + '""')
+                curlen += len(piece)   # line breaks as before: the split is free
+                if curlen >= width:
+                    res.append('    "' + "".join(cur) + '"')
+                    cur, curlen = [], 0
+                continue
         cur.append(piece)
         curlen += len(piece)
         if curlen >= width:

@@ -543,6 +543,15 @@ if(MAYAG_BUILD_TESTS)
     target_compile_definitions(mayag_simulate_tests PRIVATE MAYAG_PLATFORM_HEADLESS)
     add_test(NAME mayag_simulate_tests COMMAND mayag_simulate_tests)
 
+    # The real host's frame schedule on a one-deep (Win32) queue, timers
+    # waking late: an owed frame is drawn, owes_frame() agrees with
+    # frame_due(), and the loop never spins.
+    add_executable(mayag_frame_due_tests tests/test_frame_due.cpp)
+    target_link_libraries(mayag_frame_due_tests PRIVATE mayag)
+    target_compile_options(mayag_frame_due_tests PRIVATE ${MAYAG_WARNINGS})
+    target_compile_definitions(mayag_frame_due_tests PRIVATE MAYAG_PLATFORM_HEADLESS)
+    add_test(NAME mayag_frame_due_tests COMMAND mayag_frame_due_tests)
+
     # Themes: numeric tokens, derive/lerp/validate, widget sheets, subtree
     # themes, theme motion, and perf budgets on the hot paths.
     add_executable(mayag_theme_tests tests/test_theme.cpp)

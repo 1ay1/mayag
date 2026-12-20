@@ -22,9 +22,9 @@ froze whenever nothing else animated. Lint `one_clock` refuses a widget
 signature or props field carrying a clock.
 
 On a foreign loop (macOS: the Cocoa run loop owns the thread) a booked step
-must arm that loop's timer too: `window_host::wait_hint` returns it before
-the external-loop early-out. It once returned first, and a spinner alone
-drew no glyph for a whole second (test_embedded: "a spinner alone keeps its
+must arm that loop's timer too: `window_host::frame_due` includes it under
+an external loop. It once returned nothing there, and a spinner alone drew
+no glyph for a whole second (test_embedded: "a spinner alone keeps its
 own time").
 
 ## Why
@@ -46,10 +46,37 @@ glyph changes in 2 s; before the fix it showed 1).
 
 During `view()`, `stepper` and `ambient_time` call `request_frame_at(t)`,
 and the earliest request wins. After the frame, the host keeps that time
-(`change_at_`). `owes_frame()` and `wait_hint()` treat it like any other
-deadline, the same wake computation as timers, input and frame
-subscriptions. There is no second clock and no animation loop. When nothing
-on screen moves, nothing is requested, and the app is idle at 0% CPU.
+(`change_at_`). It is one more deadline in `frame_due()`, the single answer
+to "when is the next frame owed?" that `owes_frame()`, `wait_hint()` and
+`present_due()` all read. There is no second clock and no animation loop.
+When nothing on screen moves, nothing is requested, and the app is idle at
+0% CPU.
+
+## The frame schedule
+
+`frame_due()` returns an absolute time, and a draw's deadline in it is the
+one `present()` booked, or now. It is never recomputed from the clock on
+waking. Recomputing it is how a frame got lost: `owes_frame()` once asked
+the pacing grid afresh, a timer waking a hair past the late-latch point saw
+the next refresh's deadline, and so on every refresh. A hover change (no
+model change, so only `owes_frame()` could draw it) waited for an unrelated
+message: p50 450 ms on Win32.
+
+Three layers keep it from coming back:
+
+- **One answer.** `owes_frame()` is `frame_due() <= now` and `wait_hint()`
+  sleeps until `frame_due()`, so they can't disagree.
+- **The loop holds the host to it.** jaal's `frame_deadline` (in `run()`, and
+  in `embedded_app` for a foreign loop) calls `present()` once a deadline it
+  slept for has passed, whatever the host says on waking. Until `present()`
+  runs, a re-asked deadline can only move earlier.
+- **A bound.** Every draw `present()` puts off goes through `may_put_off()`.
+  A frame owed past 150 ms is drawn anyway, with one line on stderr naming
+  the pacing bug.
+
+`tests/test_frame_due.cpp` drives the real host on a one-deep (Win32)
+queue with timers waking 0-3 ms late, and fails if any hover change takes
+longer than two refreshes. With the old rule put back, 1389 of 1514 did.
 
 A memoised subtree that asked for a frame is never stored: a cache hit
 would replay a frozen frame and drop its next step (`Ctx::memoize`).

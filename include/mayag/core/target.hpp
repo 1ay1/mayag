@@ -68,6 +68,15 @@
 #  define MAYAG_GCC_RESTORE()
 #endif
 
+/// printf-format checking for a variadic function (argument `f` is the
+/// format, `a` the first checked one), where the compiler has it: MSVC
+/// ignores [[gnu::format]] with a warning (C5030).
+#if MAYAG_CC_GCC || MAYAG_CC_CLANG
+#  define MAYAG_PRINTF_FMT(f, a) [[gnu::format(printf, f, a)]]
+#else
+#  define MAYAG_PRINTF_FMT(f, a)
+#endif
+
 // ── the build: renderers ─────────────────────────────────────────────────────
 #if defined(MAYAG_WITH_VULKAN)
 #  define MAYAG_GPU_VULKAN 1

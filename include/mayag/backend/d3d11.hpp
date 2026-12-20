@@ -584,6 +584,23 @@ class D3D11Device {
         return true;
     }
 
+    /// The newest present that reached the screen (its DXGI present count)
+    /// and when (QPC): input-to-photon pairs each frame it sent with this.
+    [[nodiscard]] bool last_shown_present(UINT& count, LONGLONG& qpc) const noexcept {
+        if (swapchain_ == nullptr) return false;
+        DXGI_FRAME_STATISTICS fs{};
+        if (FAILED(swapchain_->GetFrameStatistics(&fs)) || fs.SyncQPCTime.QuadPart == 0) return false;
+        count = fs.PresentCount;
+        qpc = fs.SyncQPCTime.QuadPart;
+        return true;
+    }
+    /// The count DXGI gave the latest Present (0: none, or unknown).
+    [[nodiscard]] UINT last_present_count() const noexcept {
+        UINT c = 0;
+        if (swapchain_ == nullptr || FAILED(swapchain_->GetLastPresentCount(&c))) return 0;
+        return c;
+    }
+
   private:
     // ── MAYAG_PRESENTSTATS=1: what the screen actually showed ────────────
     // PresentMon's two numbers without ETW (no admin): DXGI's frame

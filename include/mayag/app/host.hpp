@@ -302,6 +302,11 @@ class window_host {
     /// what a headless driver calls after scripting input.
     template <class Cx>
     void pump(Cx& cx) {
+        // The last turn is over: an input it folded without owing a frame got
+        // none. Forget it before reading new ones, or the meter times it to
+        // some later, unrelated frame. (jaal::run has no end-of-turn hook;
+        // embedded_app also calls this from turn().)
+        settle_input();
         std::vector<Event> events = window_.dispatch();
         // Only the newest pointer position can change hover, so earlier moves
         // in one batch are dropped (a trackpad sends dozens per frame).
@@ -311,6 +316,8 @@ class window_host {
         // ...but their MOTION is kept: the delivered move's delta is the sum
         // of the batch's, so on(MouseMove) sees the whole motion.
         Vec2 skipped{};
+        const bool dirty_before = dirty_;
+        const auto emitted_before = emitted_;
         for (std::size_t i = 0; i < events.size(); ++i) {
             if (auto* mv = std::get_if<MouseMove>(&events[i])) {
                 if (i != last_move) { skipped = skipped + mv->delta; ++coalesced_moves_; continue; }
@@ -320,6 +327,13 @@ class window_host {
         }
         if (!window_.is_open()) cx.stop(0);
         pump_children(cx);
+        // Nothing answered this batch -- no hover/press/focus change, no
+        // message: no frame will carry it. Forget it NOW: left for the
+        // pump-start settle, a booked step (a spinner's next turn, ~1 s off)
+        // kept it pending and timed it as a 400-980 ms "lag".
+        if constexpr (platform::has<W, platform::cap::measures_photons>)
+            if (!events.empty() && !dirty_before && !dirty_ && emitted_ == emitted_before) window_.settle_photon();
+        if (!events.empty()) pace_trace(std::holds_alternative<MouseMove>(events.back()) ? "pumped move" : "pumped");
     }
 
     template <class K>
@@ -334,11 +348,15 @@ class window_host {
                 last_draw_ = now;
                 drawn_slot_ = slot_of(now);
                 draw_owed_ = false;
+                hold_.drawn();
+                hold_until_ = {};
+                owed_since_ = {};
                 draw(k.model(), [&](std::exception_ptr e) { k.view_faulted(std::move(e)); });
             };
         }
         const bool poll_only = std::exchange(poll_only_, false);
         if (change_due(now_())) { dirty_ = true; change_at_ = -1.0; }   // the scheduled step is this frame
+        pace_trace("enter");
 
         // A window with no fd (Cocoa) is read here on a short poll. When the
         // poll was the only reason we were called, draw only if it brought
@@ -386,9 +404,9 @@ class window_host {
         if (backlog_ && now < backlog_until_ && !input_since_render_ && last_draw_ != time_point{}) {
             const auto gap = std::clamp(last_draw_cost_ * 3, period_,
                                         std::chrono::duration_cast<duration_t>(std::chrono::milliseconds(100)));
-            if (now < last_draw_ + gap) {
+            if (now < last_draw_ + gap && may_put_off(now)) {
                 hold_until_ = last_draw_ + gap;
-                draw_owed_ = true;
+                pace_trace("backlog");
                 return;
             }
         }
@@ -408,6 +426,7 @@ class window_host {
             if (frames_on_ && frame_make_) {
                 k.dispatch(frame_make_(*dt));
                 tick_pending_ = true;    // the next present draws it
+                pace_trace("tick-dispatched");
                 return;
             }
         } else if (!std::exchange(tick_pending_, false)) {
@@ -416,8 +435,9 @@ class window_host {
             // it took this refresh's present and the tick slipped a refresh.
             // Owed, never dropped: the tick's frame carries it.
             if (pacing::rides_tick(frames_on_ && animating() && !external_loop_, input_since_render_, now,
-                                   std::optional<time_point>{next_frame_}, period_)) {
-                draw_owed_ = true;
+                                   std::optional<time_point>{next_frame_}, period_) && may_put_off(now)) {
+                hold_until_ = next_frame_;   // booked: the tick it rides
+                pace_trace("rides-tick");
                 return;
             }
             // Not a frame tick: input or a message changed something. The
@@ -426,8 +446,8 @@ class window_host {
             // changes in the same slot are held and drawn once, just before
             // the vblank, so that frame carries the freshest input. The draw
             // is owed, never dropped.
-            if (const auto at = hold_.decide([&] { return next_draw_at(now); }); now < at) {   // pacing rule 1
-                draw_owed_ = true;
+            if (const auto at = hold_.decide([&] { return next_draw_at(now); }); now < at && may_put_off(now)) {   // pacing rule 1
+                pace_trace("held");
                 return;
             }
         }
@@ -441,7 +461,7 @@ class window_host {
         // with the freshest state, and the pipeline is back in step. Never
         // for more than two refreshes (an occluded window's queue may never
         // drain): then the draw goes ahead and the backend waits as before.
-        if (window_queue_full() && (held_since_ == time_point{} || now - held_since_ < period_ * 2)) {
+        if (window_queue_full() && (held_since_ == time_point{} || now - held_since_ < period_ * 2) && may_put_off(now)) {
             if (held_since_ == time_point{}) held_since_ = now;
             hold_until_ = grid().full_queue_deadline(now);   // pacing rule 5
             // A replacing swapchain is "full" only while the GPU still works
@@ -449,11 +469,12 @@ class window_host {
             // vblank: look again in a millisecond, and draw the moment it is
             // free -- waiting for the latch point idled a slow GPU.
             if (window_replaces_queued()) hold_until_ = std::min(hold_until_, now + std::chrono::milliseconds(1));
-            draw_owed_ = true;
+            pace_trace("queue-full");
             return;
         }
         hold_until_ = {};
         held_since_ = {};
+        owed_since_ = {};
         const bool was_latched = latched_;
         const auto was_slot = drawn_slot_;
         const int was_draws = draws_in_slot_;
@@ -464,6 +485,7 @@ class window_host {
         last_draw_ = now;
         drawn_slot_ = slot;
         const std::uint64_t skipped_before = frames_skipped();
+        pace_trace("draw");
         draw(k.model(), [&](std::exception_ptr e) { k.view_faulted(std::move(e)); });
         // The window found it pixel-identical to what is on screen and sent
         // nothing: no frame reached the compositor, so this refresh's budget
@@ -477,26 +499,39 @@ class window_host {
         }
     }
 
+    // MAYAG_PACE_TRACE=1: every present() decision, one line each (stderr).
+    void pace_trace(const char* what) const {
+        static const bool on = [] { const char* e = std::getenv("MAYAG_PACE_TRACE"); return e && *e && *e != '0'; }();
+        if (!on) return;
+        const auto now = now_();
+        const auto ms = [&](time_point t) { return t == time_point{} ? -1.0 : std::chrono::duration<double, std::milli>(t - now).count(); };
+        const auto hint = wait_hint();
+        ::mayag::diag::say("pace %.3f %-16s dirty %d owed %d input %d anim %d frames_on %d  next_draw %+.2f  next_frame %+.2f  hold_until %+.2f  owes %d  hint %.2f\n",
+                           std::chrono::duration<double, std::milli>(now - start_).count(), what, dirty_ ? 1 : 0, draw_owed_ ? 1 : 0,
+                           input_since_render_ ? 1 : 0, animating() ? 1 : 0, frames_on_ ? 1 : 0, ms(next_draw_at(now)), ms(next_frame_),
+                           ms(hold_until_), owes_frame() ? 1 : 0, hint ? static_cast<double>(hint->count()) / 1e6 : -1.0);
+    }
+
     [[nodiscard]] bool window_replaces_queued() const noexcept {
         if constexpr (platform::has<W, platform::cap::replaces_queued_frames>)
             return window_.replaces_queued_frames();
-        return false;
+        else return false;
     }
     [[nodiscard]] bool window_queue_full() noexcept {
         if constexpr (platform::has<W, platform::cap::reports_queue_full>)
             return cfg_.vsync && window_.frame_queue_full();
-        return false;
+        else return false;
     }
     /// A window whose frames queue one deep behind the vblank (it reports a
     /// full queue, and does not replace a queued frame): see next_draw_at.
     [[nodiscard]] bool one_deep_queue() const noexcept {
         if constexpr (platform::has<W, platform::cap::reports_queue_full>) return !window_replaces_queued();
-        return false;
+        else return false;
     }
 
     [[nodiscard]] std::uint64_t frames_skipped() const noexcept {
         if constexpr (platform::has<W, platform::cap::counts_skipped_frames>) return window_.frames_skipped();
-        return 0;
+        else return 0;
     }
 
     /// The earliest a non-tick draw may happen.
@@ -520,7 +555,8 @@ class window_host {
         // pacing rule 1, for every queue model: a held draw keeps the deadline
         // it was held for; a timer waking a hair past it draws now.
         if (hold_.held()) return hold_.deadline();
-        if (hold_until_ > now) return hold_until_;   // a full queue: see present()
+        // a full queue (see present()): its deadline, kept past a late wake
+        if (hold_until_ != time_point{}) return std::max(now, hold_until_);
         // A one-deep FIFO queue (Win32 flip model, latency 1): a second
         // present in a refresh waits behind the first and shows a refresh
         // LATER -- the old "draw now, then a late draw before the vblank"
@@ -555,8 +591,8 @@ class window_host {
         if constexpr (platform::has<W, platform::cap::latches_late>)
             return std::min<duration_t>(
                 std::chrono::duration_cast<duration_t>(window_.latch_margin()), period_ * 3 / 4);
-        return std::min<duration_t>(std::chrono::duration_cast<duration_t>(kLatchMargin),
-                                         period_ / 4);
+        else
+            return std::min<duration_t>(std::chrono::duration_cast<duration_t>(kLatchMargin), period_ / 4);
     }
     void sync_display() {
         if (clock_seq_ != 0) return;   // the compositor's clock is ticking: it is the authority
@@ -575,30 +611,100 @@ class window_host {
         }
     }
 
+    // ── the frame schedule ─────────────────────────────────────────────
+    // ONE answer to "when is present() next owed?": frame_due(). owes_frame()
+    // is `due <= now`, wait_hint() sleeps until `due`, present_due() hands it
+    // to jaal, which holds the loop to it (jaal::frame_deadline). No two of
+    // them can disagree. They used to be separate code, each deciding from
+    // `now`: wait_hint woke the loop for the latch point, and owes_frame,
+    // asked from the wake a hair later, said "past the latch: next refresh"
+    // -- every refresh. A hover change (dirty, model unchanged) then waited
+    // for some unrelated message to draw it: Win32 hover->draw p50 450 ms,
+    // max 1 s. After: p50 13 ms, max 17 ms (by hand, 6 hovers).
+    //
+    // The rule that makes it hold: a draw's deadline is the one present()
+    // BOOKED (hold_, hold_until_), or now. It is never re-derived from the
+    // clock here -- unbooked, present() is called and books it.
+
+    /// The deadline present() booked for the owed draw, if it booked one:
+    /// the later of the two, as the last put-off is the one that binds (a
+    /// held deadline that passed, then a backlog gap, is due at the gap --
+    /// taking the held one would ask present() again at once, every turn).
+    [[nodiscard]] std::optional<time_point> booked_draw() const noexcept {
+        std::optional<time_point> at;
+        if (hold_.held()) at = hold_.deadline();
+        if (hold_until_ != time_point{} && (!at || hold_until_ > *at)) at = hold_until_;
+        return at;
+    }
+
+    /// Every draw present() puts off asks here first. A put-off draw is
+    /// owed, its deadline booked by the caller -- and bounded: past
+    /// kMaxPutOff it is put off no longer. Each pacing rule alone defers a
+    /// draw at most a refresh or two (a backlog gap: 100 ms); a chain of
+    /// them that keeps a frame off the screen longer is a pacing bug, and
+    /// gets one line on stderr instead of a frozen highlight.
+    [[nodiscard]] bool may_put_off(time_point now) {
+        if (owed_since_ == time_point{}) owed_since_ = now;
+        if (now - owed_since_ <= kMaxPutOff) {
+            draw_owed_ = true;
+            return true;
+        }
+        if (!put_off_warned_) {
+            put_off_warned_ = true;
+            ::mayag::diag::say("mayag: a frame was put off %.0f ms (limit %lld) -- a pacing bug; drawing it now\n",
+                               std::chrono::duration<double, std::milli>(now - owed_since_).count(),
+                               static_cast<long long>(kMaxPutOff.count()));
+        }
+        return false;
+    }
+
+    /// When a frame is next owed; now or earlier = owed now.
+    [[nodiscard]] std::optional<time_point> frame_due(time_point now) const noexcept {
+        if (window_wants_redraw()) return now;
+        if (paste_ready()) return now;   // the clipboard lane has the text: fold its paste
+        if (font_ready()) return now;    // a font family is read: into the stack, then its answer
+        if (external_loop_ && tick_pending_) return now;   // a display-link frame draws now
+        std::optional<time_point> at;
+        const auto soonest = [&](time_point t) { if (!at || t < *at) at = t; };
+        // presentation state changed under the model (hover, focus), a draw
+        // present() put off, or a scheduled step that has come
+        if (dirty_ || draw_owed_ || change_due(now)) soonest(booked_draw().value_or(now));
+        // A scheduled step (a spinner's next glyph, the busy ring's next
+        // turn): exactly then -- also under a foreign loop, whose display
+        // link drives only animation frames. Without it a spinner with
+        // nothing else animating moved only when something unrelated woke
+        // the loop (macOS: the tab spinner's "lag").
+        else if (change_at_ >= 0.0 && !(external_loop_ && animating())) soonest(change_point());
+        // the frame clock's next tick (a foreign loop's display link ticks itself)
+        if (!external_loop_ && animating()) soonest(next_frame_);
+        return at;
+    }
+
+    /// For jaal's loop (jaal::frame_deadline): the same answer, absolute.
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> present_due() const noexcept
+        requires std::same_as<time_point, std::chrono::steady_clock::time_point>
+    {
+        return frame_due(now_());
+    }
+
     /// Owed when the frame clock is running and its tick is due, a spring is
     /// moving, or presentation state (hover, focus) changed under the model.
     [[nodiscard]] bool owes_frame() const noexcept {
         const auto now = now_();
-        if (window_wants_redraw()) return true;
-        if (paste_ready()) return true;   // the clipboard lane has the text: fold its paste
-        if (font_ready()) return true;    // a font family is read: into the stack, then its answer
-        if (external_loop_ && tick_pending_) return true;   // a display-link frame draws now
-        // a scheduled step has come (a spinner's next glyph): a frame is owed
-        if ((dirty_ || draw_owed_ || change_due(now)) && now >= next_draw_at(now)) return true;
-        if (!external_loop_ && animating() && now >= next_frame_) return true;
+        if (const auto due = frame_due(now); due && *due <= now) return true;
         // fd-less window: time to look. Remembered so present() can skip the
         // draw when the look finds nothing. (jaal skips this call when the
         // model changed, so a stale flag can't suppress a real frame.)
         poll_only_ = (poll_window_ || !children_.empty()) && now >= next_poll_;
         // A held key's repeat is due (Wayland repeats client-side): pump.
-        if (window_repeat_in() == 0.0) poll_only_ = true;
+        if (const double rep = window_repeat_in(); rep >= 0.0 && rep <= 0.0) poll_only_ = true;
         return poll_only_;
     }
 
     /// Seconds until the window's next key repeat; negative when none.
     [[nodiscard]] double window_repeat_in() const noexcept {
         if constexpr (platform::has<W, platform::cap::repeats_keys>) return window_.seconds_until_repeat();
-        return -1.0;
+        else return -1.0;
     }
 
     /// End of a turn: if no frame is owed, the input waiting for one got
@@ -627,31 +733,20 @@ class window_host {
     [[nodiscard]] std::optional<std::chrono::nanoseconds> wait_hint_inner() const noexcept {
         using ns = std::chrono::nanoseconds;
         const auto now = now_();
-        if (dirty_ || draw_owed_ || change_due(now)) {
-            return std::max(std::chrono::duration_cast<ns>(next_draw_at(now) - now), ns{0});
-        }
-        // The window is waiting on something (the GPU coming up) and will
+        // The frame schedule, in nanoseconds so a late-latch wake lands on
+        // time, not up to 1 ms late.
+        std::optional<ns> hint;
+        if (const auto due = frame_due(now)) hint = std::max(std::chrono::duration_cast<ns>(*due - now), ns{0});
+        const auto sooner = [&](ns d) { hint = hint ? std::min(*hint, d) : d; };
+        // Looks, not frames (owes_frame() answers them from stored times):
+        // the window is waiting on something (the GPU coming up) and will
         // want a redraw when it lands; look again soon.
-        if (window_redraw_pending()) return ns{2'000'000};
-        // A scheduled step (a spinner's next glyph, the busy ring's next
-        // turn): wake exactly then. This comes BEFORE the external-loop
-        // return: on macOS the run loop is external, and when it returned
-        // first the booked step never armed a timer -- a spinner with nothing
-        // else animating moved only when something unrelated woke the loop
-        // (the blink, the 1 Hz clock, output). The tab spinner's "lag".
-        std::optional<ns> step;
-        if (change_at_ >= 0.0) step = std::max(std::chrono::duration_cast<ns>(change_point() - now), ns{0});
-        // A foreign loop's display link drives animation frames; a booked
-        // step between them is its timer.
-        if (external_loop_) return animating() ? std::nullopt : step;
-        if (!animating()) {
-            // Wayland wakes us through its fd. A window with none (Cocoa)
-            // has to be asked: poll it often enough that input feels instant.
-            if (!poll_window_ && children_.empty()) return step;
-            return step ? std::min(*step, std::chrono::duration_cast<ns>(kPollPeriod)) : std::chrono::duration_cast<ns>(kPollPeriod);
-        }
-        // Nanoseconds, so a late-latch wake lands on time, not up to 1 ms late.
-        return std::max(std::chrono::duration_cast<ns>(next_frame_ - now), ns{0});
+        if (window_redraw_pending()) sooner(ns{2'000'000});
+        // Wayland wakes us through its fd. A window with none (Cocoa) has to
+        // be asked: poll it often enough that input feels instant.
+        if (!external_loop_ && !animating() && (poll_window_ || !children_.empty()))
+            sooner(std::chrono::duration_cast<ns>(kPollPeriod));
+        return hint;
     }
 
     // Optional window hooks: wants_redraw() (redraw now: its renderer
@@ -659,12 +754,12 @@ class window_host {
     [[nodiscard]] bool window_wants_redraw() const noexcept {
         if constexpr (platform::has<W, platform::cap::asks_for_redraw>)
             return window_.wants_redraw();
-        return false;
+        else return false;
     }
     [[nodiscard]] bool window_redraw_pending() const noexcept {
         if constexpr (platform::has<W, platform::cap::owes_redraw>)
             return window_.redraw_pending();
-        return false;
+        else return false;
     }
 
     // The frame clock. One per program; jaal starts it when subscribe()
@@ -1627,6 +1722,7 @@ class window_host {
             input_.focused() != before_focus || input_.focus_visible() != before_vis ||
             input_.press_inside() != before_inside) {
             dirty_ = true;
+            if (input_.hovered() != before_hover) pace_trace("hover");
         }
 
         (void)emit(cx, ev);
@@ -2514,6 +2610,9 @@ class window_host {
     }
     BusyLoopDetector    busy_{};
     bool                busy_warned_ = false;
+    time_point          owed_since_{};          // first put-off of the owed draw (may_put_off)
+    bool                put_off_warned_ = false;
+    static constexpr std::chrono::milliseconds kMaxPutOff{150};
     bool                input_since_render_ = false;
     std::size_t         emitted_at_tick_ = 0;   // emitted_ at the last frame tick
     std::size_t         last_issue_count_ = static_cast<std::size_t>(-1);

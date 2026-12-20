@@ -358,9 +358,13 @@ class embedded_app {
             host_.take_fonts(kernel_);   // faces in, and their answers, before this step's view
             const auto t = kernel_.step(fwd_);
             if (t.quit() || kernel_.quitting()) { finish(t.exit.value_or(0)); break; }
-            if (first_ || t.model_changed || host_.owes_frame()) {
+            // A frame deadline armed last turn that has passed is owed, as in
+            // jaal::run (jaal::frame_deadline): not re-asked from this wake.
+            if (first_ || t.model_changed || host_.owes_frame() ||
+                host_due_.passed(jaal::platform::steady_clock{}.now())) {
                 first_ = false;
                 host_.present(kernel_);
+                host_due_.presented();
                 ++draws_;
             }
             if (!again_ && !kernel_.has_pending()) break;
@@ -422,6 +426,14 @@ class embedded_app {
             // A draw held for the late latch is a deadline like a timer:
             // without this it would wait for the next input or tick.
             if (const auto h = host_.wait_hint()) d = d ? std::min(*d, *h) : *h;
+            if constexpr (requires { host_.present_due(); }) {
+                host_due_.arm(host_.present_due());
+                if (const auto at = host_due_.at()) {
+                    const auto w = jaal::kernel::timeout_from<jaal::platform::steady_clock>(
+                        jaal::platform::steady_clock{}.now(), *at);
+                    d = d ? std::min(*d, *w) : *w;
+                }
+            }
             hooks_.arm(d);
         }
     }
@@ -444,6 +456,7 @@ class embedded_app {
     bool          frames_on_ = false;
     int           exit_code_ = 0;
     std::uint64_t turns_ = 0, draws_ = 0;
+    jaal::frame_deadline<jaal::platform::steady_clock::time_point> host_due_;   // the host's next frame, held to
 };
 
 /// Run P headlessly under a driver. The renderer banner is off: headless is

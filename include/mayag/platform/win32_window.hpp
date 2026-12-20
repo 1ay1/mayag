@@ -45,6 +45,7 @@
 #include "concepts.hpp"   // check_capabilities
 #include "images.hpp"
 #include "gpu_bringup.hpp"
+#include "photon.hpp"
 #include "../backend/gpu_policy.hpp"
 
 // The GPU renderer is Direct3D 11 + DXGI flip model by default (the native
@@ -343,6 +344,7 @@ class Win32Window {
         if (const auto p = normal_screen_position(hwnd, w.state_.get()))
             w.state_->queue.push_back(ResizeEvent{w.state_->size, w.state_->dpi, p});
         startup::mark("win32: ShowWindow (cloaked)");
+        start_probe(w.state_.get());
         return w;
     }
 
@@ -402,7 +404,20 @@ class Win32Window {
             out.push_back(std::move(state_->queue.front()));
             state_->queue.pop_front();
         }
+        poll_photons();
         return out;
+    }
+
+    /// Input to photon, measured on DXGI's own presentation feedback: when
+    /// the WndProc read an input, and when the first present drawn after it
+    /// reached the screen (MAYAG_PHOTON=1 prints it on close; =2 per frame).
+    [[nodiscard]] PhotonStats photon_stats() {
+        poll_photons();
+        return state_ ? state_->photon.stats() : PhotonStats{};
+    }
+    /// The input waiting for a frame got none (PhotonMeter::settle).
+    void settle_photon() noexcept {
+        if (state_) state_->photon.settle();
     }
 
     void present(const DrawList& dl, Color<Srgb> clear) {
@@ -432,10 +447,24 @@ class Win32Window {
             if (state_->had_frame && clear == state_->last_clear &&
                 dl.same_as(state_->last_list) && !state_->gpu->needs_present()) {
                 ++state_->frames_skipped;
+                state_->photon.settle();   // a move that changed nothing waits for no photon
                 return;
             }
             state_->gpu->submit(dl, clear);
+            {
+                const PhotonMeter::Frame f = state_->photon.take(qpc_seconds());
+                if (f.input_at >= 0.0) {
+                    const UINT c = state_->gpu->last_present_count();
+                    // ResizeBuffers restarts DXGI's counts: what was pending is gone
+                    if (!state_->photon_sent.empty() && c < state_->photon_sent.back().count) state_->photon_sent.clear();
+                    // (the same count: submit presented nothing new; the frame before still carries it)
+                    if (c != 0 && (state_->photon_sent.empty() || c > state_->photon_sent.back().count))
+                        state_->photon_sent.push_back({c, f});
+                    if (state_->photon_sent.size() > 64) state_->photon_sent.pop_front();
+                }
+            }
             learn_vblank();
+            poll_photons();
             state_->last_list.assign_from(dl);
             state_->last_clear = clear;
             state_->had_frame = true;
@@ -815,6 +844,16 @@ class Win32Window {
         std::uint32_t high_surrogate = 0;
         std::uint64_t frames = 0;
         Vec2 last_pos{};
+        // ── input to photon (MAYAG_PHOTON) ──────────────────────────
+        PhotonMeter photon;
+        struct Sent { UINT count; PhotonMeter::Frame frame; };
+        std::deque<Sent> photon_sent;   ///< presents carrying input, not yet seen on screen
+        bool photon_timer = false;      ///< kPhotonTimer armed: feedback still owed (MAYAG_PHOTON)
+        // ── MAYAG_POINTER_PROBE: synthetic pointer moves, in-process ──
+        struct ProbeStep { Vec2 at; bool click; float wheel; Key key; };
+        std::vector<ProbeStep> probe;
+        std::size_t probe_i = 0;
+        int probe_left = 0;
         // ── the GDI fallback's present target ────────────────────────
         HDC dib_dc = nullptr;       ///< memory DC the section stays selected into
         HBITMAP dib = nullptr;      ///< top-down BGRA DIB section
@@ -1130,6 +1169,146 @@ class Win32Window {
         ++st->timing.seq;
     }
 
+    [[nodiscard]] static double qpc_seconds() noexcept {
+        static const double inv = [] { LARGE_INTEGER f; ::QueryPerformanceFrequency(&f); return 1.0 / static_cast<double>(f.QuadPart); }();
+        LARGE_INTEGER q;
+        ::QueryPerformanceCounter(&q);
+        return static_cast<double>(q.QuadPart) * inv;
+    }
+
+    /// Hand every sent frame DXGI now reports on screen to the meter. A frame
+    /// older than the newest shown one was shown earlier (or replaced): it
+    /// gets the newest one's time, an upper bound -- polled every dispatch
+    /// and present, that is rare.
+    void poll_photons() {
+        State* st = state_.get();
+        if (st == nullptr) return;
+        if (st->photon_sent.empty() || !st->gpu_active || !st->gpu) { arm_photon_poll(st); return; }
+        UINT pc = 0;
+        LONGLONG q = 0;
+        if (!st->gpu->last_shown_present(pc, q)) { arm_photon_poll(st); return; }
+        static const double inv = [] { LARGE_INTEGER f; ::QueryPerformanceFrequency(&f); return 1.0 / static_cast<double>(f.QuadPart); }();
+        const double at = static_cast<double>(q) * inv;
+        const double period_ms = static_cast<double>(st->timing.period.count()) / 1e6;
+        while (!st->photon_sent.empty() && st->photon_sent.front().count <= pc) {
+            st->photon.presented(st->photon_sent.front().frame, at, period_ms,
+                                 st->photon_sent.front().count == pc ? "" : "late-poll");
+            st->photon_sent.pop_front();
+        }
+        arm_photon_poll(st);
+    }
+
+    /// Measuring (MAYAG_PHOTON): while a present's feedback is owed, wake
+    /// every ~frame to read it. Read only at the next input, an idle
+    /// window's frame got the NEXT frame's screen time ("late-poll": a
+    /// 500 ms outlier for a 20 ms frame). The window's own timer, so the
+    /// wake is a message in this queue; off when nothing is owed, and never
+    /// armed unless the meter prints.
+    static void arm_photon_poll(State* st) noexcept {
+        const bool want = !st->photon_sent.empty() && PhotonMeter::trace_level() > 0 && st->hwnd != nullptr;
+        if (want == st->photon_timer) return;
+        st->photon_timer = want;
+        if (want) ::SetTimer(st->hwnd, kPhotonTimer, 16u, nullptr);
+        else ::KillTimer(st->hwnd, kPhotonTimer);
+    }
+
+    /// An input message the WndProc is reading: start the photon clock. Its
+    /// queue time (GetMessageTime, the 15.6 ms tick clock) only counts when
+    /// it is plainly a stall -- the UI thread was busy and the message sat.
+    static void note_input(State* st, UINT msg, WPARAM wp) noexcept {
+        bool motion = false;
+        switch (msg) {
+            case WM_MOUSEMOVE: motion = true; break;
+            case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
+            case WM_LBUTTONDBLCLK: case WM_RBUTTONDBLCLK: case WM_MBUTTONDBLCLK:
+            case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP:
+            case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: case WM_CHAR: case WM_SYSCHAR: break;
+            case WM_KEYDOWN: case WM_SYSKEYDOWN:
+                if (wp == VK_SHIFT || wp == VK_CONTROL || wp == VK_MENU || wp == VK_LWIN || wp == VK_RWIN || wp == VK_CAPITAL)
+                    return;   // a bare modifier draws nothing
+                break;
+            default: return;
+        }
+        const double now = qpc_seconds();
+        const auto age_ms = static_cast<LONG>(::GetTickCount() - static_cast<DWORD>(::GetMessageTime()));
+        const double at = (age_ms >= 32 && age_ms < 1000) ? now - static_cast<double>(age_ms) / 1000.0 : now;
+        st->photon.note(at, now, motion);
+    }
+
+    /// MAYAG_POINTER_PROBE="x,y;x,y[c][w<px>];^<ch>;...": every
+    /// MAYAG_POINTER_PROBE_MS (137), the window takes the next step -- a
+    /// pointer move (a trailing `c`: and a left click there; `w<px>`: and a
+    /// wheel of that many px there), or `^<ch>`: ctrl+that key -- pushed
+    /// straight into its own event queue, the system cursor and keyboard
+    /// untouched. Logical px; negative counts from the right / bottom edge.
+    /// After MAYAG_POINTER_PROBE_N steps (200) the window asks to close, so
+    /// MAYAG_PHOTON prints the run.
+    static void start_probe(State* st) {
+        const char* e = std::getenv("MAYAG_POINTER_PROBE");
+        if (e == nullptr || *e == '\0') return;
+        for (const char* p = e; *p != '\0';) {
+            if (*p == '^' && p[1] != '\0') {
+                const SHORT vk = ::VkKeyScanW(static_cast<WCHAR>(static_cast<unsigned char>(p[1])));
+                const Key k = vk == -1 ? Key::unknown : win32_detail::key_of(static_cast<WPARAM>(vk & 0xff));
+                if (k != Key::unknown) st->probe.push_back({Vec2{}, false, 0.0f, k});
+                p += 2;
+                if (*p == ';') ++p;
+                continue;
+            }
+            char* end = nullptr;
+            const float x = std::strtof(p, &end);
+            if (end == p || *end != ',') break;
+            p = end + 1;
+            const float y = std::strtof(p, &end);
+            if (end == p) break;
+            p = end;
+            bool click = false;
+            float wheel = 0.0f;
+            if (*p == 'c') { click = true; ++p; }
+            if (*p == 'w') {
+                wheel = std::strtof(p + 1, &end);
+                p = end;
+            }
+            st->probe.push_back({Vec2{x, y}, click, wheel, Key::unknown});
+            if (*p == ';') ++p;
+        }
+        if (st->probe.empty()) return;
+        const char* n = std::getenv("MAYAG_POINTER_PROBE_N");
+        st->probe_left = n != nullptr && std::atoi(n) > 0 ? std::atoi(n) : 200;
+        const char* ms = std::getenv("MAYAG_POINTER_PROBE_MS");
+        const UINT period = ms != nullptr && std::atoi(ms) > 0 ? static_cast<UINT>(std::atoi(ms)) : 137u;
+        // The window's own timer: delivered through the same queue as real
+        // input, on this thread. mayag starts no thread of its own.
+        ::SetTimer(st->hwnd, kProbeTimer, period, nullptr);
+    }
+
+    static void probe_step(State* st) {
+        if (st->probe_left-- <= 0) {
+            ::KillTimer(st->hwnd, kProbeTimer);
+            ::PostMessageW(st->hwnd, WM_CLOSE, 0, 0);
+            return;
+        }
+        const State::ProbeStep s = st->probe[st->probe_i++ % st->probe.size()];
+        if (s.key != Key::unknown) {
+            st->queue.push_back(KeyEvent{s.key, Mods{.ctrl = true}, false});
+            st->photon.note(qpc_seconds(), qpc_seconds(), false);
+            return;
+        }
+        const Vec2 p{s.at.x < 0.0f ? st->size.x + s.at.x : s.at.x, s.at.y < 0.0f ? st->size.y + s.at.y : s.at.y};
+        const double now = qpc_seconds();
+        st->queue.push_back(MouseMove{p, p - st->last_pos, Mods{}});
+        st->last_pos = p;
+        if (s.click) {
+            st->queue.push_back(MouseDown{p, MouseButton::left, Mods{}, 1, static_cast<double>(::GetTickCount()) / 1000.0});
+            st->queue.push_back(MouseUp{p, MouseButton::left, Mods{}});
+        }
+        if (s.wheel != 0.0f) st->queue.push_back(ScrollEvent{Vec2{0.0f, s.wheel}, p, Mods{}, false, false});
+        st->photon.note(now, now, !s.click && s.wheel == 0.0f);
+    }
+
+    static constexpr UINT_PTR kProbeTimer = 0x6D70;   // 'mp'
+    static constexpr UINT_PTR kPhotonTimer = 0x6D71;  // the wake itself is the point: dispatch() polls
+
     /// The display clock from presentation feedback. A one-off DWM reading
     /// gives a phase that is stale the moment it is taken and a whole-Hz
     /// rate (60, for a 60.006 Hz panel: the grid slid ~4 ms a minute across
@@ -1301,6 +1480,7 @@ class Win32Window {
         if (st == nullptr) return ::DefWindowProcW(hwnd, msg, wp, lp);
 
         const auto push = [st](Event e) { st->queue.push_back(std::move(e)); };
+        note_input(st, msg, wp);
         const float inv = st->dpi > 0.0f ? 1.0f / st->dpi : 1.0f;
         const auto pos = [&](LPARAM l) {
             return Vec2{static_cast<float>(GET_X_LPARAM(l)) * inv, static_cast<float>(GET_Y_LPARAM(l)) * inv};
@@ -1364,6 +1544,11 @@ class Win32Window {
                 if (const auto p = normal_screen_position(hwnd, st)) push(ResizeEvent{st->size, st->dpi, p});
                 return 0;
             case WM_TIMER:
+                if (wp == kProbeTimer) {
+                    probe_step(st);
+                    return 0;
+                }
+                if (wp == kPhotonTimer) return 0;
                 if (wp == 0x6D61 && st->in_modal && st->live_draw) {
                     st->live_draw();
                     return 0;
@@ -1551,7 +1736,8 @@ class Win32Window {
                 break;
 
             case WM_MOUSEMOVE: {
-                if (!st->tracking_mouse) {
+                const bool entering = !st->tracking_mouse;
+                if (entering) {
                     // Ask for WM_MOUSELEAVE so a cursor that leaves the window
                     // does not leave a stale hover highlight behind.
                     TRACKMOUSEEVENT tme{sizeof tme, TME_LEAVE, hwnd, 0};
@@ -1559,13 +1745,22 @@ class Win32Window {
                     st->tracking_mouse = true;
                 }
                 const Vec2 p = pos(lp);
-                push(MouseMove{p, p - st->last_pos, win32_detail::mods_now()});
+                push(MouseMove{p, entering ? Vec2{} : p - st->last_pos, win32_detail::mods_now()});
                 st->last_pos = p;
                 return 0;
             }
 
             case WM_MOUSELEAVE:
                 st->tracking_mouse = false;
+                // Park the pointer off the surface so hover clears (as
+                // Wayland's pointer leave does): without it the x on a tab,
+                // or any hover wash, stayed lit after the cursor left the
+                // client area -- out of the window, or into the resize band.
+                // A drag holds capture and keeps its pointer.
+                if (::GetCapture() != hwnd) {
+                    push(MouseMove{Vec2{-1.0f, -1.0f}, Vec2{}, win32_detail::mods_now()});
+                    st->last_pos = Vec2{-1.0f, -1.0f};
+                }
                 return 0;
 
             case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
@@ -1723,6 +1918,6 @@ static_assert(check_capabilities<Win32Window, caps<cap::event_fd, cap::draws_liv
                                                           cap::reports_queue_full, cap::latches_late, cap::counts_latch_misses,
                                                           cap::reports_display_timing, cap::fullscreens, cap::manages_itself,
                                                           cap::uploads_images, cap::takes_text_input, cap::prestarts_gpu,
-                                                          cap::reads_clipboard_anywhere>>());
+                                                          cap::reads_clipboard_anywhere, cap::measures_photons>>());
 
 }  // namespace mayag::platform

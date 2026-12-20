@@ -147,6 +147,10 @@ struct SettingsPanelProps {
     /// panel on a wide screen strands each row's control far from its
     /// title. 0 = edge to edge at any width.
     float       max_width = 0.0f;
+    /// Non-zero: everything the rows read except the scroll offset (the
+    /// app's memo key without it). A wheel step then reuses every row
+    /// instead of rebuilding ~600 nodes. 0 = rows built every call.
+    std::uint64_t rows_key = 0;
 };
 
 // ── geometry (fixed, so selection can be scrolled into view exactly) ──────
@@ -612,6 +616,10 @@ template <ControlContext C, class On>
                 | gap(10.0f) | align(Align::center) | width(pct(100)) | height(56.0f) | pad(0, 16.0f, 0, 24.0f);
 
     // ── body ───────────────────────────────────────────────────────────────────────
+    // The rows are most of the panel; a wheel step moves them and changes
+    // nothing in them, so with p.rows_key they are memoized apart from the
+    // scroll offset (scroll_view below reads that, not them).
+    const auto build_rows = [&]() -> Node {
     std::vector<Node> blocks;
     // The page's title over what is on it (its groups, "Font · Colors ·
     // Window"): a map of the page before the first row. Searching: what
@@ -797,8 +805,10 @@ template <ControlContext C, class On>
                             text_owned("No settings match \u201C" + st.query + "\u201D") | font(t.type(Tier::body)) | fg(t.text_secondary),
                             text_owned("Try fewer words, or press esc to clear the search") | font(t.type(Tier::small)) | fg(muted))
                           | gap(8.0f) | align(Align::center) | width(pct(100)) | pad(56.0f, 0)).build());
-    auto content = v(std::move(blocks)) | gap(kSetGap) | pad(4.0f, 28.0f, 32.0f, 28.0f) | width(pct(100));
-    Node body = scroll_view(c, base + ".rows", st.scroll, std::move(content),
+    return (v(std::move(blocks)) | gap(kSetGap) | pad(4.0f, 28.0f, 32.0f, 28.0f) | width(pct(100))).build();
+    };
+    Node content = p.rows_key != 0 ? memo(p.rows_key, build_rows) : build_rows();
+    Node body = scroll_view(c, base + ".rows", st.scroll, node(std::move(content)),
                             [on](ScrollOp op) { return on(SettingsOp{[op](SettingsPanelState& s) { op(s.scroll); }}); });
 
     // ── footer: key hints ────────────────────────────────────────────────

@@ -1773,8 +1773,8 @@ class VulkanDevice {
         b.sType = vk::VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         b.srcAccessMask = src_access; b.dstAccessMask = dst_access;
         b.oldLayout = old_layout; b.newLayout = new_layout;
-        b.srcQueueFamilyIndex = vk::VK_QUEUE_FAMILY_IGNORED;
-        b.dstQueueFamilyIndex = vk::VK_QUEUE_FAMILY_IGNORED;
+        b.srcQueueFamilyIndex = static_cast<std::uint32_t>(vk::VK_QUEUE_FAMILY_IGNORED);
+        b.dstQueueFamilyIndex = static_cast<std::uint32_t>(vk::VK_QUEUE_FAMILY_IGNORED);
         b.image = image;
         b.subresourceRange = {vk::VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         api_->CmdPipelineBarrier(cb, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
@@ -1957,7 +1957,7 @@ class VulkanDevice {
         sub.pipelineBindPoint = vk::VK_PIPELINE_BIND_POINT_GRAPHICS;
         sub.colorAttachmentCount = 1; sub.pColorAttachments = &ref;
         vk::VkSubpassDependency dep{};
-        dep.srcSubpass = vk::VK_SUBPASS_EXTERNAL; dep.dstSubpass = 0;
+        dep.srcSubpass = static_cast<std::uint32_t>(vk::VK_SUBPASS_EXTERNAL); dep.dstSubpass = 0;
         dep.srcStageMask = vk::VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         dep.dstStageMask = vk::VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         // A frame can span several passes over one target (backdrop
@@ -2708,8 +2708,8 @@ class VulkanDevice {
         b.sType = vk::VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         b.srcAccessMask = src_access; b.dstAccessMask = dst_access;
         b.oldLayout = old_layout; b.newLayout = new_layout;
-        b.srcQueueFamilyIndex = vk::VK_QUEUE_FAMILY_IGNORED;
-        b.dstQueueFamilyIndex = vk::VK_QUEUE_FAMILY_IGNORED;
+        b.srcQueueFamilyIndex = static_cast<std::uint32_t>(vk::VK_QUEUE_FAMILY_IGNORED);
+        b.dstQueueFamilyIndex = static_cast<std::uint32_t>(vk::VK_QUEUE_FAMILY_IGNORED);
         b.image = image;
         b.subresourceRange = {vk::VK_IMAGE_ASPECT_COLOR_BIT, base, count, 0, 1};
         api_->CmdPipelineBarrier(cb, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);

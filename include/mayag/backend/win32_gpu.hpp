@@ -139,6 +139,13 @@ class Win32Gpu {
     [[nodiscard]] bool last_shown_vblank(LONGLONG& qpc, UINT& refresh) const noexcept {
         return api_ == Api::d3d11 && d3d_->last_shown_vblank(qpc, refresh);
     }
+    /// The newest present on screen and when (D3D11 only; QPC).
+    [[nodiscard]] bool last_shown_present(UINT& count, LONGLONG& qpc) const noexcept {
+        return api_ == Api::d3d11 && d3d_->last_shown_present(count, qpc);
+    }
+    [[nodiscard]] UINT last_present_count() const noexcept {
+        return api_ == Api::d3d11 ? d3d_->last_present_count() : 0u;
+    }
     void resize(Vec2 logical, float dpi) {
         if (api_ == Api::d3d11) d3d_->resize(logical, dpi);
 #if MAYAG_GPU_VULKAN

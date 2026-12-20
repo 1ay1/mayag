@@ -16,6 +16,7 @@
 // about to exit (there is no frame left to protect, and the line must land).
 
 #include <jaal/kernel/pool.hpp>
+#include "target.hpp"   // MAYAG_PRINTF_FMT
 
 #include <cstdarg>
 #include <cstdio>
@@ -51,7 +52,7 @@ inline std::string vformat(const char* fmt, std::va_list ap) {
 
 /// printf-style: format here, write on the diagnostics worker. Never blocks
 /// on the stream; safe from a frame, a WndProc, a GPU callback.
-[[gnu::format(printf, 1, 2)]] inline void say(const char* fmt, ...) {
+MAYAG_PRINTF_FMT(1, 2) inline void say(const char* fmt, ...) {
     std::va_list ap;
     va_start(ap, fmt);
     std::string line = detail::vformat(fmt, ap);
@@ -65,7 +66,7 @@ inline std::string vformat(const char* fmt, std::va_list ap) {
 
 /// Synchronous, for a process about to exit (could not open a window...).
 /// Never from a frame path.
-[[gnu::format(printf, 1, 2)]] inline void fatal(const char* fmt, ...) {
+MAYAG_PRINTF_FMT(1, 2) inline void fatal(const char* fmt, ...) {
     std::va_list ap;
     va_start(ap, fmt);
     std::vfprintf(stderr, fmt, ap);

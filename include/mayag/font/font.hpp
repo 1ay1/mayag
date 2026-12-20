@@ -633,12 +633,12 @@ class Face {
         for (const std::string_view suffix : {std::string_view{" Italic"}, std::string_view{" Oblique"}})
             if (s.size() > suffix.size() && s.substr(s.size() - suffix.size()) == suffix) s.remove_suffix(suffix.size());
         if (s == "Italic" || s == "Oblique" || s == "Regular Italic") return 400;
-        static constexpr std::pair<std::string_view, float> names[] = {
+        static constexpr std::pair<std::string_view, int> names[] = {
             {"Thin", 100}, {"Ultralight", 200}, {"ExtraLight", 200}, {"Extra Light", 200},
             {"Light", 300}, {"Regular", 400}, {"Medium", 500}, {"Semibold", 600},
             {"SemiBold", 600}, {"Semi Bold", 600}, {"Bold", 700}, {"ExtraBold", 800},
             {"Extra Bold", 800}, {"Heavy", 800}, {"Black", 900}};
-        for (const auto& [n, w] : names) if (s == n) return w;
+        for (const auto& [n, w] : names) if (s == n) return static_cast<float>(w);
         return 0.0f;
     }
 
@@ -1520,7 +1520,7 @@ class FontStack : public Shaper {
             if (!serves(i, codepoint)) continue;
             return {i, faces_[i]->glyph_for(codepoint)};
         }
-        return {0, 0};
+        return {std::size_t{0}, std::uint16_t{0}};
     }
 
     /// The face index that leads `role`: its own face, else the primary.

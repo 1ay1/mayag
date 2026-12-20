@@ -84,9 +84,11 @@ struct TabbedWindowProps {
 template <ControlContext C>
 [[nodiscard]] inline Node tabbed_window(const C&, const TabbedWindowProps& p, Node strip, Node body) {
     if (p.switch_t < 1.0f) {
+        // Short and mostly opaque: the new tab is readable on the first frame
+        // after the click (a body starting at 35% read as lag, not motion).
         const float e = 1.0f - (1.0f - p.switch_t) * (1.0f - p.switch_t) * (1.0f - p.switch_t);   // ease-out cubic
-        body = (node(std::move(body)) | translate(static_cast<float>(p.switch_dir) * (1.0f - e) * 42.0f, 0.0f)
-                | opacity(0.35f + 0.65f * e)).build();
+        body = (node(std::move(body)) | translate(static_cast<float>(p.switch_dir) * (1.0f - e) * 20.0f, 0.0f)
+                | opacity(0.75f + 0.25f * e)).build();
     }
     const float sh = std::round(p.strip_full * std::clamp(p.strip_t, 0.0f, 1.0f));
     if (sh < 0.5f) return body;

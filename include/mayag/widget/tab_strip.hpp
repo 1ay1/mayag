@@ -424,8 +424,8 @@ template <ControlContext C>
         if (o.icon) row.push_back(tab_icon(t, tb, time, on, icon_d));
         row.push_back((v_list(std::move(lines), t.spaced(1)) | justify(Justify::center) | grow() | min_size(0, 0)).build());
         row.push_back(std::move(trailing));
-        items.push_back((h_list(std::move(row), t.spaced(two_lines ? 9 : 7))
-                         | align(Align::center) | pad(0, t.spaced(7), 0, t.spaced(o.icon ? 6 : 10))
+        items.push_back((h_list(std::move(row), t.spaced(two_lines ? 9.0f : 7.0f))
+                         | align(Align::center) | pad(0, t.spaced(7), 0, t.spaced(o.icon ? 6.0f : 10.0f))
                          | width(0) | grow() | shrink() | min_size(o.min_tab, tab_h) | max_size(o.max_tab, tab_h) | height(tab_h)
                          | radius(lifted ? rad : 0.0f)
                          | bg(on && !slide ? on_bg
