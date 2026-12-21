@@ -79,6 +79,7 @@
 #include "stepper.hpp"
 #include "tab_bar.hpp"
 #include "tab_launcher.hpp"
+#include "tab_line.hpp"
 #include "tab_peek.hpp"
 #include "tab_strip.hpp"
 #include "telemetry.hpp"
