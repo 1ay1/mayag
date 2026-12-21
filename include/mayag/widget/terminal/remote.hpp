@@ -105,4 +105,47 @@ template <ControlContext C>
             | absolute((b.size.x - w) * 0.5f, b.size.y - std::round(fs * (kept ? 6.4f : 5.2f)) - 18.0f)).build();
 }
 
+struct TakenElsewhereProps {
+    std::string alias;      ///< where the tab runs: "dev"
+    double      since = 0.0;   ///< seconds since it was taken (the card's entrance)
+    bool        motion = true;
+};
+
+/// A tab kept on another machine that a window on a third one took: this
+/// window's view of it stopped following. Calm (nothing is wrong, nothing is
+/// lost): it says where the tab is followed now and offers it back.
+/// Clicked on node_id(id + ".take").
+template <ControlContext C>
+[[nodiscard]] inline Node taken_elsewhere(const C& c, std::string_view id, const TermBox& b, const TakenElsewhereProps& p) {
+    using term_detail::mono;
+    const Theme& t = c.theme;
+    const auto tone = t.readable(t.accent), paper = t.background, ink = t.text_primary, dim = mix(ink, paper, 0.45f);
+    const float fs = t.type_at(b.font_size, Tier::body);
+    const std::string nid = std::string{id} + ".take";
+    const bool hov = c.hovered(node_id(nid));
+    Node take = (h(mono("take back", t.type_at(b.font_size, Tier::small), paper) | semibold,
+                   mono("\u23CE", t.type_at(b.font_size, Tier::fine), mix(paper, ink, 0.25f)))
+                 | gap(6.0f) | align(Align::center) | pad(0, 9.0f) | height(std::round(fs * 1.9f))
+                 | bg(hov ? mix(ink, paper, 0.1f) : ink) | border(1.0f, ink) | pointer_cursor | id_of(nid)).build();
+    std::vector<Node> lines;
+    lines.push_back((h(mono("\u25EB", t.type_at(b.font_size, Tier::fine), tone), mono(p.alias + " \u00B7 open on another computer", fs, ink) | semibold)
+                     | gap(8.0f) | align(Align::center)).build());
+    lines.push_back((mono("this window stopped following it until you take it back", t.type_at(b.font_size, Tier::fine), dim) | ellipsis).build());
+    lines.push_back((h(mono("\u25CF", t.type_at(b.font_size, Tier::fine), t.readable(t.success)),
+                       mono("still running on " + p.alias + " \u00B7 nothing is lost", t.type_at(b.font_size, Tier::fine), mix(ink, paper, 0.2f)) | ellipsis)
+                     | gap(6.0f) | align(Align::center)).build());
+    std::vector<Node> row;
+    row.push_back((v(std::move(lines)) | gap(4.0f) | grow() | min_size(0, 0)).build());
+    row.push_back(std::move(take));
+    const float w = std::min(620.0f, b.size.x - 32.0f);
+    const float e = std::clamp(static_cast<float>(p.since) * 5.0f, 0.0f, 1.0f);
+    const float ease = p.motion ? 1.0f - (1.0f - e) * (1.0f - e) * (1.0f - e) : 1.0f;
+    return (h(std::move(row))
+            | gap(10.0f) | align(Align::center) | pad(10.0f, 14.0f) | width(w)
+            | bg(mix(paper, ink, 0.04f)) | border(1.0f, mix(paper, tone, 0.55f))
+            | shadow(28.0f, colors::black.fade(0.45f), {0.0f, 10.0f}) | role(a11y::Role::dialog) | label("open on another computer")
+            | opacity(ease) | translate(0.0f, (1.0f - ease) * 12.0f)
+            | absolute((b.size.x - w) * 0.5f, b.size.y - std::round(fs * 6.4f) - 18.0f)).build();
+}
+
 }  // namespace mayag::dsl
