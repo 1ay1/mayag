@@ -24,6 +24,13 @@ struct ClipboardSend {
     std::string text;
 };
 
+/// One kind of data on the clipboard: its MIME type ("image/png",
+/// "text/plain", "text/uri-list") and its bytes.
+struct ClipItem {
+    std::string mime;
+    std::string data;
+};
+
 /// When the display last refreshed and how often it does, as reported by the
 /// compositor (wp_presentation). The host schedules frames against this.
 struct DisplayTiming {

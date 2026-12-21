@@ -15,10 +15,14 @@
 
 #include <jaal/jaal.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -108,6 +112,69 @@ struct read_clipboard {
         return {[id, f = std::forward<F>(f), g = std::move(e.make)](std::string s) { return f(id, g(std::move(s))); }};
     }
 };
+
+using ClipItem = platform::ClipItem;
+
+/// The clipboard by type: every type it offers now, and the data of the
+/// wanted ones it has, in the order they were asked for, each read whole.
+struct ClipboardData {
+    std::vector<std::string> types;
+    std::vector<ClipItem>    items;
+};
+
+/// Read the clipboard by MIME type (an image paste; kitty's OSC 5522).
+/// `wanted` empty: only which types there are. "text/plain" is answered by
+/// whatever text the owner has (UTF8_STRING, text/plain;charset=utf-8...),
+/// under the name asked for. A window that knows only text answers with
+/// text alone. Read off the UI thread, as ReadClipboard is.
+template <class Msg> struct ReadClipboardData {
+    std::vector<std::string>              wanted;
+    std::function<Msg(ClipboardData)>     make;
+};
+struct read_clipboard_data {
+    static constexpr std::string_view name = "read_clipboard_data";
+    template <class Msg> using type = ReadClipboardData<Msg>;
+    template <class F, class M>
+    static auto fmap(F&& f, ReadClipboardData<M> e) -> ReadClipboardData<std::invoke_result_t<F, M>> {
+        return {std::move(e.wanted), [f = std::forward<F>(f), g = std::move(e.make)](ClipboardData d) { return f(g(std::move(d))); }};
+    }
+    template <class Id, class F, class M>
+    static auto fmap_with(const Id& id, F&& f, ReadClipboardData<M> e) -> ReadClipboardData<std::invoke_result_t<F, const Id&, M>> {
+        return {std::move(e.wanted), [id, f = std::forward<F>(f), g = std::move(e.make)](ClipboardData d) { return f(id, g(std::move(d))); }};
+    }
+};
+
+/// Put several types on the clipboard at once (an image and its text). A
+/// window that knows only text takes the text item.
+struct WriteClipboardData { std::vector<ClipItem> items; };
+using write_clipboard_data = jaal::pure_fx<WriteClipboardData, "write_clipboard_data">;
+
+/// A text type's other names, as clipboards spell them (X11 atoms, charsets).
+[[nodiscard]] inline bool clip_text_type(std::string_view m) noexcept {
+    return m == "text/plain" || m == "text/plain;charset=utf-8" || m == "text/plain;charset=UTF-8" || m == "UTF8_STRING" ||
+           m == "TEXT" || m == "STRING" || m == "COMPOUND_TEXT";
+}
+/// Which offered type answers `want`: itself, else (for text/plain) the best text.
+[[nodiscard]] inline std::optional<std::string> clip_match(std::string_view want, const std::vector<std::string>& offered) {
+    for (const auto& o : offered) if (o == want) return o;
+    if (want == "text/plain" || want == "text/plain;charset=utf-8")
+        for (const char* t : {"text/plain;charset=utf-8", "text/plain;charset=UTF-8", "UTF8_STRING", "text/plain", "TEXT", "STRING"})
+            for (const auto& o : offered) if (o == t) return o;
+    return std::nullopt;
+}
+/// The types worth telling a program: MIME names (no X11 atoms like
+/// TARGETS or UTF8_STRING), text/plain whenever there is text at all.
+[[nodiscard]] inline std::vector<std::string> clip_public_types(const std::vector<std::string>& offered) {
+    std::vector<std::string> out;
+    bool text = false;
+    for (const auto& o : offered) {
+        if (clip_text_type(o)) { text = true; if (o != "text/plain") continue; }
+        if (o.find('/') == std::string::npos) continue;   // an atom, not a MIME type
+        if (std::find(out.begin(), out.end(), o) == out.end()) out.push_back(o);
+    }
+    if (text && std::find(out.begin(), out.end(), "text/plain") == out.end()) out.emplace_back("text/plain");
+    return out;
+}
 
 /// Put an installed font family into a role of the app's font stack, to
 /// show text in it (a typeface picker: every installed family offered, each
@@ -283,7 +350,8 @@ using backlog = jaal::pure_fx<SetBacklog, "backlog">;
 /// Every window effect, for a program that wants the whole set.
 template <class Msg>
 using window_cmd = jaal::Cmd<Msg, set_title, write_clipboard, set_fullscreen, set_cursor,
-                             focus, upload_image, release_image, patch_image, read_clipboard, window_action, world>;
+                             focus, upload_image, release_image, patch_image, read_clipboard, read_clipboard_data,
+                             write_clipboard_data, window_action, world>;
 
 }  // namespace mayag
 

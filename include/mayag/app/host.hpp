@@ -723,7 +723,7 @@ class window_host {
         auto hint = wait_hint_inner();
         // A clipboard read in flight can't wake the loop itself (it is a
         // future, not a message): look again every millisecond until it lands.
-        if (!pastes_.empty() || !font_jobs_.empty() || !fonts_done_.empty()) hint = hint ? std::min(*hint, ns{1'000'000}) : ns{1'000'000};
+        if (!pastes_.empty() || !data_pastes_.empty() || !font_jobs_.empty() || !fonts_done_.empty()) hint = hint ? std::min(*hint, ns{1'000'000}) : ns{1'000'000};
         const double rep = window_repeat_in();
         if (rep < 0.0) return hint;
         const ns r{static_cast<std::int64_t>(rep * 1e9)};
@@ -808,6 +808,65 @@ class window_host {
             return std::nullopt;
         } else {
             return e.make(window_.get_clipboard());
+        }
+    }
+    /// Several types onto the clipboard (an image and its text); a window
+    /// that knows only text takes the text.
+    void handle(const WriteClipboardData& e) {
+        if constexpr (requires { window_.set_clipboard_data(e.items); }) {
+            window_.set_clipboard_data(e.items);
+        } else {
+            for (const auto& it : e.items)
+                if (clip_text_type(it.mime)) { window_.set_clipboard(it.data); break; }
+        }
+    }
+    /// The clipboard by type: the types now (on this thread, from the
+    /// window), the wanted data read on the clipboard lane as a text paste
+    /// is -- one pipe per type, read in turn. Ours (or a scripted window's):
+    /// at once. A window that knows only text answers as text/plain.
+    template <class Msg>
+    std::optional<Msg> handle(ReadClipboardData<Msg> e) {
+        if constexpr (requires { window_.clipboard_types(); window_.clipboard_own(std::string_view{}); }) {
+            ClipboardData d;
+            const std::vector<std::string> offered = window_.clipboard_types();
+            d.types = clip_public_types(offered);
+            std::vector<std::pair<std::string, std::string>> picks;   // (asked, offered)
+            for (const auto& w : e.wanted) {
+                if (std::ranges::any_of(picks, [&](const auto& p) { return p.first == w; })) continue;
+                if (auto o = clip_match(w, offered)) picks.emplace_back(w, std::move(*o));
+            }
+            if (picks.empty()) return e.make(std::move(d));
+            if (window_.clipboard_own(picks.front().second)) {   // ours: at once
+                for (const auto& [a, o] : picks) d.items.push_back(ClipItem{a, window_.clipboard_own(o).value_or(std::string{})});
+                return e.make(std::move(d));
+            }
+            if constexpr (requires { window_.clipboard_read_fd(std::string_view{}); } && platform::has<W, platform::cap::pipes_clipboard> &&
+                          !platform::has<W, platform::cap::scripted> && std::same_as<Msg, typename P::Msg>) {
+                std::vector<int> fds;
+                std::vector<std::string> asked;
+                for (const auto& [a, o] : picks) { fds.push_back(window_.clipboard_read_fd(o)); asked.push_back(a); }
+                if (!clip_lane_) clip_lane_.emplace(1u);
+                data_pastes_.push_back(DataPaste{std::move(e.make), std::move(d), std::move(asked),
+                                                 clip_lane_->submit(+[](std::stop_token, std::vector<int> f) {
+                                                     std::vector<std::string> out;
+                                                     for (const int x : f) out.push_back(x < 0 ? std::string{} : W::read_clipboard_fd(x));
+                                                     return out;
+                                                 }, std::move(fds))});
+                return std::nullopt;
+            } else {
+                return e.make(std::move(d));
+            }
+        } else {
+            std::vector<std::string> want = std::move(e.wanted);
+            return handle(ReadClipboard<Msg>{[make = std::move(e.make), want = std::move(want)](std::string s) {
+                ClipboardData d;
+                if (!s.empty()) {
+                    d.types = {"text/plain"};
+                    for (const auto& w : want)
+                        if (clip_text_type(w)) { d.items.push_back(ClipItem{w, std::move(s)}); break; }
+                }
+                return make(std::move(d));
+            }});
         }
     }
     /// A font family into a role (effects.hpp, LoadFont): the files are read
@@ -1892,9 +1951,19 @@ class window_host {
             k.dispatch(p.make(std::move(text)));
             dirty_ = true;
         }
+        while (!data_pastes_.empty() && data_pastes_.front().data.ready()) {
+            DataPaste p = std::move(data_pastes_.front());
+            data_pastes_.erase(data_pastes_.begin());
+            std::vector<std::string> got;
+            try { if (auto t = p.data.try_take()) got = std::move(*t); } catch (...) {}
+            for (std::size_t i = 0; i < p.asked.size(); ++i)
+                p.d.items.push_back(ClipItem{std::move(p.asked[i]), i < got.size() ? std::move(got[i]) : std::string{}});
+            k.dispatch(p.make(std::move(p.d)));
+            dirty_ = true;
+        }
     }
     [[nodiscard]] bool paste_ready() const {
-        return !pastes_.empty() && pastes_.front().text.ready();
+        return (!pastes_.empty() && pastes_.front().text.ready()) || (!data_pastes_.empty() && data_pastes_.front().data.ready());
     }
     /// Font families whose files are read: into the stack, in the order they
     /// were asked for, and their answers into the kernel -- before view(), so
@@ -2561,6 +2630,13 @@ class window_host {
     };
     std::optional<jaal::kernel::pool> clip_lane_;
     std::vector<Paste>  pastes_;
+    struct DataPaste {   // ReadClipboardData: the types known, the data reading
+        std::function<typename P::Msg(ClipboardData)>        make;
+        ClipboardData                                         d;
+        std::vector<std::string>                              asked;
+        jaal::kernel::job_result<std::vector<std::string>>    data;
+    };
+    std::vector<DataPaste> data_pastes_;
     // LoadFont: families read on the font lane, then kept by (name, cuts)
     struct FontBox {
         std::unique_ptr<typo::system::LoadedFamily> f;

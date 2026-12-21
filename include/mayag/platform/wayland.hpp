@@ -1043,16 +1043,68 @@ class WaylandWindow {
     /// ours, the local copy answers at once.
     void set_clipboard(std::string_view text) {
         clipboard_.assign(text);
+        clip_items_.clear();
+        offer_source({"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"});
+    }
+    /// Several types at once (an image, and its text): each offered under its
+    /// own MIME type; a text/plain item also under the X names, as the text.
+    void set_clipboard_data(std::vector<ClipItem> items) {
+        clipboard_.clear();
+        std::vector<std::string> mimes;
+        for (const auto& it : items) {
+            if (std::ranges::find(mimes, it.mime) == mimes.end()) mimes.push_back(it.mime);
+            if (clipboard_.empty() && clip_text_mime(it.mime)) clipboard_ = it.data;
+        }
+        if (!clipboard_.empty())
+            for (const char* x : {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"})
+                if (std::ranges::find(mimes, x) == mimes.end()) mimes.emplace_back(x);
+        clip_items_ = std::move(items);
+        std::vector<const char*> names;
+        for (const auto& mt : mimes) names.push_back(mt.c_str());
+        offer_source(names);
+    }
+    [[nodiscard]] static bool clip_text_mime(std::string_view m) noexcept {
+        return m == "text/plain;charset=utf-8" || m == "text/plain" || m == "UTF8_STRING" || m == "TEXT" || m == "STRING";
+    }
+    void offer_source(const std::vector<const char*>& mimes) {
         const wl::Lib& L = wl::lib();
         if (ddm_ == nullptr || data_device_ == nullptr || L.i_data_source == nullptr || last_serial_ == 0) return;
         if (source_ != nullptr) wl::request_destroy(source_, wl::data_source_destroy);
         source_ = wl::request_new(ddm_, wl::ddm_create_data_source, L.i_data_source, wl::version_of(ddm_));
         if (source_ == nullptr) return;
         wl::add_listener(source_, &source_listener, this);
-        for (const char* mime : {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"})
-            wl::request(source_, wl::data_source_offer, mime);
+        for (const char* mime : mimes) wl::request(source_, wl::data_source_offer, mime);
         wl::request(data_device_, wl::data_device_set_selection, source_, last_serial_);
         if (display_ != nullptr) L.display_flush(display_);
+    }
+    /// The clipboard's types now: ours, or what its owner offers.
+    [[nodiscard]] std::vector<std::string> clipboard_types() const {
+        if (source_ != nullptr) {
+            std::vector<std::string> out;
+            for (const auto& it : clip_items_) out.push_back(it.mime);
+            if (!clipboard_.empty() && std::ranges::find(out, "text/plain") == out.end()) out.emplace_back("text/plain");
+            return out;
+        }
+        return selection_offer_ != nullptr ? selection_types_ : std::vector<std::string>{};
+    }
+    /// Our own data of type `mime`, while the clipboard is ours.
+    [[nodiscard]] std::optional<std::string> clipboard_own(std::string_view mime) const {
+        if (source_ == nullptr) return std::nullopt;
+        for (const auto& it : clip_items_) if (it.mime == mime) return it.data;
+        if (clip_text_mime(mime)) return clipboard_;
+        return std::string{};
+    }
+    /// A pipe the owner writes its `mime` data into (the reading is the
+    /// caller's, read_clipboard_fd); -1 when the clipboard is ours or empty.
+    [[nodiscard]] int clipboard_read_fd(std::string_view mime) {
+        if (source_ != nullptr || selection_offer_ == nullptr || mime.empty()) return -1;
+        int fds[2];
+        if (::pipe2(fds, O_CLOEXEC) != 0) return -1;
+        const std::string m{mime};
+        wl::request(selection_offer_, wl::data_offer_receive, m.c_str(), fds[1]);
+        ::close(fds[1]);
+        wl::lib().display_flush(display_);
+        return fds[0];
     }
 
     /// A pipe the clipboard's owner writes its text into, or -1 when the text
@@ -2103,6 +2155,9 @@ class WaylandWindow {
         Impl* w = self(data);
         const std::string_view m{mime};
         if (m == "text/uri-list") w->uri_offer_ = offer;
+        // every type of the newest offer (a selection's, kept when it becomes the clipboard)
+        if (w->types_offer_ != offer) { w->types_offer_ = offer; w->offer_types_.clear(); }
+        if (std::ranges::find(w->offer_types_, m) == w->offer_types_.end() && w->offer_types_.size() < 256) w->offer_types_.emplace_back(m);
         // the text an offer has, best first (a selection's mimes come before it)
         const int rank = m == "text/plain;charset=utf-8" ? 3 : m == "UTF8_STRING" ? 2 : (m == "text/plain" || m == "TEXT" || m == "STRING") ? 1 : 0;
         if (rank == 0) return;
@@ -2192,22 +2247,27 @@ class WaylandWindow {
             wl::request_destroy(w->selection_offer_, wl::data_offer_destroy);
         w->selection_offer_ = offer;
         w->selection_mime_ = offer != nullptr && offer == w->text_offer_ ? w->text_mime_ : std::string{};
+        w->selection_types_ = offer != nullptr && offer == w->types_offer_ ? w->offer_types_ : std::vector<std::string>{};
         if (offer != nullptr && w->uri_offer_ == offer) w->uri_offer_ = nullptr;
     }
 
     // ── the clipboard out: our wl_data_source ──
     static void on_source_target(void*, wl::proxy*, const char*) {}
-    static void on_source_send(void* data, wl::proxy*, const char*, std::int32_t fd) {
+    static void on_source_send(void* data, wl::proxy*, const char* mime, std::int32_t fd) {
         // Another client pastes: recorded, and written by the host off the UI
         // thread (take_clipboard_sends) -- never here, where a reader that
-        // stalls would stall a frame.
+        // stalls would stall a frame. The type it asked for, if we gave one.
         Impl* w = self(data);
-        w->clip_sends_.push_back(ClipboardSend{fd, w->clipboard_});
+        std::string bytes = w->clipboard_;
+        if (mime != nullptr)
+            for (const auto& it : w->clip_items_)
+                if (it.mime == mime) { bytes = it.data; break; }
+        w->clip_sends_.push_back(ClipboardSend{fd, std::move(bytes)});
     }
     static void on_source_cancelled(void* data, wl::proxy* source) {
         // someone else owns the clipboard now (an empty one: nothing to paste)
         Impl* w = self(data);
-        if (w->source_ == source) { w->source_ = nullptr; w->clipboard_.clear(); }
+        if (w->source_ == source) { w->source_ = nullptr; w->clipboard_.clear(); w->clip_items_.clear(); }
         wl::request_destroy(source, wl::data_source_destroy);
     }
     static void on_source_dnd(void*, wl::proxy*) {}
@@ -2900,6 +2960,10 @@ class WaylandWindow {
     std::string text_mime_;                 ///< ...and its best text type
     wl::proxy* selection_offer_ = nullptr;  ///< the clipboard, as offered to us (null: empty, or ours)
     std::string selection_mime_;
+    std::vector<std::string> selection_types_;   ///< ...every type it offers
+    wl::proxy* types_offer_    = nullptr;   ///< the offer whose types are arriving
+    std::vector<std::string> offer_types_;
+    std::vector<ClipItem> clip_items_;      ///< ours, by type (set_clipboard_data)
     wl::proxy* source_         = nullptr;   ///< our wl_data_source while we own the clipboard
     std::vector<ClipboardSend> clip_sends_;  ///< other clients' pastes of our text, for the host to write
     std::uint32_t last_serial_ = 0;         ///< the latest input event's serial (set_selection needs one)
@@ -3096,6 +3160,10 @@ class WaylandWindow {
     void set_clipboard(std::string_view text) { p_->set_clipboard(text); }
     [[nodiscard]] std::string get_clipboard() { return p_->get_clipboard(); }
     [[nodiscard]] int clipboard_read_fd() { return p_->clipboard_read_fd(); }
+    [[nodiscard]] int clipboard_read_fd(std::string_view mime) { return p_->clipboard_read_fd(mime); }
+    [[nodiscard]] std::vector<std::string> clipboard_types() const { return p_->clipboard_types(); }
+    [[nodiscard]] std::optional<std::string> clipboard_own(std::string_view mime) const { return p_->clipboard_own(mime); }
+    void set_clipboard_data(std::vector<ClipItem> items) { p_->set_clipboard_data(std::move(items)); }
     [[nodiscard]] std::vector<ClipboardSend> take_clipboard_sends() { return p_->take_clipboard_sends(); }
     [[nodiscard]] static std::string read_clipboard_fd(int fd) { return Impl::read_clipboard_fd(fd); }
     static void write_clipboard_fd(int fd, std::string text) { Impl::write_clipboard_fd(fd, std::move(text)); }

@@ -229,7 +229,28 @@ class Headless {
 
     void set_title(std::string_view t) { title_ = std::string{t}; }
     void set_cursor(CursorShape c) { cursor_ = static_cast<int>(c); }
-    void set_clipboard(std::string_view s) { clipboard_ = std::string{s}; }
+    void set_clipboard(std::string_view s) { clipboard_ = std::string{s}; clip_items_.clear(); }
+    /// By type, as a real clipboard holds an image and its text; a test puts
+    /// a screenshot on it this way and reads back what a program wrote.
+    void set_clipboard_data(std::vector<ClipItem> items) {
+        clipboard_.clear();
+        for (const auto& it : items)
+            if (it.mime == "text/plain" || it.mime == "text/plain;charset=utf-8") { clipboard_ = it.data; break; }
+        clip_items_ = std::move(items);
+    }
+    [[nodiscard]] std::vector<std::string> clipboard_types() const {
+        std::vector<std::string> out;
+        for (const auto& it : clip_items_) out.push_back(it.mime);
+        if (!clipboard_.empty() && std::ranges::find(out, "text/plain") == out.end()) out.emplace_back("text/plain");
+        return out;
+    }
+    /// The data of one type, now (a headless clipboard is always "ours").
+    [[nodiscard]] std::optional<std::string> clipboard_own(std::string_view mime) const {
+        for (const auto& it : clip_items_) if (it.mime == mime) return it.data;
+        if (mime == "text/plain" || mime == "text/plain;charset=utf-8") return clipboard_;
+        return std::string{};
+    }
+    [[nodiscard]] const std::vector<ClipItem>& clipboard_items() const noexcept { return clip_items_; }
     /// Fullscreen is recorded rather than performed, so a headless test can
     /// assert that an app ASKED for it. Without this the Cmd is unobservable
     /// and a test can only check the app's own bool -- which passes even when
@@ -431,6 +452,7 @@ class Headless {
 
     std::string title_ = "mayag";
     std::string clipboard_;
+    std::vector<ClipItem> clip_items_;
     bool        fullscreen_ = false;
     int         fullscreen_calls_ = 0;
     std::string record_dir_;
