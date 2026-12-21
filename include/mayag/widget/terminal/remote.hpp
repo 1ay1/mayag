@@ -44,14 +44,22 @@ struct ConnectionLostProps {
     /// scheduled -- the card waits for enter), and which try that is.
     double      retry_in = -1.0;
     int         attempt = 0;
+    /// The program runs on there regardless (a tab kept on that machine):
+    /// what to say about it ("your 2 tabs are still running there"). The card
+    /// then offers only to try now -- closing from here could not reach it.
+    std::string kept;
+    std::string why;        ///< kept: the link's last words ("Connection refused")
+    bool        trying = false;   ///< kept: a try is under way now
 };
 
 template <ControlContext C>
 [[nodiscard]] inline Node connection_lost(const C& c, std::string_view id, const TermBox& b, const ConnectionLostProps& p) {
     using term_detail::mono;
     const Theme& t = c.theme;
-    // red when it needs you; amber while it is getting itself back
-    const bool recovering = p.retry_in >= 0.0;
+    // red when it needs you; amber while it is getting itself back (a kept
+    // tab is never lost: amber, whatever the link)
+    const bool kept = !p.kept.empty();
+    const bool recovering = p.retry_in >= 0.0 || kept;
     const auto red = t.readable(recovering ? t.warning : t.danger), paper = t.background, ink = t.text_primary, dim = mix(ink, paper, 0.45f);
     const float fs = t.type_at(b.font_size, Tier::body);
     const std::string base{id};
@@ -66,24 +74,35 @@ template <ControlContext C>
     };
     const std::string when = p.gone < 60.0 ? "just now" : std::to_string(static_cast<int>(p.gone / 60.0)) + "m ago";
     const int secs = static_cast<int>(std::ceil(std::max(p.retry_in, 0.0)));
-    const std::string status = !recovering ? p.command + " exited 255 \u00B7 the connection dropped or was refused"
-                             : secs <= 0  ? "reconnecting now\u2026"
-                                          : "reconnecting in " + std::to_string(secs) + "s" +
-                                                (p.attempt > 0 ? " \u00B7 try " + std::to_string(p.attempt + 1) : std::string{});
+    std::string status = !recovering ? p.command + " exited 255 \u00B7 the connection dropped or was refused"
+                       : kept && p.trying ? "reconnecting now\u2026"
+                       : kept && p.retry_in < 0.0 ? std::string{"not reachable"}
+                       : secs <= 0  ? "reconnecting now\u2026"
+                                    : "reconnecting in " + std::to_string(secs) + "s" +
+                                          (p.attempt > 0 ? " \u00B7 try " + std::to_string(p.attempt + 1) : std::string{});
+    if (kept && !p.why.empty()) status += " \u00B7 " + p.why;
     const float w = std::min(620.0f, b.size.x - 32.0f);
     const float e = std::clamp(static_cast<float>(p.gone) * 5.0f, 0.0f, 1.0f);
     const float ease = p.motion ? 1.0f - (1.0f - e) * (1.0f - e) * (1.0f - e) : 1.0f;
-    return (h(v(h(mono(recovering ? "\u21BB" : "\u2716", t.type_at(b.font_size, Tier::fine), red), mono("lost " + p.alias, fs, ink) | semibold, mono(when, t.type_at(b.font_size, Tier::fine), dim))
-                    | gap(8.0f) | align(Align::center),
-                mono(status, t.type_at(b.font_size, Tier::fine), recovering ? mix(red, ink, 0.3f) : dim) | ellipsis)
-                  | gap(4.0f) | grow() | min_size(0, 0),
-              node(btn("close", "close", "esc", false)),
-              node(btn("reconnect", recovering ? "now" : "reconnect", "\u23CE", true)))
+    std::vector<Node> lines;
+    lines.push_back((h(mono(recovering ? "\u21BB" : "\u2716", t.type_at(b.font_size, Tier::fine), red), mono("lost " + p.alias, fs, ink) | semibold,
+                       mono(when, t.type_at(b.font_size, Tier::fine), dim))
+                     | gap(8.0f) | align(Align::center)).build());
+    lines.push_back((mono(status, t.type_at(b.font_size, Tier::fine), recovering ? mix(red, ink, 0.3f) : dim) | ellipsis).build());
+    if (kept)   // the point of keeping it: nothing is lost
+        lines.push_back((h(mono("\u25CF", t.type_at(b.font_size, Tier::fine), t.readable(t.success)),
+                           mono(p.kept, t.type_at(b.font_size, Tier::fine), mix(ink, paper, 0.2f)) | ellipsis)
+                         | gap(6.0f) | align(Align::center)).build());
+    std::vector<Node> row;
+    row.push_back((v(std::move(lines)) | gap(4.0f) | grow() | min_size(0, 0)).build());
+    if (!kept) row.push_back(btn("close", "close", "esc", false));
+    row.push_back(btn("reconnect", kept ? "try now" : recovering ? "now" : "reconnect", "\u23CE", true));
+    return (h(std::move(row))
             | gap(10.0f) | align(Align::center) | pad(10.0f, 14.0f) | width(w)
             | bg(mix(paper, ink, 0.04f)) | border(1.0f, mix(paper, red, 0.55f))
             | shadow(28.0f, colors::black.fade(0.45f), {0.0f, 10.0f}) | role(a11y::Role::dialog) | label("connection lost")
             | opacity(ease) | translate(0.0f, (1.0f - ease) * 12.0f)
-            | absolute((b.size.x - w) * 0.5f, b.size.y - std::round(fs * 5.2f) - 18.0f)).build();
+            | absolute((b.size.x - w) * 0.5f, b.size.y - std::round(fs * (kept ? 6.4f : 5.2f)) - 18.0f)).build();
 }
 
 }  // namespace mayag::dsl

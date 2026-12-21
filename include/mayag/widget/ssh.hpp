@@ -38,6 +38,10 @@ struct SshHost {
     std::string last;          ///< "2h ago"
     bool        connected = false;
     int         sessions = 0;  ///< open tabs/panes on it
+    /// Tabs kept on it (they run in its own keeper and outlive every window
+    /// here), and whether the link to it is up now.
+    int         kept = 0;
+    bool        kept_down = false;
     /// What the last probe found (the app probes; the widget draws): unknown,
     /// reachable with a round trip, or not with the reason.
     enum class Link : std::uint8_t { unknown, probing, up, down } link = Link::unknown;

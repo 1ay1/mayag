@@ -842,6 +842,14 @@ template <ControlContext C, class On>
                 if (hst.link == L::up && hst.rtt_ms >= 0) top.push_back(mono(std::to_string(hst.rtt_ms) + "ms", t.type(Tier::fine), faint).build());
             }
             {
+                // tabs kept there: the work that goes on whether you look or not
+                if (hst.kept > 0) {
+                    const auto col = t.readable(hst.kept_down ? t.warning : t.info);
+                    top.push_back((h(mono("\u25C6", t.type(Tier::fine), col), mono(std::to_string(hst.kept), t.type(Tier::fine), col))
+                                   | gap(2.0f) | align(Align::center) | height(15.0f) | pad(0, 4.0f) | radius(3.0f) | bg(col.fade(0.12f))
+                                   | tooltip(std::to_string(hst.kept) + (hst.kept == 1 ? " tab kept there" : " tabs kept there") +
+                                             (hst.kept_down ? " \u00B7 link down, still running" : ""))).build());
+                }
                 const auto up = std::count(hst.tunnel.begin(), hst.tunnel.end(), SshHost::Tunnel::up);
                 const bool bad = std::any_of(hst.tunnel.begin(), hst.tunnel.end(), [](SshHost::Tunnel x) { return x == SshHost::Tunnel::down || x == SshHost::Tunnel::conflict; });
                 if (up > 0 || bad)
@@ -1135,6 +1143,13 @@ template <ControlContext C, class On>
             title.push_back((h(box() | size(7.0f, 7.0f) | radius(3.5f) | bg(t.success),
                                text_owned(std::to_string(hst.sessions) + " open") | font(t.type(Tier::small)) | fg(t.readable(t.success)))
                              | gap(5.0f) | align(Align::center)).build());
+        if (hst.kept > 0) {   // its tabs that outlive every window here: enter brings them back
+            const auto col = t.readable(hst.kept_down ? t.warning : t.info);
+            title.push_back((h(mono("\u25C6", t.type(Tier::small), col),
+                               text_owned(std::to_string(hst.kept) + " kept there" + (hst.kept_down ? " \u00B7 link down, still running" : ""))
+                                   | font(t.type(Tier::small)) | fg(col))
+                             | gap(5.0f) | align(Align::center)).build());
+        }
         const auto pin_id = node_id(base + ".pin");
         title.push_back(spacer().build());
         title.push_back((h(hst.pinned ? (text_owned("\u2605") | font(t.type(Tier::large)) | fg(t.readable(t.warning, 3.0f))).build()
