@@ -16,16 +16,18 @@
 // flagged lines are tinted and annotated, and N actions with their keys; the
 // focused one is filled. `appear` (0..1) drives the entrance: it fades, rises
 // and settles from a slight scale. Pure view -- the app owns focus, keys and
-// the overlay (so it can animate the exit too).
+// the overlay (so it can animate the exit too). Preview lines and the field
+// are drawn as typed: no ligatures (a fingerprint's "1x0" stays three letters).
 //
 // Interaction: Clicked on part_id(id, i) runs action i; part_id(id, 100)
-// toggles the remember box.
+// toggles the remember box. A `field` is drawn only: the app routes the keys.
 
 #include "control.hpp"
 #include "icons.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -44,6 +46,14 @@ struct DialogAction {
     Tone        tone = Tone::normal;
 };
 
+/// A one-line answer typed into the dialog (a password, a code). The app
+/// owns the keys and what is typed; `text` is drawn as given (the app masks
+/// a secret), with the caret after it.
+struct DialogField {
+    std::string text;
+    std::string placeholder;       ///< shown dim while `text` is empty
+};
+
 struct TermDialogSpec {
     std::string tag;               ///< "PASTE", "CLOSE", "QUIT"
     Color<Srgb> tone{};            ///< the tag / frame colour (alpha 0: accent)
@@ -53,6 +63,7 @@ struct TermDialogSpec {
     std::string meta;              ///< top-right of the frame ("3 lines · 84 chars")
     std::vector<DialogLine> preview;
     int         preview_more = 0;  ///< lines not shown
+    std::optional<DialogField> field;   ///< engaged: an answer is typed in it
     std::vector<DialogAction> actions;
     int         focused = 0;
     std::string remember;          ///< a checkbox label ("" = none)
@@ -119,6 +130,20 @@ template <ControlContext C>
     std::vector<Node> rows;
     rows.push_back(head.build());
 
+    // ── the field: what is typed, the caret after it ─────────────────────
+    if (s.field) {
+        const float pulse = 0.5f + 0.5f * static_cast<float>(std::cos(ambient_time(frame_time(c)) * 3.2));
+        const bool empty = s.field->text.empty();
+        std::vector<Node> in;
+        if (!empty) in.push_back((mono(s.field->text, t.type(Tier::body), ink) | no_ligatures | ellipsis | min_size(0, 0)).build());
+        in.push_back((box() | size(2.0f, std::round(fs * 1.15f)) | bg(tone.fade(0.35f + 0.65f * pulse))).build());
+        if (empty) in.push_back((mono(s.field->placeholder, t.type(Tier::small), dim) | ellipsis | min_size(0, 0)).build());
+        rows.push_back((h(std::move(in)) | gap(empty ? 8.0f : 2.0f) | align(Align::center) | height(std::round(fs * 2.3f)) | pad(0, 12.0f)
+                        | width(pct(100)) | radius(r) | border(1.0f, tone.fade(0.55f))
+                        | bg(luminance(paper) < 0.4f ? mix(paper, colors::black, 0.18f) : mix(paper, ink, 0.03f))
+                        | shadow(10.0f, tone.fade(0.18f), {0.0f, 0.0f})).build());
+    }
+
     // ── the preview: numbered, flagged lines tinted ──────────────────────
     if (!s.preview.empty()) {
         // ambient: 30 Hz, and it schedules its own next step, so the pulse
@@ -133,7 +158,7 @@ template <ControlContext C>
             lines.push_back((h(mono(l.flag ? "\u25B6" : " ", t.type(Tier::fine), danger.fade(0.6f + 0.4f * pulse)) | width(10.0f),
                                mono(num, t.type(Tier::small), l.flag ? danger : mix(paper, ink, 0.3f)),
                                mono(l.text.empty() ? std::string{" "} : l.text, t.type(Tier::small), l.flag ? ink : mix(ink, paper, 0.15f))
-                                   | grow() | ellipsis | min_size(0, 0),
+                                   | no_ligatures | grow() | ellipsis | min_size(0, 0),
                                mono(l.note.empty() ? std::string{} : "\u26A0 " + l.note, t.type(Tier::fine), danger))
                              | gap(8.0f) | align(Align::center) | height(std::round(fs * 1.55f)) | pad(0, 8.0f, 0, 4.0f)
                              | bg(l.flag ? danger.fade(0.055f + 0.025f * pulse) : paper.fade(0.0f))
