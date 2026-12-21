@@ -53,6 +53,7 @@ namespace mayag::dsl {
 struct SshManagerAction {
     enum class Kind : std::uint8_t {
         connect, connect_here, save, remove, pin, copy_command,
+        connect_split,                    ///< in a pane beside the one you came from
         save_folder, remove_folder,       ///< folder: draft_folder / old_alias
         import_source,                    ///< host = index into props.imports
         files_open,                       ///< list `path` ("" = home) on `host`
@@ -132,6 +133,9 @@ struct SshManagerProps {
     std::vector<SshImportSource> imports;
     SshFilesView                 files;
     bool                         tunnels_known = true;   ///< the OS lets the app see listening ports
+    /// The Files tab is offered (the app can list a host's files). Off: no
+    /// tab bar, and `f` starts the filter as `/` does.
+    bool                         files_tab = true;
     /// A tab's page rather than a card over the window: fills its box edge to
     /// edge -- no border, radius, shadow or close button (the tab closes it).
     bool                         windowed = false;
@@ -617,6 +621,15 @@ inline void move_sel(SshManagerState& st, const std::vector<SshHost>& hosts, std
             const auto v = d::flat(d::groups_of(hosts, st.filter.text, now));
             if (v.empty() && !st.filter.text.empty())   // nothing matches: make it a host
                 return SshManagerOp{[hp, t = st.filter.text](SshManagerState& s) { o::begin_edit(s, *hp, -1, t); }};
+            // typed a name and it matches: enter connects, as a picker does
+            // (⌥⏎ in this tab, ⇧⏎ beside it); with nothing typed, the list has the keys again
+            if (!st.filter.text.empty() && st.sel >= 0 && st.sel < static_cast<int>(hosts.size()))
+                return SshManagerOp{[hp, now, here = md.alt, split = md.shift](SshManagerState& s) {
+                    const auto f = d::flat(d::groups_of(*hp, s.filter.text, now));
+                    if (!f.empty() && std::find(f.begin(), f.end(), s.sel) == f.end()) s.sel = f.front();
+                    s.filtering = false;
+                    s.out.push_back({here ? A::Kind::connect_here : split ? A::Kind::connect_split : A::Kind::connect, s.sel, {}, {}});
+                }};
             return SshManagerOp{[hp, now](SshManagerState& s) {
                 s.filtering = false;
                 const auto f = d::flat(d::groups_of(*hp, s.filter.text, now));
@@ -633,6 +646,8 @@ inline void move_sel(SshManagerState& st, const std::vector<SshHost>& hosts, std
     switch (k) {
         case Key::escape:
             if (st.confirm_delete) return SshManagerOp{[](SshManagerState& s) { s.confirm_delete = false; }};
+            // a filter left from the last connect narrows the list: esc shows them all first
+            if (!st.filter.text.empty()) return SshManagerOp{[](SshManagerState& s) { s.filter.clear(); }};
             return SshManagerOp{[](SshManagerState& s) { s.close = true; }};
         case Key::down: case Key::j:
             if (k == Key::j && !md.none()) break;
@@ -642,11 +657,11 @@ inline void move_sel(SshManagerState& st, const std::vector<SshHost>& hosts, std
             return SshManagerOp{[hp, now](SshManagerState& s) { o::move_sel(s, *hp, now, -1); }};
         case Key::enter:
             if (!has) return std::nullopt;
-            return SshManagerOp{[i = st.sel, here = md.alt](SshManagerState& s) {
-                s.out.push_back({here ? A::Kind::connect_here : A::Kind::connect, i, {}, {}});
+            return SshManagerOp{[i = st.sel, here = md.alt, split = md.shift](SshManagerState& s) {
+                s.out.push_back({here ? A::Kind::connect_here : split ? A::Kind::connect_split : A::Kind::connect, i, {}, {}});
             }};
         case Key::slash: case Key::f:
-            if (k == Key::f && !primary) {
+            if (k == Key::f && !primary && files != nullptr) {
                 if (!has) return std::nullopt;
                 return SshManagerOp{[hp, listed = files ? files->alias : std::string{}](SshManagerState& s) { o::open_files(s, *hp, listed); }};
             }
@@ -1152,6 +1167,7 @@ template <ControlContext C, class On>
         std::vector<Node> acts;
         acts.push_back(button("connect", "Connect", "\u23CE", true, false, [i = st.sel](SshManagerState& s) { s.out.push_back({A::Kind::connect, i, {}, {}}); }));
         acts.push_back(button("here", "In this tab", "\u2325\u23CE", false, false, [i = st.sel](SshManagerState& s) { s.out.push_back({A::Kind::connect_here, i, {}, {}}); }));
+        acts.push_back(button("split", "Beside", "\u21E7\u23CE", false, false, [i = st.sel](SshManagerState& s) { s.out.push_back({A::Kind::connect_split, i, {}, {}}); }));
         acts.push_back(button("edit", "Edit", "e", false, false, [hp, i = st.sel](SshManagerState& s) { o::begin_edit(s, *hp, i); }));
         acts.push_back(button("copy", "Copy command", "y", false, false, [i = st.sel](SshManagerState& s) { s.out.push_back({A::Kind::copy_command, i, {}, {}}); }));
         acts.push_back(spacer().build());
@@ -1163,7 +1179,7 @@ template <ControlContext C, class On>
         pane.push_back((h_list(std::move(acts), 8.0f) | wrap | align(Align::center) | width(pct(100)) | pad(4.0f, 0)).build());   // a narrow pane wraps its buttons to a second line
         // connection
         // ── tabs: what the host is / what is on it ────────────────────────
-        {
+        if (p.files_tab) {
             std::vector<Node> tabs;
             const auto tab = [&](int k, Icon ic, std::string label, std::string key) {
                 const auto tid = part_id(base + ".tab", static_cast<std::size_t>(k));
@@ -1182,7 +1198,7 @@ template <ControlContext C, class On>
             tabs.push_back(tab(1, Icon::terminal, "Files in a terminal", "f"));
             pane.push_back((h_list(std::move(tabs), 20.0f) | width(pct(100)) | inner_shadow(0.0f, line, {0.0f, -1.0f})).build());
         }
-        if (st.tab == 1) {
+        if (st.tab == 1 && p.files_tab) {
             // ── the remote file browser ─────────────────────────────────────
             const SshFilesView& fv = p.files;
             const bool mine = fv.alias == hst.alias;
@@ -1373,14 +1389,18 @@ template <ControlContext C, class On>
     if (st.editing) {
         keys.push_back(hint("tab", "next field")); keys.push_back(hint("\u23CE", "save")); keys.push_back(hint("esc", "cancel"));
     } else if (st.filtering) {
-        keys.push_back(hint("\u2191\u2193", "pick")); keys.push_back(hint("\u23CE", shown.empty() && !st.filter.text.empty() ? "new host" : "done"));
+        const bool typed = !st.filter.text.empty();
+        keys.push_back(hint("\u2191\u2193", "pick")); keys.push_back(hint("\u23CE", shown.empty() && typed ? "new host" : typed ? "connect" : "done"));
+        if (typed && !shown.empty()) keys.push_back(hint("\u21E7\u23CE", "beside"));
         keys.push_back(hint("esc", "clear"));
-    } else if (st.tab == 1) {
+    } else if (st.tab == 1 && p.files_tab) {
         keys.push_back(hint("\u23CE", "open / get")); keys.push_back(hint("\u232B", "up")); keys.push_back(hint("d", "download"));
         keys.push_back(hint("u", "upload")); keys.push_back(hint("t", "terminal"));
         keys.push_back(hint(".", st.show_hidden ? "hide dotfiles" : "dotfiles")); keys.push_back(hint("esc", "overview"));
     } else {
-        keys.push_back(hint("\u23CE", "connect")); keys.push_back(hint("f", "files")); keys.push_back(hint("n", "new")); keys.push_back(hint("e", "edit"));
+        keys.push_back(hint("\u23CE", "connect")); keys.push_back(hint("\u21E7\u23CE", "beside"));
+        if (p.files_tab) keys.push_back(hint("f", "files"));
+        keys.push_back(hint("n", "new")); keys.push_back(hint("e", "edit"));
         keys.push_back(hint("i", "import")); keys.push_back(hint("/", "filter")); keys.push_back(hint("esc", "close"));
     }
     std::vector<Node> right;
