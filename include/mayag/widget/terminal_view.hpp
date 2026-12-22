@@ -380,6 +380,14 @@ template <ControlContext C>
         std::vector<Node> runs;
         Color<Srgb> mc_in_f{-1.0f, 0.0f, 0.0f, 0.0f}, mc_in_b{}, mc_out{};   // min_contrast: the last pair fixed
         float mc_want = 0.0f;
+        // the last pair measured: a run's cells share both colours, and the
+        // ratio is two gamma decodes (powf) a cell otherwise
+        Color<Srgb> cr_f{-1.0f, 0.0f, 0.0f, 0.0f}, cr_b{};
+        float cr_v = 1.0f;
+        const auto ratio = [&](Color<Srgb> f, Color<Srgb> b) {
+            if (!(f == cr_f) || !(b == cr_b)) { cr_f = f; cr_b = b; cr_v = contrast_ratio(f, b); }
+            return cr_v;
+        };
         int c0 = 0;
         while (c0 < ncols) {
             const TermCell& a = row.cells[static_cast<std::size_t>(c0)];
@@ -402,7 +410,7 @@ template <ControlContext C>
                     // against the cell's own background (inverse: its fg colour); the
                     // last pair is remembered -- a run's cells share both colours
                     float want = th.min_contrast > 1.0f && shown ? th.min_contrast : 1.0f;
-                    if (fix_pair && want < th.distinguish && contrast_ratio(f, b) < 2.0f) want = th.distinguish;
+                    if (fix_pair && want < th.distinguish && ratio(f, b) < 2.0f) want = th.distinguish;
                     if (want > 1.0f) {
                         if (!(f == mc_in_f) || !(b == mc_in_b) || mc_want != want) { mc_in_f = f; mc_in_b = b; mc_want = want; mc_out = legible(f, b, want); }
                         f = mc_out;
