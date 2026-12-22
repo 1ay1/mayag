@@ -150,6 +150,15 @@ class Animated {
         animating_ = false;
     }
 
+    /// Move the whole motion -- where it is and where it is going -- to a
+    /// new target, keeping its offset from it and its velocity: the thing it
+    /// follows moved under it (a resize), and the motion goes on from there.
+    void carry_to(T destination) {
+        for (int i = 0; i < Comp::count; ++i)
+            Comp::set(current_, i, Comp::get(current_, i) + Comp::get(destination, i) - Comp::get(target_, i));
+        target_ = destination;
+    }
+
     /// Advance by `dt` seconds. Returns true while still moving.
     ///
     /// The integration is sub-stepped at a fixed 1/240 s. A spring integrated

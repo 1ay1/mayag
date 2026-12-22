@@ -29,6 +29,7 @@
 // No scene include: core never names Node (observe_all takes any tree with
 // find(id) -> const T* exposing frame()).
 
+#include <cmath>
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
@@ -129,6 +130,20 @@ struct Tracked {
     /// True once a real rect has been observed; before that the first
     /// observation SNAPS rather than animating in from the origin.
     mutable bool initialised = false;
+    /// Glued: when the node it follows is the SAME one as last frame, a move
+    /// is the layout's (the window resized, a tab opened beside it), not a
+    /// choice the eye should follow -- the value moves with it (a slide in
+    /// flight goes on from there, its offset kept). Only following a
+    /// different node (switching tabs) animates. Without this, a marker
+    /// under a dragged window edge trails its tab for a dozen frames, and
+    /// never catches up while the drag goes on.
+    ///
+    /// And since the view drew from where it was BEFORE this frame's layout,
+    /// a glued value that layout just moved makes the host build the frame
+    /// once more (observe() says so): the follower lands on its node in the
+    /// same frame, not the next.
+    bool glue = false;
+    mutable std::uint64_t observed_id = 0;   ///< the node the last observe() measured
 
     [[nodiscard]] Rect rect() const noexcept {
         return Rect{position.value(), extent.value()};
@@ -150,15 +165,26 @@ struct Tracked {
 
     /// Record where the target actually is. Called by the runtime after
     /// layout, so the spring always chases a REAL rect rather than a guess.
-    void observe(const Rect& r) const {
+    /// True when a glued value moved with its node: what was drawn from it
+    /// this frame is a frame behind.
+    bool observe(const Rect& r) const {
+        const bool same = observed_id == target_id;
+        observed_id = target_id;
         if (!initialised) {
             position.snap(r.origin);
             extent.snap(r.size);
             initialised = true;
-            return;
+            return false;
+        }
+        if (glue && same) {
+            const Vec2 dp = r.origin - position.target(), ds = r.size - extent.target();
+            position.carry_to(r.origin);
+            extent.carry_to(r.size);
+            return std::fabs(dp.x) + std::fabs(dp.y) + std::fabs(ds.x) + std::fabs(ds.y) > 0.25f;
         }
         position.to(r.origin);
         extent.to(r.size);
+        return false;
     }
 
     /// Advance. Returns true while still moving.
@@ -181,13 +207,16 @@ class TrackedSet {
     }
     void clear() noexcept { items_.clear(); }
 
-    /// Point every tracked value at its node's measured rect.
+    /// Point every tracked value at its node's measured rect. True when a
+    /// glued one moved with its node (Tracked::glue): draw the frame again.
     template <class Tree>
-    void observe_all(const Tree& root) {
+    bool observe_all(const Tree& root) {
+        bool moved = false;
         for (const Tracked* t : items_) {
             if (t->target_id == 0) continue;
-            if (const auto* n = root.find(t->target_id)) t->observe(n->frame());
+            if (const auto* n = root.find(t->target_id)) moved = t->observe(n->frame()) || moved;
         }
+        return moved;
     }
 
     /// Advance every tracked value; returns true if any is still moving.

@@ -2231,6 +2231,15 @@ class window_host {
         FrameTiming frame{};
         frame.coalesced_moves = std::exchange(coalesced_moves_, 0);
 
+        // A frame is built twice only when layout moved something the view
+        // drew a follower from (a glued Tracked: the active tab's marker
+        // under a window being resized) -- the second pass draws it where
+        // its node IS. Everything here runs again as for a next frame, but
+        // the ids "seen" before this frame: entry transitions start once
+        // (each pass collects into seen_next_; the frame keeps the last).
+        const double cpu0 = platform::thread_cpu_ms();
+        const auto& measurer = bindings_->measurer;
+        for (int pass = 0;; ++pass) {
         overlays_.clear();
         tracked_.clear();
         clear_animation_request();
@@ -2251,7 +2260,6 @@ class window_host {
         memos_.begin_frame(frame_counter_);
         ctx.memos = memo_on_ ? &memos_ : nullptr;
         interaction_reads_ = 0;
-        const double cpu0 = platform::thread_cpu_ms();
         ctx.interaction_reads = &interaction_reads_;
         {
             ScopedTimer t{frame.view_ms};
@@ -2264,7 +2272,6 @@ class window_host {
         }
         post_tooltip();
 
-        const auto& measurer = bindings_->measurer;
         {
             // The cascade: inheritance, state variants, tokens. Before layout,
             // because a variant may change padding or size.
@@ -2289,15 +2296,15 @@ class window_host {
             const bool springs = cr.transitions;
             starting_pending_ = cr.starting;
 
-            seen_ids_.clear();
-            collect_starting_ids(tree_, seen_ids_, &memos_);
-            for (const auto& o : overlays_.items()) collect_starting_ids(o.content, seen_ids_);
-            seen_ids_valid_ = true;
+            seen_next_.clear();
+            collect_starting_ids(tree_, seen_next_, &memos_);
+            for (const auto& o : overlays_.items()) collect_starting_ids(o.content, seen_next_);
 
             springs_ = springs;
         }
         { ScopedTimer t{frame.layout_ms}; layout::layout_tree(tree_, size_, measurer); }
-        tracked_.observe_all(tree_);
+        const bool relaid = tracked_.observe_all(tree_);
+        if (relaid && pass == 0) continue;   // drawn a frame behind: once more, from where it is
 
         // Lay overlays out lowest layer first, so an overlay anchored INSIDE
         // another (a dropdown in a modal panel) finds its anchor already
@@ -2324,6 +2331,10 @@ class window_host {
             layout::arrange(o.content, placed, measurer);
             placed_roots.push_back(&o.content);
         }
+        break;
+        }   // the passes
+        std::swap(seen_ids_, seen_next_);
+        seen_ids_valid_ = true;
 
         // Transitions run AFTER layout. Everything they animate is paint-only
         // (colour, border, radii, shadows, opacity, transform), and layout has
@@ -2545,6 +2556,7 @@ class window_host {
     double              morph_dt_ = 0.0;
     double              motion_dt_ = 0.0;
     std::unordered_set<std::uint64_t> seen_ids_{};
+    std::unordered_set<std::uint64_t> seen_next_{};   ///< this frame's, while its passes run
     bool                seen_ids_valid_ = false;
     bool                starting_pending_ = false;
     time_point   start_{};

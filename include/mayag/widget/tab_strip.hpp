@@ -82,8 +82,10 @@ struct TermTabInfo {
 /// that subscribed frames on it (hand did) kept a hidden strip's stale
 /// "moving" pill asking for 60 frames a second, forever, on an idle window.
 struct TabStripMotion {
-    Tracked pill;    ///< the active tab's rect
-    Tracked strip;   ///< the marker's frame of reference (the strip; segment: its track)
+    Tracked pill{.glue = true};    ///< the active tab's rect: slides to a new tab, sticks to its own through a resize
+    Tracked strip{.glue = true};   ///< the marker's frame of reference (the strip; segment: its track)
+    // (glued: a resize moves the marker with its tab in the same frame --
+    // the host builds a frame again when layout moved a glued rect)
 };
 
 /// How the active tab is marked. Append only: apps store these as numbers.
