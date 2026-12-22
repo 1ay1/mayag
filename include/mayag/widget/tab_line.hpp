@@ -61,8 +61,8 @@ template <ControlContext C>
     const double time = frame_time(c);
     const Theme& t = c.theme;
     const bool power = o.style == TabStripStyle::powerline, tmx = o.style == TabStripStyle::tmux;
-    const float fs = t.type_at(t.font_size * o.font_scale, Tier::body);
-    const float hgt = std::clamp(o.height, 20.0f, 40.0f);
+    const float hgt = std::clamp(o.height, 14.0f, 40.0f);
+    const float fs = std::min(t.type_at(t.font_size * o.font_scale, Tier::body), std::floor((hgt - 2.0f) / 1.3f));   // a short strip: smaller words
     // the strip: one step off the terminal (tmux: its coloured bar, dark words on it)
     const auto paper = t.background;
     const auto bar = tmx ? tmux_bar(t) : mix(paper, t.text_primary, 0.045f);
@@ -258,7 +258,7 @@ template <ControlContext C>
                        | bg(nh ? mix(bar, ink, 0.06f) : bar.fade(0.0f)) | pointer_cursor | tooltip("new tab") | id_of(id, part_inc)).build());
     }
     row.push_back(spacer().build());
-    if (o.window_controls) row.push_back(window_controls(c, id, hgt, fs, bar));
+    if (o.window_controls) row.push_back(window_controls(c, id, hgt, fs, bar, tmx ? ink : Color<Srgb>{}));
     return (h(std::move(row)) | align(Align::center) | height(hgt) | width(pct(100)) | bg(tmx ? bar : bar.fade(o.paper_alpha))   // tmux's bar is solid
             | inner_shadow(0.0f, mix(bar, ink, 0.08f), {0.0f, o.bottom ? 1.0f : -1.0f})
             | role(a11y::Role::list) | label("tabs") | id_of(id)).build();

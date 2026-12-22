@@ -175,9 +175,9 @@ inline constexpr std::size_t tab_part_window = part_dec + 6100;
 /// The window's own buttons, for a strip that is the title area: three
 /// square cells, full strip height, mono glyphs; close lights in danger.
 template <ControlContext C>
-[[nodiscard]] inline Node window_controls(const C& c, std::string_view id, float height, float fs, Color<Srgb> base) {
+[[nodiscard]] inline Node window_controls(const C& c, std::string_view id, float height, float fs, Color<Srgb> base, Color<Srgb> ink_on = {}) {
     const Theme& t = c.theme;
-    const auto ink = t.text_primary;
+    const auto ink = ink_on.a > 0.0f ? ink_on : t.text_primary;   // on a coloured bar (tmux's), its own ink
     const auto dim = mix(ink, base, 0.42f);
     const float w = std::round(height * 1.55f);
     std::vector<Node> cells;
@@ -452,7 +452,8 @@ template <ControlContext C>
     const bool lifted = o.style == S::pill, browser = o.style == S::browser, segment = o.style == S::segment,
                minimal = o.style == S::minimal, flat = o.style == S::flat, underline_s = o.style == S::underline,
                slant = o.style == S::slant, capsule = o.style == S::capsule, neon = o.style == S::neon;
-    const float fs = t.type_at(t.font_size * o.font_scale, Tier::body);   // the strip may be scaled; its tiers follow
+    // the strip may be scaled (its tiers follow); a strip shorter than its words shrinks them to fit
+    const float fs = std::min(t.type_at(t.font_size * o.font_scale, Tier::body), std::floor((o.height - 2.0f) / 1.3f));
     // The tab's own height: a card floats inside the strip with air around
     // it, the browser's and the slant's stand on its edge, the segment's
     // thumb sits in a track; the rest are the strip. Never shorter than its
@@ -634,7 +635,7 @@ template <ControlContext C>
                 layers.push_back((box() | size(r.width(), H)
                                   | linear_gradient(active_hue.fade(o.bottom ? 0.16f : 0.0f), active_hue.fade(o.bottom ? 0.0f : 0.16f))
                                   | absolute(x, 0.0f)).build());
-                layers.push_back((box() | size(std::max(r.width() - 2.0f * inset, 4.0f), 2.0f) | bg(mix(active_hue, colors::white, 0.25f)) | radius(1.0f)
+                layers.push_back((box() | size(std::max(r.width() - 2.0f * inset, 4.0f), 2.0f) | bg(mix(active_hue, t.text_primary, 0.2f)) | radius(1.0f)
                                   | shadow(9.0f, active_hue.fade(0.9f), {0.0f, 0.0f}, 1.0f)
                                   | absolute(x + inset, o.bottom ? 1.0f : H - 3.0f) | id_of(marker_id)).build());
                 break;
@@ -685,8 +686,8 @@ template <ControlContext C>
                                    : capsule ? mix(chip_of(hue, false), t.text_primary, 0.07f)
                                              : mix(t.surface, t.text_primary, browser ? 0.05f : 0.045f);
         const Color<Srgb> tab_bg = on ? (slide ? clear : on_bg) : hov ? hover_bg : rest_bg;
-        const Color<Srgb> title_col = on ? (neon ? mix(hue, colors::white, 0.2f) : t.text_primary)
-                                    : capsule ? mix(hue, t.text_primary, hov ? 0.7f : 0.5f)
+        const Color<Srgb> title_col = on ? (neon ? t.readable(mix(hue, t.text_primary, 0.25f)) : t.text_primary)
+                                    : capsule ? t.readable(mix(hue, t.text_primary, hov ? 0.7f : 0.5f))
                                     : tb.unread || hov ? mix(t.text_secondary, t.text_primary, 0.6f)
                                     : centred ? mix(t.text_secondary, t.text_disabled, 0.35f) : t.text_secondary;
         const std::string& name = tb.title.empty() ? tb.process : tb.title;
