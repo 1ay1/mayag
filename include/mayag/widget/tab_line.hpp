@@ -60,12 +60,14 @@ template <ControlContext C>
                                    const TabStripOptions& o) {
     const double time = frame_time(c);
     const Theme& t = c.theme;
-    const bool power = o.style == TabStripStyle::powerline;
+    const bool power = o.style == TabStripStyle::powerline, tmx = o.style == TabStripStyle::tmux;
     const float fs = t.type_at(t.font_size * o.font_scale, Tier::body);
     const float hgt = std::clamp(o.height, 20.0f, 40.0f);
-    const auto paper = t.background, ink = t.text_primary;
-    const auto bar = mix(paper, ink, 0.045f);        // the strip: one step off the terminal
-    const auto dim = mix(ink, paper, 0.42f), faint = mix(ink, paper, 0.62f);
+    // the strip: one step off the terminal (tmux: its coloured bar, dark words on it)
+    const auto paper = t.background;
+    const auto bar = tmx ? tmux_bar(t) : mix(paper, t.text_primary, 0.045f);
+    const auto ink = tmx ? ::mayag::detail::contrasting_on(bar, 7.0f, 0.0f) : t.text_primary;
+    const auto dim = tmx ? mix(ink, bar, 0.18f) : mix(ink, paper, 0.42f), faint = tmx ? mix(ink, bar, 0.3f) : mix(ink, paper, 0.62f);
     const auto mono = [&](std::string s, Color<Srgb> col) { return text_owned(std::move(s)) | font(fs) | monospace | fg(col); };
     const std::size_t n = tabs.size();
     constexpr int kName = 28, kDetail = 16;   // the most cells a title / a detail takes, however wide the strip
@@ -95,18 +97,23 @@ template <ControlContext C>
         else if (tb.last_exit > 0 && tb.finished_ago < 30.0) { w.glyph = "\u2717" + std::to_string(tb.last_exit); w.gcol = t.readable(t.danger); }
         else if (tb.last_exit == 0 && tb.finished_ago < 4.0 && !on) { w.glyph = "\u2713"; w.gcol = t.readable(t.success, 3.0f); }
         else if (tb.bell && !on) { w.glyph = "!"; w.gcol = t.readable(t.warning, 3.0f); }
-        else if (tb.dirty || (tb.unread && !on)) { w.glyph = "\u25CF"; w.gcol = mix(tone, dim, 0.3f); }
+        else if (tb.dirty || (tb.unread && !on)) { w.glyph = tmx && !tb.dirty ? "#" : "\u25CF"; w.gcol = mix(tone, dim, 0.3f); }   // tmux's activity flag
+        if (tmx) w.gcol = ink;   // flags on tmux's bar are its ink
         w.status = tb.running || !w.glyph.empty();
     }
 
     // ── the width, shared out in cells ──────────────────────────────────
     const float cw = std::max(1.0f, detail::text_advance(c, "0", fs, FontFamily::mono));
-    const float cell_pad = fs * 0.75f, in_gap = fs * 0.5f, slot_w = std::round(hgt * 0.62f);
+    float cell_pad = tmx ? fs * 0.45f : fs * 0.75f;
+    const float in_gap = fs * 0.5f, slot_w = std::round(hgt * 0.62f);
     const float chev_w = power ? std::round(hgt * 0.5f) : 0.0f;
+    bool marks = true;   // the status glyphs in their own slots (else: told by the number's colour)
     const auto cost = [&](std::size_t i, bool closes) {   // a cell less its words
-        float w = 2.0f * cell_pad + (power ? chev_w : 1.0f);
-        if (want[i].number) w += cw * (i + 1 >= 10 ? 2.0f : 1.0f) + in_gap;
-        if (closes || want[i].status) w += slot_w + in_gap;
+        float w = 2.0f * cell_pad + (power ? chev_w : tmx ? 0.0f : 1.0f);
+        // tmux: "1:" runs into the words, and the current window wears a "*"
+        if (want[i].number) w += cw * ((i + 1 >= 10 ? 2.0f : 1.0f) + (tmx ? 1.0f : 0.0f)) + (tmx ? 0.0f : in_gap);
+        if (tmx && static_cast<int>(i) == active) w += cw;
+        if (closes || (marks && want[i].status)) w += slot_w + in_gap;
         return w;
     };
     const float chrome = o.inset_left + (o.new_button ? cw + 1.6f * fs : 0.0f) +
@@ -137,6 +144,18 @@ template <ControlContext C>
             closes = false;
             cap = cap_for(room_for(false));
         }
+        if (cap < 3) {   // ...then the air in each cell
+            cell_pad = fs * 0.35f;
+            cap = cap_for(room_for(false));
+        }
+        if (cap < 3) {   // ...then the status slots: a name says more than a spinner (its number takes the colour)
+            marks = false;
+            cap = cap_for(room_for(false));
+            if (cap < 3) {   // no words even so: numbers, with their marks back
+                marks = true;
+                cap = cap_for(room_for(false));
+            }
+        }
     }
 
     std::vector<Node> cells;
@@ -148,12 +167,16 @@ template <ControlContext C>
         const bool hov = c.hovered(pid) || c.hovered(cid);
         const Color<Srgb> tone = tb.host_danger ? t.danger : t.accent;
         // line: the active cell tinted, with a 2px edge in the accent -- marked, not shouting;
-        // powerline: the active cell IS the accent, its words in a dark (or light) ink that reads on it
-        const Color<Srgb> cell = power ? tone : mix(bar, tone, tb.host_danger ? 0.30f : 0.20f);
-        const Color<Srgb> on_ink = power ? ::mayag::detail::contrasting_on(tone, 4.5f, 0.35f) : ink;
-        const Color<Srgb> fg_ = on ? on_ink : hov ? ink : tb.host_danger ? mix(t.danger, dim, 0.3f) : dim;
-        const Color<Srgb> num = on ? (power ? on_ink.fade(0.7f) : tone) : faint;
-        const Color<Srgb> gcol = on && power ? on_ink : w.gcol;
+        // powerline: the active cell IS the accent, its words in a neutral ink that reads on it;
+        // tmux: the current window inverse (the bar's colour on its ink)
+        const Color<Srgb> cell = tmx ? ink : power ? tone : mix(bar, tone, tb.host_danger ? 0.30f : 0.20f);
+        const Color<Srgb> on_ink = tmx ? bar : power ? ::mayag::detail::contrasting_on(tone, 4.5f, 0.0f) : ink;
+        const Color<Srgb> fg_ = on ? on_ink : hov ? ink : tb.host_danger && !tmx ? mix(t.danger, dim, 0.3f) : dim;
+        const Color<Srgb> num0 = on ? (power || tmx ? on_ink.fade(0.75f) : tone) : tmx ? dim : faint;
+        // no room for the status slot: the number says it in the glyph's colour
+        const Color<Srgb> num = !marks && w.status && !on ? w.gcol : num0;
+        const bool inverse = power || tmx;   // the active cell is a solid block: its words and marks in its own ink
+        const Color<Srgb> gcol = on && inverse ? on_ink : w.gcol;
 
         // its words, in the cells it was given
         const int b = std::min(w.full, cap);
@@ -165,13 +188,20 @@ template <ControlContext C>
             words = cut_cells(w.name, kName);
             more = "\u00B7" + cut_cells(w.detail, b - w.name_c - 1);
         } else if (b >= 3 || !w.number) {
-            words = cut_cells(w.name, std::max(b, 2));
+            words = cut_cells(w.name, std::max(b, 2), b >= 6);   // "han" reads better than "ha…" in a cell this small
         }   // else: the number alone says which tab
         const bool cut = words != w.name || (!w.detail.empty() && more != "\u00B7" + w.detail);
 
         std::vector<Node> bits;
-        if (w.number) bits.push_back(mono(std::to_string(i + 1), num).build());
-        if (!words.empty() || !more.empty()) {
+        if (w.number && !tmx) bits.push_back(mono(std::to_string(i + 1), num).build());
+        if (tmx) {   // "1:hand·nvim*": tmux's window list
+            std::vector<Node> said;
+            if (w.number) said.push_back(mono(std::to_string(i + 1) + ":", num).build());
+            if (!words.empty()) said.push_back((mono(std::move(words), fg_) | (on ? bold : weight(FontWeight::regular))).build());
+            if (!more.empty()) said.push_back(mono(std::move(more), on ? on_ink.fade(0.75f) : faint).build());
+            if (on) said.push_back((mono("*", on_ink) | bold).build());
+            bits.push_back(h_list(std::move(said)).build());
+        } else if (!words.empty() || !more.empty()) {
             std::vector<Node> said;
             if (!words.empty()) said.push_back((mono(std::move(words), fg_) | (on ? semibold : weight(FontWeight::regular))).build());
             if (!more.empty()) said.push_back(mono(std::move(more), on ? (power ? on_ink.fade(0.72f) : dim) : faint).build());
@@ -182,24 +212,24 @@ template <ControlContext C>
         const Color<Srgb> under = on ? cell : bar;
         // a program reporting progress (OSC 9;4) fills the ring; otherwise it turns
         Node mark = tb.running && tb.progress >= 0
-                        ? detail::arc_ring(tb.progress_error && !(on && power) ? t.readable(t.danger) : gcol, mix(under, on && power ? on_ink : ink, 0.12f), 0.0f,
+                        ? detail::arc_ring(tb.progress_error && !(on && inverse) ? t.readable(t.danger) : gcol, mix(under, on && inverse ? on_ink : ink, 0.12f), 0.0f,
                                            static_cast<float>(tb.progress) / 100.0f, ring_d)
-                  : tb.running ? detail::arc_ring(gcol, mix(under, on && power ? on_ink : ink, 0.12f), static_cast<float>(ambient_time(time) * 0.85), 0.30f, ring_d)
+                  : tb.running ? detail::arc_ring(gcol, mix(under, on && inverse ? on_ink : ink, 0.12f), static_cast<float>(ambient_time(time) * 0.85), 0.30f, ring_d)
                   : w.glyph.empty() ? Node{} : mono(w.glyph, gcol).build();
-        if (closes || w.status)
+        if (closes || (marks && w.status))
             bits.push_back(tab_close_slot(c, id, i, std::move(mark), closes, show_x, 0.0f, fs,
-                                          mix(under, on && power ? on_ink : ink, 0.14f), slot_w,
-                                          on && power ? on_ink : Color<Srgb>{}));
+                                          mix(under, on && inverse ? on_ink : ink, 0.14f), slot_w,
+                                          on && inverse ? on_ink : tmx ? ink : Color<Srgb>{}));
         // what the cell has no room for, on hover: its words when they were
         // cut, and the address (and its round trip) for a remote tab, else
         // where the shell is
         const std::string where = !tb.host.empty() ? tb.host : tb.cwd;
         const std::string tip = cut ? (where.empty() ? tab_words(tb) : tab_words(tb) + "  \u2014  " + where) : where;
         // powerline: no hover wash (it would show seams at the arrows), the words brighten instead
-        const Color<Srgb> wash = on ? cell : hov && !power ? mix(bar, ink, 0.08f) : bar.fade(0.0f);
+        const Color<Srgb> wash = on ? cell : hov && !power ? mix(bar, ink, tmx ? 0.12f : 0.08f) : bar.fade(0.0f);
         cells.push_back((h_list(std::move(bits), in_gap) | align(Align::center) | height(hgt) | pad(0, cell_pad)
                          | bg(wash)
-                         | when(on && !power, inner_shadow(0.0f, tone, {0.0f, o.bottom ? -2.0f : 2.0f}))
+                         | when(on && !inverse, inner_shadow(0.0f, tone, {0.0f, o.bottom ? -2.0f : 2.0f}))
                          | when(!tip.empty(), tooltip(tip))
                          | pointer_cursor | role(a11y::Role::tab) | selected(on) | label(tb.title) | id_of(id, i)).build());
         if (power) {
@@ -212,7 +242,7 @@ template <ControlContext C>
                 const Color<Srgb> next_tone = tabs[i + 1].host_danger ? t.danger : t.accent;
                 cells.push_back(detail::chevron(mix(paper, ink, 0.045f), colors::transparent, next_tone, chev_w, hgt));
             } else if (i + 1 < n) cells.push_back(detail::chevron(colors::transparent, faint, bar.fade(0.0f), chev_w, hgt));
-        } else if (i + 1 < n && !on && static_cast<int>(i + 1) != active) {
+        } else if (!tmx && i + 1 < n && !on && static_cast<int>(i + 1) != active) {
             // a 1px rule between two resting cells
             cells.push_back((box() | width(1.0f) | height(std::round(hgt * 0.45f)) | bg(mix(bar, ink, 0.12f))).build());
         }
@@ -229,7 +259,7 @@ template <ControlContext C>
     }
     row.push_back(spacer().build());
     if (o.window_controls) row.push_back(window_controls(c, id, hgt, fs, bar));
-    return (h(std::move(row)) | align(Align::center) | height(hgt) | width(pct(100)) | bg(bar.fade(o.paper_alpha))
+    return (h(std::move(row)) | align(Align::center) | height(hgt) | width(pct(100)) | bg(tmx ? bar : bar.fade(o.paper_alpha))   // tmux's bar is solid
             | inner_shadow(0.0f, mix(bar, ink, 0.08f), {0.0f, o.bottom ? 1.0f : -1.0f})
             | role(a11y::Role::list) | label("tabs") | id_of(id)).build();
 }

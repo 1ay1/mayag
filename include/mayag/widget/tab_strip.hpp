@@ -98,6 +98,10 @@ enum class TabStripStyle : std::uint8_t {
     segment,     ///< a segmented control: the tabs share a recessed track, the active one a raised thumb
     minimal,     ///< words only: the active tab in full ink with a short bar under it
     powerline,   ///< tmux / vim-airline: mono cells, the active one a solid arrow (tab_line)
+    slant,       ///< angled tabs (classic Chrome): trapezoids, the active one in the terminal's paper
+    capsule,     ///< every tab a chip in its own colour; the active one filled and ringed
+    neon,        ///< words only, the active one lit in its colour over a glowing bar
+    tmux,        ///< tmux's own status line: one coloured bar of `1:zsh*` cells (tab_line)
 };
 MAYAG_GCC_RESTORE()
 /// How the active-tab marker moves to a newly selected tab.
@@ -111,17 +115,22 @@ enum class TabClose : std::uint8_t { hover, always, never };
 
 /// The mono styles: one line of terminal cells.
 [[nodiscard]] constexpr bool tab_style_mono(TabStripStyle s) noexcept {
-    return s == TabStripStyle::line || s == TabStripStyle::powerline;
+    return s == TabStripStyle::line || s == TabStripStyle::powerline || s == TabStripStyle::tmux;
 }
+
+/// tmux's bar: a colour of the theme's that reads as tmux's green.
+[[nodiscard]] inline Color<Srgb> tmux_bar(const Theme& t) { return t.success; }
 
 /// The strip's paper and its edge hairline in each style: what chrome beside
 /// it (a side panel's title band) wears to read as one line across the window.
 struct TabStripPaper { Color<Srgb> paper, hairline; };
 [[nodiscard]] inline TabStripPaper tab_strip_paper(const Theme& t, TabStripStyle s) {
+    if (s == TabStripStyle::tmux) { const auto b = tmux_bar(t); return {b, b}; }
     if (tab_style_mono(s)) {
         const auto bar = mix(t.background, t.text_primary, 0.045f);
         return {bar, mix(bar, t.text_primary, 0.08f)};
     }
+    if (s == TabStripStyle::browser || s == TabStripStyle::slant) return {mix(t.surface, t.text_primary, 0.055f), t.border};
     return {t.surface, t.border};
 }
 
@@ -324,6 +333,44 @@ template <class C>
     return lo < 2 ? std::string{} : prefix(lo);
 }
 
+/// A trapezoid filling the canvas (a slant tab): fill colour, `corners.tl`
+/// the slant in px, `corners.tr` > 0.5 the wide edge on top (a strip under
+/// the terminal); stroke colour, when set, outlines the three edges that are
+/// not the open one.
+inline void trapezoid_paint(DrawList& dl, const Rect& r, const void* user) {
+    const Style& s = *static_cast<const Style*>(user);
+    const float sw = std::min(s.corners.tl, r.width() * 0.45f);
+    const bool flip = s.corners.tr > 0.5f;
+    const float l = r.left(), rr = r.right(), tp = r.top(), bt = r.bottom();
+    const Vec2 a = flip ? Vec2{l, tp} : Vec2{l, bt}, b = flip ? Vec2{l + sw, bt} : Vec2{l + sw, tp},
+               c2 = flip ? Vec2{rr - sw, bt} : Vec2{rr - sw, tp}, d = flip ? Vec2{rr, tp} : Vec2{rr, bt};
+    if (s.fill.color.a > 0.0f) dl.quad(a, b, c2, d, s.fill.color);
+    if (s.stroke.color.a > 0.0f) {
+        dl.line(a, b, 1.0f, s.stroke.color);
+        dl.line(b, c2, 1.0f, s.stroke.color);
+        dl.line(c2, d, 1.0f, s.stroke.color);
+    }
+}
+[[nodiscard]] inline Node trapezoid(Color<Srgb> fill_col, Color<Srgb> edge, float slant, bool flip) {
+    Style s;
+    s.layout.width = pct(100);
+    s.layout.height = pct(100);
+    s.fill.color = fill_col;
+    s.stroke.color = edge;
+    s.corners.tl = slant;
+    s.corners.tr = flip ? 1.0f : 0.0f;
+    return Node::make_canvas(&trapezoid_paint, nullptr, s);
+}
+
+/// The concave flare at a browser tab's foot: a `r` x `r` corner of `paper`
+/// with a quarter circle of `strip` cut out of it. `left`: the tab's left
+/// foot; `top`: the strip is under the terminal (the feet point up).
+[[nodiscard]] inline Node tab_foot(Color<Srgb> paper, Color<Srgb> strip, float r, bool left, bool top) {
+    const Radius cut = top ? (left ? radius(0.0f, 0.0f, r, 0.0f) : radius(0.0f, 0.0f, 0.0f, r))
+                           : (left ? radius(0.0f, r, 0.0f, 0.0f) : radius(r, 0.0f, 0.0f, 0.0f));
+    return z(node((box() | size(r, r) | bg(paper)).build()), node((box() | size(r, r) | bg(strip) | cut | absolute(0, 0)).build())).build();
+}
+
 }  // namespace detail
 
 /// The process icon with its status ring. `d` is the outer diameter.
@@ -403,15 +450,22 @@ template <ControlContext C>
     const Theme& t = c.theme;
     using S = TabStripStyle;
     const bool lifted = o.style == S::pill, browser = o.style == S::browser, segment = o.style == S::segment,
-               minimal = o.style == S::minimal, flat = o.style == S::flat;
-    // the tab's own height: a card floats inside the strip, the browser's
-    // stands on its edge, the segment's thumb sits in a track
-    const float tab_h = lifted    ? std::max(o.height - 10.0f, std::round(o.height * 0.75f))
-                      : browser   ? std::max(o.height - 6.0f, std::round(o.height * 0.8f))
-                      : segment   ? std::max(o.height - 14.0f, std::round(o.height * 0.7f))
-                                  : o.height - 1.0f;
-    const float rad = std::min(o.radius >= 0.0f ? o.radius : t.rounded(10), tab_h * 0.5f);
+               minimal = o.style == S::minimal, flat = o.style == S::flat, underline_s = o.style == S::underline,
+               slant = o.style == S::slant, capsule = o.style == S::capsule, neon = o.style == S::neon;
     const float fs = t.type_at(t.font_size * o.font_scale, Tier::body);   // the strip may be scaled; its tiers follow
+    // The tab's own height: a card floats inside the strip with air around
+    // it, the browser's and the slant's stand on its edge, the segment's
+    // thumb sits in a track; the rest are the strip. Never shorter than its
+    // words need (a 22 px strip still reads), never taller than the strip.
+    const float H = o.height;
+    float tab_h = lifted || capsule ? H - std::clamp(H * 0.24f, 4.0f, 10.0f)
+                : segment           ? H - std::clamp(H * 0.30f, 6.0f, 14.0f)
+                : browser || slant  ? H - std::clamp(H * 0.18f, 3.0f, 7.0f)
+                                    : H - 1.0f;
+    tab_h = std::round(std::clamp(tab_h, std::min(H - 2.0f, fs * 1.45f), H));
+    const float track_pad = segment ? std::clamp(std::floor((H - tab_h) * 0.5f) - 1.0f, 2.0f, 3.0f) : 0.0f;
+    const float rad = capsule ? tab_h * 0.5f : std::min(o.radius >= 0.0f ? o.radius : t.rounded(10), tab_h * 0.5f);
+    const float sw = slant ? std::round(tab_h * 0.42f) : 0.0f;   // a slant tab's slope, each side
     // a production host is red whatever the palette says: its icon and pill
     // carry it even when the strip is one line and has no room for the address
     const auto hue_of = [&](const TermTabInfo& tb) { return tb.host_danger ? t.danger : o.hue ? tab_hue(tb) : t.accent; };
@@ -433,9 +487,17 @@ template <ControlContext C>
     const Color<Srgb> track_col = mix(t.surface, t.text_primary, 0.10f);
     const Color<Srgb> thumb_col = mix(mix(t.surface_raised, t.text_primary, 0.10f), active_hue, 0.06f);
     const Color<Srgb> paper = t.background.fade(o.paper_alpha);   // the terminal's: a browser tab opens into it
+    // a browser's or a slant's strip is a shade off the terminal, so the active
+    // tab -- the terminal's own paper -- reads as opening into it
+    const Color<Srgb> strip_col = (browser || slant ? mix(t.surface, t.text_primary, 0.055f) : t.surface).fade(o.paper_alpha);
+    const Color<Srgb> clear = t.surface.fade(0.0f);
+    // a tab tinted in its own colour (capsule), readable on the strip
+    const auto chip_of = [&](Color<Srgb> hue, bool on) { return mix(t.surface, hue, on ? 0.30f : 0.13f); };
 
     // ── how wide a tab will be, and so what it says ─────────────────────
-    constexpr float kGap = 4.0f;
+    // capsules stand apart; slant tabs meet at their feet; the rest are 4 px apart
+    const float kGap = capsule ? 6.0f : slant ? 0.0f : 4.0f;
+    const bool seps = !(minimal || capsule || neon || slant || segment);   // hairlines between resting tabs
     std::size_t pinned = 0;
     for (const auto& tb : tabs) pinned += tb.pinned ? 1u : 0u;
     const float n = static_cast<float>(tabs.size());
@@ -443,37 +505,41 @@ template <ControlContext C>
     const float plus_w = o.new_button ? bh + (o.new_menu ? 16.0f + t.spaced(1) : 0.0f) + 4.0f + kGap : 0.0f;
     const float ctl_w = o.window_controls ? 3.0f * std::round(o.height * 1.55f) + kGap : 0.0f;
     const float edges = t.spaced(6) + (o.window_controls ? 0.0f : t.spaced(6));
-    const float seps = minimal ? 0.0f : std::max(n - 1.0f, 0.0f) * (1.0f + kGap);
-    const float fixed = edges + o.inset_left + kGap * (n + 2.0f) + seps + plus_w + ctl_w + (segment ? 6.0f : 0.0f);
+    const float sep_w = seps ? std::max(n - 1.0f, 0.0f) * (1.0f + kGap) : 0.0f;
+    const float fixed = edges + o.inset_left + kGap * (n + 2.0f) + sep_w + plus_w + ctl_w + 2.0f * track_pad;
     const float tw = detail::tab_share(o, tabs.size(), pinned, fixed);
     const float min_tab = std::min(o.min_tab, tw);   // the floor gives way before a tab is pushed off
     // the tiers, narrowest first: a word alone (compact, below); words and
     // status; the icon; two lines
-    const bool show_icon = o.icon && tw >= 104.0f;
+    const bool show_icon = o.icon && tw >= 104.0f && tab_h >= 24.0f && !neon;
     // Two lines only when they actually fit (title + subtitle at their line
     // heights, plus breathing room); otherwise a single, centred title line
     // rather than text crammed against the tab's edges.
     const bool two_lines = o.subtitle && tw >= 120.0f && tab_h >= fs * (0.98f + 0.78f) * 1.3f + t.spaced(1) + 8.0f;
     const float icon_d = std::clamp(tab_h - 10.0f, 16.0f, two_lines ? 26.0f : 20.0f);
-    const float pad_l = t.spaced(show_icon ? 6.0f : minimal ? 7.0f : 10.0f), pad_r = t.spaced(7.0f);
+    const bool centred = minimal || neon;   // words in the middle of the tab
+    const float pad_l = (capsule ? std::max(t.spaced(8.0f), tab_h * 0.42f) : t.spaced(show_icon ? 6.0f : centred ? 7.0f : 10.0f)) + sw * 0.8f;
+    const float pad_r = (capsule ? std::max(t.spaced(5.0f), tab_h * 0.25f) : t.spaced(7.0f)) + sw * 0.8f;
     const float row_gap = t.spaced(two_lines ? 9.0f : 7.0f);
     constexpr float slot = 18.0f;
     // what the words have: the tab less its padding, icon and trailing slot
-    // (minimal balances the slot with as much on the left: centred words)
+    // (centred words balance the slot with as much on the left)
     const float words_room = tw - pad_l - pad_r - slot - row_gap - (show_icon ? icon_d + row_gap : 0.0f) -
-                             (minimal && !show_icon ? slot + row_gap : 0.0f);
+                             (centred && !show_icon ? slot + row_gap : 0.0f);
     // too little for a short word beside a dot, the status and ×: the
     // compact tab instead, its whole width for the word ("hand" beats "h…"
     // squeezed by a meter)
     const bool compact = words_room < 5.0f * fs;
     const Radius tab_r = browser ? (o.bottom ? radius(0.0f, 0.0f, rad, rad) : radius(rad, rad, 0.0f, 0.0f))
-                                 : radius(lifted || segment ? rad : 0.0f);
+                                 : radius(lifted || segment || capsule ? rad : 0.0f);
+    // where the words' baseline band sits, for a bar drawn just under them
+    const float under_text = std::round(H * 0.5f + fs * 0.66f + 1.0f);
 
     // ── the marker, behind the tabs ─────────────────────────────────────
     std::vector<Node> layers;
     // the strip's bottom hairline first: the flat and browser markers cover
     // it (the active tab opens into the terminal), the underline sits on it
-    layers.push_back((box() | size(1e4f, 1) | bg(var::border) | absolute(0, o.bottom ? 0.0f : o.height - 1.0f)).build());
+    layers.push_back((box() | size(1e4f, 1) | bg(var::border) | absolute(0, o.bottom ? 0.0f : H - 1.0f)).build());
     Node thumb;   // segment: the marker lives in the track, under its tabs
     bool has_thumb = false;
     if (slide && active >= 0) {
@@ -499,53 +565,101 @@ template <ControlContext C>
                 // the card alone: its tinted edge and lift say "active"; a
                 // tick under it collided with the subtitle and read as noise
                 layers.push_back((box() | size(r.width(), r.height()) | bg(pill_base) | border(t.stroke(1), pill_edge)
-                                  | radius(rad) | absolute(x, y) | id_of(marker_id)).build());
+                                  | radius(rad) | shadow(4.0f, colors::black.fade(0.18f), {0.0f, 1.0f}) | absolute(x, y) | id_of(marker_id)).build());
                 break;
-            case S::underline: {   // the tab's width, on the strip's edge (where the hairline is)
-                const float mh = 2.0f;
-                layers.push_back((box() | size(r.width(), mh) | bg(active_hue)
-                                  | absolute(x, o.bottom ? 0.0f : o.height - mh) | id_of(marker_id)).build());
+            case S::underline: {   // on the edge that meets the terminal, a little in from the tab's sides
+                const float inset = std::min(10.0f, std::round(r.width() * 0.12f)), mh = 2.0f;
+                layers.push_back((box() | size(std::max(r.width() - 2.0f * inset, 4.0f), mh) | bg(active_hue) | radius(1.0f)
+                                  | absolute(x + inset, o.bottom ? 0.0f : H - mh) | id_of(marker_id)).build());
                 break;
             }
             case S::flat:
                 // the active tab is the terminal's own paper, full height: it opens into it
-                layers.push_back((box() | size(r.width(), o.height) | bg(paper) | absolute(x, 0.0f) | id_of(marker_id)).build());
+                layers.push_back((box() | size(r.width(), H) | bg(paper) | absolute(x, 0.0f) | id_of(marker_id)).build());
                 layers.push_back((box() | size(r.width(), 2.0f) | bg(active_hue)
-                                  | absolute(x, o.bottom ? o.height - 2.0f : 0.0f)).build());
+                                  | absolute(x, o.bottom ? H - 2.0f : 0.0f)).build());
                 break;
             case S::browser: {
                 // a card in the terminal's paper standing on the strip's edge,
-                // its outline round the top only: it runs past the edge, and
-                // the strip clips its bottom off, so it is open to the terminal
-                const float run = rad + 2.0f;
+                // rounded on its far corners, flaring into the terminal at its
+                // feet (two concave corners): one sheet with what is below
+                const float run = 2.0f;
                 const float top = o.bottom ? -run : y;
-                const float tall = o.bottom ? y + r.height() + run : o.height - y + run;
-                layers.push_back((box() | size(r.width(), tall) | bg(paper) | border(t.stroke(1), t.border)
-                                  | radius(rad) | absolute(x, top) | id_of(marker_id)).build());
+                const float tall = o.bottom ? y + r.height() + run : H - y + run;
+                const float fr = std::min(rad, 7.0f);
+                const Radius far_r = o.bottom ? radius(0.0f, 0.0f, rad, rad) : radius(rad, rad, 0.0f, 0.0f);
+                layers.push_back((box() | size(r.width(), tall) | bg(paper) | far_r | border(t.stroke(1), mix(t.border, active_hue, 0.2f))
+                                  | inner_shadow(0.0f, active_hue.fade(0.85f), {0.0f, o.bottom ? -2.0f : 2.0f})   // its colour along the far edge
+                                  | shadow(5.0f, colors::black.fade(0.22f), {0.0f, 0.0f}) | absolute(x, top) | id_of(marker_id)).build());
+                if (fr >= 2.0f) {
+                    const float fy = o.bottom ? 0.0f : H - fr;
+                    layers.push_back((node(detail::tab_foot(paper, strip_col, fr, true, o.bottom)) | absolute(x - fr, fy)).build());
+                    layers.push_back((node(detail::tab_foot(paper, strip_col, fr, false, o.bottom)) | absolute(x + r.width(), fy)).build());
+                }
+                break;
+            }
+            case S::slant: {
+                // a trapezoid of the terminal's paper, its wide foot on the edge it opens into
+                const float top = o.bottom ? -1.0f : y;
+                const float tall = o.bottom ? y + r.height() + 1.0f : H - y + 1.0f;
+                layers.push_back((h(node(detail::trapezoid(paper, mix(t.border, active_hue, 0.25f), sw, o.bottom)))
+                                  | size(r.width(), tall) | absolute(x, top) | id_of(marker_id)).build());
                 break;
             }
             case S::segment:
-                // the thumb is the track's child: placed in its content box, inside the 3 px padding
+                // the thumb is the track's child: placed in its content box, inside the track's padding
                 thumb = (box() | size(r.width(), r.height()) | bg(thumb_col) | border(t.stroke(1), mix(t.border, active_hue, 0.15f))
-                         | radius(rad) | shadow(3.0f, colors::black.fade(0.22f), {0.0f, 1.0f}) | absolute(x - 3.0f, y - 3.0f) | id_of(marker_id)).build();
+                         | radius(rad) | shadow(3.0f, colors::black.fade(0.22f), {0.0f, 1.0f})
+                         | absolute(x - track_pad, y - track_pad) | id_of(marker_id)).build();
                 has_thumb = true;
                 break;
             case S::minimal: {
-                // a short bar under the centred words; stretched on the way
+                // a short bar just under the centred words; stretched on the way
                 const float base = std::min(18.0f, tsize.x * 0.4f);
                 const float w = base + std::max(0.0f, r.width() - tsize.x);
                 layers.push_back((box() | size(w, 2.5f) | bg(active_hue) | radius(1.25f)
-                                  | absolute(std::round(x + (r.width() - w) * 0.5f), o.bottom ? 3.0f : o.height - 5.5f)
+                                  | absolute(std::round(x + (r.width() - w) * 0.5f), std::min(under_text, H - 3.5f))
                                   | id_of(marker_id)).build());
                 break;
             }
-            case S::line: case S::powerline: break;   // drawn by tab_line, never here
+            case S::capsule:
+                // the chip, filled in its colour and ringed
+                layers.push_back((box() | size(r.width(), r.height()) | bg(chip_of(active_hue, true))
+                                  | border(1.5f, mix(active_hue, t.text_primary, 0.15f)) | radius(r.height() * 0.5f)
+                                  | absolute(x, y) | id_of(marker_id)).build());
+                break;
+            case S::neon: {
+                // a faint wash of its colour over the tab, and a bar that glows on the terminal's edge
+                const float inset = std::min(12.0f, std::round(r.width() * 0.16f));
+                layers.push_back((box() | size(r.width(), H)
+                                  | linear_gradient(active_hue.fade(o.bottom ? 0.16f : 0.0f), active_hue.fade(o.bottom ? 0.0f : 0.16f))
+                                  | absolute(x, 0.0f)).build());
+                layers.push_back((box() | size(std::max(r.width() - 2.0f * inset, 4.0f), 2.0f) | bg(mix(active_hue, colors::white, 0.25f)) | radius(1.0f)
+                                  | shadow(9.0f, active_hue.fade(0.9f), {0.0f, 0.0f}, 1.0f)
+                                  | absolute(x + inset, o.bottom ? 1.0f : H - 3.0f) | id_of(marker_id)).build());
+                break;
+            }
+            case S::line: case S::powerline: case S::tmux: break;   // drawn by tab_line, never here
         }
     }
 
     // ── the tabs ────────────────────────────────────────────────────────
     const auto sized = [&](auto el) -> Node {   // every tab the same share of the strip (segment: of its track)
         return (std::move(el) | width(0) | grow() | shrink() | min_size(min_tab, tab_h) | max_size(o.max_tab, tab_h) | height(tab_h)).build();
+    };
+    // The tab around its content: a slant tab's trapezoid plate behind it
+    // (the content then carries the padding), the hover words and the rest.
+    const auto finish = [&](Node inner, std::size_t i, const TermTabInfo& tb, bool on, bool hov, bool tip) -> Node {
+        Node body = std::move(inner);
+        if (slant) {
+            const Color<Srgb> plate = on ? (slide ? clear : paper) : mix(t.surface, t.text_primary, hov ? 0.14f : 0.095f);
+            std::vector<Node> kids;
+            kids.push_back((h(node(detail::trapezoid(plate, clear, sw, o.bottom))) | width(pct(100)) | height(pct(100)) | absolute(0, 0)).build());
+            kids.push_back((node(std::move(body)) | grow() | height(pct(100)) | min_size(0, 0)).build());
+            body = h_list(std::move(kids)).build();
+        }
+        return sized(node(std::move(body)) | when(tip, tooltip(tab_words(tb))) | pointer_cursor | role(a11y::Role::tab)
+                     | selected(on) | label(tb.title) | id_of(id, i));
     };
     std::vector<Node> row_tabs;
     const auto tab_hov = [&](std::size_t k) {
@@ -557,20 +671,24 @@ template <ControlContext C>
         const bool hov = tab_hov(i);
         // a hairline between two resting tabs gives each its own edge; it
         // steps aside next to the active or hovered one, which has a surface
-        if (i > 0 && !minimal) {
+        if (i > 0 && seps) {
             const bool quiet = on || hov || static_cast<int>(i - 1) == active || tab_hov(i - 1);
             row_tabs.push_back((box() | size(1, std::round(tab_h * 0.42f))
                                 | bg(quiet ? t.border.fade(0.0f) : t.border)).build());
         }
         const Color<Srgb> hue = hue_of(tb);
-        // what the active tab looks like before the sliding marker has a rect (first frame)
-        const Color<Srgb> on_bg = lifted || flat ? pill_base : browser ? paper : segment ? thumb_col : t.surface.fade(0.0f);
-        const Color<Srgb> hover_bg = minimal ? t.surface.fade(0.0f) : segment ? mix(track_col, t.text_primary, 0.06f)
-                                                                              : mix(t.surface, t.text_primary, browser ? 0.05f : 0.04f);
-        const Color<Srgb> tab_bg = on && !slide ? on_bg : !on && hov ? hover_bg : t.surface.fade(0.0f);
-        const Color<Srgb> title_col = on ? t.text_primary
+        // the active tab before the sliding marker has a rect (the first frame), and a hovered one
+        const Color<Srgb> on_bg = lifted || flat ? pill_base : browser ? paper : segment ? thumb_col : capsule ? chip_of(hue, true) : clear;
+        const Color<Srgb> rest_bg = capsule ? chip_of(hue, false) : clear;
+        const Color<Srgb> hover_bg = minimal || neon || underline_s || slant ? clear   // words-only styles brighten their words instead
+                                   : segment ? mix(track_col, t.text_primary, 0.06f)
+                                   : capsule ? mix(chip_of(hue, false), t.text_primary, 0.07f)
+                                             : mix(t.surface, t.text_primary, browser ? 0.05f : 0.045f);
+        const Color<Srgb> tab_bg = on ? (slide ? clear : on_bg) : hov ? hover_bg : rest_bg;
+        const Color<Srgb> title_col = on ? (neon ? mix(hue, colors::white, 0.2f) : t.text_primary)
+                                    : capsule ? mix(hue, t.text_primary, hov ? 0.7f : 0.5f)
                                     : tb.unread || hov ? mix(t.text_secondary, t.text_primary, 0.6f)
-                                    : minimal ? mix(t.text_secondary, t.text_disabled, 0.35f) : t.text_secondary;
+                                    : centred ? mix(t.text_secondary, t.text_disabled, 0.35f) : t.text_secondary;
         const std::string& name = tb.title.empty() ? tb.process : tb.title;
 
         if (tb.pinned) {
@@ -604,10 +722,10 @@ template <ControlContext C>
             bits.push_back((text_owned(std::move(said)) | font(fs) | (on ? semibold : weight(FontWeight::medium))
                             | fg(title_col)).build());
             // the dot in the tab's top corner, over nothing: the word keeps the width
-            if (dot_col.a > 0.0f) bits.push_back((box() | size(5, 5) | bg(dot_col) | radius(2.5f) | absolute(std::max(0.0f, tw - 9.0f), 4.0f)).build());
-            row_tabs.push_back(sized(h_list(std::move(bits), 3.0f) | align(Align::center) | justify(Justify::center) | tab_r | bg(tab_bg)
-                                     | tooltip(tab_words(tb)) | pointer_cursor | role(a11y::Role::tab) | selected(on)
-                                     | label(tb.title) | id_of(id, i)));
+            if (dot_col.a > 0.0f) bits.push_back((box() | size(5, 5) | bg(dot_col) | radius(2.5f) | absolute(std::max(0.0f, tw - 9.0f - 1.8f * sw), 4.0f)).build());
+            row_tabs.push_back(finish((h_list(std::move(bits), 3.0f) | align(Align::center) | justify(Justify::center) | tab_r | bg(tab_bg)
+                                       | pad(0, sw * 0.8f, 0, sw * 0.8f)).build(),
+                                      i, tb, on, hov, true));
             continue;
         }
 
@@ -637,7 +755,8 @@ template <ControlContext C>
         }
         const bool want_close = o.close == TabClose::always || (o.close == TabClose::hover && hov);
         Node trailing = tab_close_slot(c, id, i, std::move(status), o.close != TabClose::never, want_close,
-                                       std::min(rad, 3.0f), fs, segment ? mix(track_col, t.text_primary, 0.12f) : Color<Srgb>{});
+                                       capsule ? slot * 0.5f : std::min(rad, 3.0f), fs,
+                                       segment ? mix(track_col, t.text_primary, 0.12f) : capsule ? mix(chip_of(hue, on), t.text_primary, 0.14f) : Color<Srgb>{});
 
         std::string line2 = !tb.host.empty() ? tb.host : tb.cwd;
         if (tb.running) line2 = short_duration(tb.elapsed) + (line2.empty() ? "" : " \u00B7 " + line2);
@@ -660,33 +779,31 @@ template <ControlContext C>
             title_parts.push_back((text_owned(name) | font(fs) | weight_of | fg(title_col)).build());
             title_parts.push_back((text_owned(sep + tb.detail) | font(fs) | fg(on ? t.text_secondary : t.text_disabled)
                                    | ellipsis | shrink() | min_size(0, 0)).build());
-        } else if (minimal) {
+        } else if (centred) {
             title_parts.push_back((text_owned(name) | font(fs) | weight_of | fg(title_col) | ellipsis | shrink() | min_size(0, 0)).build());
         } else {
             title_parts.push_back((text_owned(name) | font(fs) | weight_of | fg(title_col) | ellipsis | grow() | min_size(0, 0)).build());
         }
         Node title_row = (h_list(std::move(title_parts), t.spaced(5)) | align(Align::center)
-                          | justify(minimal ? Justify::center : Justify::start) | width(pct(100))).build();
+                          | justify(centred ? Justify::center : Justify::start) | width(pct(100))).build();
         std::vector<Node> lines;
         lines.push_back(std::move(title_row));
         if (two_lines)
             lines.push_back((text_owned(line2) | font(t.type_at(fs, Tier::small))
                              | fg(!tb.host.empty() && tb.host_danger ? t.danger : tb.running ? mix(hue, t.text_secondary, 0.3f) : t.text_disabled)
-                             | ellipsis | width(pct(100)) | when(minimal, text_align(TextAlign::center))).build());
+                             | ellipsis | width(pct(100)) | when(centred, text_align(TextAlign::center))).build());
 
         std::vector<Node> row;
         if (show_icon) row.push_back(tab_icon(t, tb, time, on, icon_d));
-        else if (minimal) row.push_back((box() | size(slot, 1)).build());   // balances the trailing slot: centred words
+        else if (centred) row.push_back((box() | size(slot, 1)).build());   // balances the trailing slot: centred words
         row.push_back((v_list(std::move(lines), t.spaced(1)) | justify(Justify::center) | grow() | min_size(0, 0)).build());
         row.push_back(std::move(trailing));
         const bool cut = !with_detail && !tb.detail.empty();
-        row_tabs.push_back(sized(h_list(std::move(row), row_gap)
-                                 | align(Align::center) | pad(0, pad_r, 0, pad_l)
-                                 | tab_r | bg(tab_bg)
-                                 | border(t.stroke(1), on && !slide && lifted ? pill_edge : t.border.fade(0.0f))
-                                 | when(cut, tooltip(tab_words(tb)))
-                                 | pointer_cursor | role(a11y::Role::tab) | selected(on) | label(tb.title)
-                                 | id_of(id, i)));
+        row_tabs.push_back(finish((h_list(std::move(row), row_gap)
+                                   | align(Align::center) | pad(0, pad_r, 0, pad_l)
+                                   | tab_r | bg(tab_bg)
+                                   | border(t.stroke(1), on && !slide && lifted ? pill_edge : t.border.fade(0.0f))).build(),
+                                  i, tb, on, hov, cut));
     }
 
     std::vector<Node> items;
@@ -701,7 +818,7 @@ template <ControlContext C>
         for (auto& tn : row_tabs) in.push_back(std::move(tn));
         const float widest = static_cast<float>(tabs.size() - pinned) * o.max_tab + static_cast<float>(pinned) * 40.0f +
                              std::max(n - 1.0f, 0.0f) * (1.0f + 2.0f * kGap) + 6.0f;
-        items.push_back((h_list(std::move(in), kGap) | align(Align::center) | pad(3.0f) | bg(track_col) | radius(rad + 3.0f)
+        items.push_back((h_list(std::move(in), kGap) | align(Align::center) | pad(track_pad) | bg(track_col) | radius(rad + track_pad)
                          | inner_shadow(2.0f, colors::black.fade(0.22f), {0.0f, 1.0f})
                          | width(0) | grow(1000.0f) | shrink() | min_size(0, 0) | max_size(widest, o.height) | id_of(track_id)).build());
     } else {
@@ -716,19 +833,19 @@ template <ControlContext C>
                        when(o.new_menu, h(text<"\u2304"> | glyph_size(fs * 0.8f) | fg(c.hovered(menu) ? t.text_primary : t.text_disabled))
                            | size(16, bh) | center | radius(std::min(rad, 3.0f)) | bg(c.hovered(menu) ? mix(t.surface, t.text_primary, 0.07f) : t.surface.fade(0.0f))
                            | pointer_cursor | label("new tab menu") | id_of(id, part_menu)))
-                     | gap(t.spaced(1)) | align(Align::center) | margin(0, 0, 0, 4)).build());
+                     | gap(t.spaced(1)) | align(Align::center) | height(tab_h) | margin(0, 0, 0, 4)).build());
     items.push_back((spacer()).build());
     if (o.window_controls) items.push_back(window_controls(c, id, o.height, fs, t.surface));
 
-    // a browser's tabs stand on the strip's edge; every other style centres them
-    const Align along = browser ? (o.bottom ? Align::start : Align::end) : Align::center;
+    // a browser's and a slant's tabs stand on the strip's edge; every other style centres them
+    const Align along = browser || slant ? (o.bottom ? Align::start : Align::end) : Align::center;
     layers.push_back((h_list(std::move(items), kGap) | align(along) | height(o.height) | width(pct(100))
                       | pad(0, o.window_controls ? 0.0f : t.spaced(6), 0, t.spaced(6)) | clip).build());
 
     // the row fills the strip, so the spacer between the tabs and the
     // buttons has room to push them into the corner
     return (z(h_list(std::move(layers)) | width(pct(100)) | height(o.height) | clip) | width(pct(100)) | height(o.height)
-            | bg(t.surface.fade(o.paper_alpha)) | role(a11y::Role::list) | label("tabs") | id_of(id)).build();
+            | bg(strip_col) | role(a11y::Role::list) | label("tabs") | id_of(id)).build();
 }
 
 }  // namespace mayag::dsl
