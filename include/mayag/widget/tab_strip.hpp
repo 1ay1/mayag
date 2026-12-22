@@ -43,11 +43,13 @@
 #include "agent_state.hpp"   // spinner_frame
 #include "../core/motion.hpp"
 #include "../render/draw_list.hpp"
+#include "../render/painter.hpp"   // CanvasContext: a canvas's dpi
 #include "../font/segment.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -172,13 +174,25 @@ inline constexpr std::size_t tab_part_close = part_dec + 6144;
 /// part_id(id, tab_part_window + 0 / 1 / 2): minimise, maximise, close.
 inline constexpr std::size_t tab_part_window = part_dec + 6100;
 
+/// The ink for a mark on the scheme's red: white, or the scheme's own paper
+/// when that reads better (a pastel red on a dark scheme takes dark ink);
+/// a mid red neither reads on takes the red's own darkest shade.
+[[nodiscard]] inline Color<Srgb> ink_on_danger(const Theme& t, Color<Srgb> red) {
+    const auto paper = t.background.fade(1.0f);
+    const float cw = contrast_ratio(colors::white, red), cp = contrast_ratio(paper, red);
+    if (std::max(cw, cp) >= 4.5f) return cp > cw ? paper : colors::white;
+    return ::mayag::detail::contrasting_on(red, 4.5f, 0.35f);
+}
+
 /// The window's own buttons, for a strip that is the title area: three
-/// square cells, full strip height, mono glyphs; close lights in danger.
+/// square cells, full strip height, mono glyphs; close lights in the
+/// scheme's own red.
 template <ControlContext C>
-[[nodiscard]] inline Node window_controls(const C& c, std::string_view id, float height, float fs, Color<Srgb> base, Color<Srgb> ink_on = {}) {
+[[nodiscard]] inline Node window_controls(const C& c, std::string_view id, float height, float fs, Color<Srgb> base,
+                                          Color<Srgb> ink_on = colors::transparent) {
     const Theme& t = c.theme;
     const auto ink = ink_on.a > 0.0f ? ink_on : t.text_primary;   // on a coloured bar (tmux's), its own ink
-    const auto dim = mix(ink, base, 0.42f);
+    const auto dim = mix(ink, base, 0.38f);
     const float w = std::round(height * 1.55f);
     std::vector<Node> cells;
     static constexpr const char* glyphs[] = {"\u2212", "\u25A1", "\u00D7"};
@@ -186,7 +200,7 @@ template <ControlContext C>
     for (std::size_t k = 0; k < 3; ++k) {
         const auto pid = part_id(id, tab_part_window + k);
         const bool hov = c.hovered(pid), close = k == 2;
-        cells.push_back((h(text_owned(glyphs[k]) | glyph_size(close ? fs * 1.15f : fs) | monospace | fg(hov ? (close ? colors::white : ink) : dim))
+        cells.push_back((h(text_owned(glyphs[k]) | glyph_size(close ? fs * 1.15f : fs) | monospace | fg(hov ? (close ? ink_on_danger(t, t.danger) : ink) : dim))
                          | size(w, height) | center
                          | bg(hov ? (close ? t.danger : mix(base, ink, 0.10f)) : base.fade(0.0f))
                          | pointer_cursor | label(names[k]) | id_of(id, tab_part_window + k)).build());
@@ -333,33 +347,150 @@ template <class C>
     return lo < 2 ? std::string{} : prefix(lo);
 }
 
-/// A trapezoid filling the canvas (a slant tab): fill colour, `corners.tl`
-/// the slant in px, `corners.tr` > 0.5 the wide edge on top (a strip under
-/// the terminal); stroke colour, when set, outlines the three edges that are
-/// not the open one.
+/// A slant tab, painted from its canvas: the trapezoid's foot (the edge
+/// on the terminal) reaches `over` px past the canvas on each side, so two
+/// neighbours' slopes cross half way up -- the classic stacked-card look,
+/// each later tab over the one before it. `Style` carries it: fill colour;
+/// stroke colour for the slopes (and the far edge); corners.tl the run of
+/// each slope, px; corners.tr the flags (1 the strip is under the terminal:
+/// the foot on top; 2 / 8 the left / right side tucks behind the active tab;
+/// 4 stroke the far edge too); corners.bl how far the foot stops short of
+/// the terminal's edge (a resting tab leaves the strip's hairline showing);
+/// corners.br `over`.
+///
+/// The active tab stands in front of both neighbours, but it is drawn behind
+/// the tabs (a sliding marker; the tabs hold its words). So a neighbour
+/// TUCKS its side behind it: below the crossing the side follows the active
+/// tab's slope instead of its own, and nothing of it reaches into the
+/// active tab -- which can then be a hole in a translucent strip.
 inline void trapezoid_paint(DrawList& dl, const Rect& r, const void* user) {
     const Style& s = *static_cast<const Style*>(user);
-    const float sw = std::min(s.corners.tl, r.width() * 0.45f);
-    const bool flip = s.corners.tr > 0.5f;
-    const float l = r.left(), rr = r.right(), tp = r.top(), bt = r.bottom();
-    const Vec2 a = flip ? Vec2{l, tp} : Vec2{l, bt}, b = flip ? Vec2{l + sw, bt} : Vec2{l + sw, tp},
-               c2 = flip ? Vec2{rr - sw, bt} : Vec2{rr - sw, tp}, d = flip ? Vec2{rr, tp} : Vec2{rr, bt};
-    if (s.fill.color.a > 0.0f) dl.quad(a, b, c2, d, s.fill.color);
+    const int flags = static_cast<int>(s.corners.tr + 0.5f);
+    const bool flip = (flags & 1) != 0, tuck_l = (flags & 2) != 0, far_edge = (flags & 4) != 0, tuck_r = (flags & 8) != 0;
+    // the rect is in device pixels; the style's lengths are logical
+    const auto* cx = static_cast<const render::CanvasContext*>(dl.canvas_context());
+    const float dpi = cx != nullptr && cx->dpi > 0.0f ? cx->dpi : 1.0f;
+    const float over = s.corners.br * dpi;
+    const float l = r.left() - over, rr = r.right() + over;
+    const float run = std::min(s.corners.tl * dpi, (rr - l) * 0.45f);
+    const float yf = flip ? r.top() + s.corners.bl * dpi : r.bottom() - s.corners.bl * dpi;   // the foot
+    const float yt = flip ? r.bottom() : r.top();                                 // the far edge
+    const float ym = (flip ? r.top() : r.bottom()) * 0.5f + yt * 0.5f;              // where neighbours' slopes cross
+    const Vec2 fl{l, yf}, tl{l + run, yt}, tr{rr - run, yt}, fr{rr, yf};
+    // a tucked side: down its own slope to the crossing, then down the active tab's
+    const Vec2 cl{l + run * 0.5f, ym}, cr{rr - run * 0.5f, ym};
+    if (s.fill.color.a > 0.0f) {
+        const Vec2 lf = tuck_l ? Vec2{tl.x, yf} : fl, rf = tuck_r ? Vec2{tr.x, yf} : fr;
+        dl.quad(lf, tl, tr, rf, s.fill.color);
+        // the tucked wedge: a triangle (its fourth corner on its upright side)
+        if (tuck_l) dl.quad(tl, cl, Vec2{tl.x, yf}, Vec2{tl.x, ym}, s.fill.color);
+        if (tuck_r) dl.quad(tr, Vec2{tr.x, ym}, Vec2{tr.x, yf}, cr, s.fill.color);
+    }
     if (s.stroke.color.a > 0.0f) {
-        dl.line(a, b, 1.0f, s.stroke.color);
-        dl.line(b, c2, 1.0f, s.stroke.color);
-        dl.line(c2, d, 1.0f, s.stroke.color);
+        // a hairline (a logical pixel, whole device pixels) just inside each
+        // slope, stopping half of it short of the foot
+        const float th = std::max(1.0f, std::round(dpi)), hf = th * 0.5f;
+        const float in = flip ? -hf : hf;
+        dl.line(tuck_l ? Vec2{cl.x + hf, ym} : Vec2{fl.x + hf, yf - in}, Vec2{tl.x + hf, yt + in}, th, s.stroke.color);
+        dl.line(tuck_r ? Vec2{cr.x - hf, ym} : Vec2{fr.x - hf, yf - in}, Vec2{tr.x - hf, yt + in}, th, s.stroke.color);
+        if (far_edge) dl.line(Vec2{tl.x + hf, yt + in}, Vec2{tr.x - hf, yt + in}, th, s.stroke.color);
     }
 }
-[[nodiscard]] inline Node trapezoid(Color<Srgb> fill_col, Color<Srgb> edge, float slant, bool flip) {
+struct Slant { float run = 0.0f, over = 0.0f, foot_gap = 0.0f; bool flip = false, far_edge = false, tuck_l = false, tuck_r = false; };
+[[nodiscard]] inline Node trapezoid(Color<Srgb> fill_col, Color<Srgb> edge, const Slant& k) {
     Style s;
     s.layout.width = pct(100);
     s.layout.height = pct(100);
     s.fill.color = fill_col;
     s.stroke.color = edge;
-    s.corners.tl = slant;
-    s.corners.tr = flip ? 1.0f : 0.0f;
+    s.corners.tl = k.run;
+    s.corners.tr = static_cast<float>((k.flip ? 1 : 0) | (k.tuck_l ? 2 : 0) | (k.far_edge ? 4 : 0) | (k.tuck_r ? 8 : 0));
+    s.corners.bl = k.foot_gap;
+    s.corners.br = k.over;
     return Node::make_canvas(&trapezoid_paint, nullptr, s);
+}
+
+/// A translucent strip's paper with the active tab cut out of it. A tab
+/// that opens into the terminal must BE the terminal's paper; laid over the
+/// strip's glass, paper is denser than the terminal's (darker on a dark
+/// scheme) -- so the strip leaves a hole there instead, and the window's own
+/// glass shows through, exactly as under the terminal. Painted in device
+/// rows (each band of rows with the same span is one rect): rows meet on
+/// pixel boundaries, so no seam doubles the glass.
+struct StripHole {
+    Color<Srgb> paper, hairline;
+    int   kind = 0;          ///< 1 flat (a rect), 2 slant (a trapezoid), 3 browser (rounded far corners, flared feet)
+    float x = 0.0f, w = 0.0f;   ///< the tab, from the strip's left
+    float depth = 0.0f;      ///< how far the tab reaches from the terminal's edge
+    float run = 0.0f;        ///< slant: each slope's run (the foot reaches half of it past the tab)
+    float rad = 0.0f, foot = 0.0f;   ///< browser: its far corners' radius; its feet's flare
+    bool  bottom = false;    ///< the strip is under the terminal: the tab hangs from the strip's top
+};
+inline void strip_hole_paint(DrawList& dl, const Rect& r, const void* user) {
+    const StripHole& h0 = *static_cast<const StripHole*>(user);
+    // the rect is in device pixels (rows are whole ones); the hole is logical
+    const auto* cx = static_cast<const render::CanvasContext*>(dl.canvas_context());
+    const float dpi = cx != nullptr && cx->dpi > 0.0f ? cx->dpi : 1.0f;
+    const float H = r.height();
+    // the hole's span at depth d from the terminal's edge (none past the
+    // tab), logical px; then as device px from the rect's left
+    const auto span = [&](float d, float& x0, float& x1) {
+        if (d >= h0.depth) return false;
+        x0 = h0.x; x1 = h0.x + h0.w;
+        if (h0.kind == 2) {
+            const float k = h0.run * (0.5f - d / std::max(h0.depth, 1.0f));
+            x0 -= k; x1 += k;
+        } else if (h0.kind == 3) {
+            if (const float c = d - (h0.depth - h0.rad); c > 0.0f && h0.rad > 0.0f) {   // the rounded far corners
+                const float in = h0.rad - std::sqrt(std::max(h0.rad * h0.rad - c * c, 0.0f));
+                x0 += in; x1 -= in;
+            }
+            if (d < h0.foot) {   // the feet flare into the terminal: a concave quarter circle each side
+                const float e = h0.foot - d;
+                const float out = h0.foot - std::sqrt(std::max(h0.foot * h0.foot - e * e, 0.0f));
+                x0 -= h0.foot - out; x1 += h0.foot - out;
+            }
+        }
+        x0 *= dpi; x1 *= dpi;
+        return x1 > x0;
+    };
+    const auto band = [&](float y0, float y1, bool cut, float x0, float x1, Color<Srgb> col) {
+        if (y1 <= y0) return;
+        if (!cut) { dl.fill_rect(Rect{Vec2{r.left(), y0}, Vec2{r.width(), y1 - y0}}, col); return; }
+        if (x0 > 0.0f) dl.fill_rect(Rect{Vec2{r.left(), y0}, Vec2{x0, y1 - y0}}, col);
+        if (x1 < r.width()) dl.fill_rect(Rect{Vec2{r.left() + x1, y0}, Vec2{r.width() - x1, y1 - y0}}, col);
+    };
+    const int d0 = static_cast<int>(std::floor(r.top())), d1 = static_cast<int>(std::ceil(r.bottom()));
+    int from = d0;
+    bool cut0 = false;
+    float a0 = 0.0f, b0 = 0.0f;
+    for (int row = d0; row <= d1; ++row) {
+        bool cut = false;
+        float a = 0.0f, b = 0.0f;
+        if (row < d1) {
+            const float yc = static_cast<float>(row) + 0.5f - r.top();
+            cut = span((h0.bottom ? yc : H - yc) / dpi, a, b);
+        }
+        const bool same = row < d1 && cut == cut0 && (!cut || (std::fabs(a - a0) < 0.01f && std::fabs(b - b0) < 0.01f));
+        if (row > d0 && !same) {
+            band(std::max(static_cast<float>(from), r.top()), std::min(static_cast<float>(row), r.bottom()), cut0, a0, b0, h0.paper);
+            from = row;
+        }
+        if (row == d0 || !same) { cut0 = cut; a0 = a; b0 = b; }
+    }
+    // the strip's hairline on the terminal's edge (a logical pixel, whole
+    // device ones), broken where the tab opens
+    float a = 0.0f, b = 0.0f;
+    const bool cut = span(0.5f, a, b);
+    const float th = std::max(1.0f, std::round(dpi));
+    const float hy = h0.bottom ? r.top() : r.bottom() - th;
+    band(hy, hy + th, cut, a, b, h0.hairline);
+}
+[[nodiscard]] inline Node strip_hole(const StripHole& h0) {
+    Style s;
+    s.layout.width = pct(100);
+    s.layout.height = pct(100);
+    return Node::make_canvas(&strip_hole_paint, std::make_shared<const StripHole>(h0), s);
 }
 
 /// The concave flare at a browser tab's foot: a `r` x `r` corner of `paper`
@@ -419,16 +550,20 @@ inline void trapezoid_paint(DrawList& dl, const Rect& r, const void* user) {
 /// hovering never reflows the strip, so nothing shifts under the pointer.
 template <ControlContext C>
 [[nodiscard]] inline Node tab_close_slot(const C& c, std::string_view id, std::size_t i, Node status, bool can_close,
-                                         bool show_close, float rad, float fs, Color<Srgb> wash = {}, float slot = 18.0f,
-                                         Color<Srgb> ink = {}) {
+                                         bool show_close, float rad, float fs, Color<Srgb> wash = colors::transparent, float slot = 18.0f,
+                                         Color<Srgb> ink = colors::transparent) {
     const Theme& t = c.theme;
     const auto cid = part_id(id, tab_part_close + i);
     Node base = (h(node(std::move(status)) | opacity(show_close ? 0.0f : 1.0f))
                  | min_size(can_close ? slot : 0.0f, slot) | align(Align::center) | justify(Justify::center)).build();
     if (!show_close) return base;
     const bool xh = c.hovered(cid);
-    const Color<Srgb> hover_bg = wash.a > 0.0f ? wash : mix(t.surface, t.text_primary, 0.12f);
-    const Color<Srgb> x_ink = ink.a > 0.0f ? ink : xh ? t.text_primary : t.text_secondary;
+    // under the pointer the × warms to the scheme's red on a wash of it: it
+    // closes something, and says so in the theme's own colours
+    const Color<Srgb> under = wash.a > 0.0f ? wash : t.surface;
+    const Color<Srgb> hover_bg = mix(under, t.danger, 0.20f);
+    const Color<Srgb> x_ink = xh ? (ink.a > 0.0f ? ink : legible(mix(t.danger, t.text_primary, 0.15f), hover_bg, 4.5f))
+                                 : ink.a > 0.0f ? ink : t.text_secondary;
     Node x = (h(text<"\u00D7"> | font(fs) | monospace | fg(x_ink))
               | width(pct(100)) | height(pct(100)) | center | radius(rad)
               | bg(xh ? hover_bg : t.surface.fade(0.0f))
@@ -466,7 +601,9 @@ template <ControlContext C>
     tab_h = std::round(std::clamp(tab_h, std::min(H - 2.0f, fs * 1.45f), H));
     const float track_pad = segment ? std::clamp(std::floor((H - tab_h) * 0.5f) - 1.0f, 2.0f, 3.0f) : 0.0f;
     const float rad = capsule ? tab_h * 0.5f : std::min(o.radius >= 0.0f ? o.radius : t.rounded(10), tab_h * 0.5f);
-    const float sw = slant ? std::round(tab_h * 0.42f) : 0.0f;   // a slant tab's slope, each side
+    // a slant tab's slope: its run each side (~25 degrees off upright); the
+    // foot reaches half of it past the tab, so neighbours cross half way up
+    const float sw = slant ? std::round(tab_h * 0.48f) : 0.0f;
     // a production host is red whatever the palette says: its icon and pill
     // carry it even when the strip is one line and has no room for the address
     const auto hue_of = [&](const TermTabInfo& tb) { return tb.host_danger ? t.danger : o.hue ? tab_hue(tb) : t.accent; };
@@ -486,7 +623,7 @@ template <ControlContext C>
     const Color<Srgb> pill_base = mix(t.surface_raised, active_hue, 0.07f);
     const Color<Srgb> pill_edge = mix(t.border_strong, active_hue, 0.18f);
     const Color<Srgb> track_col = mix(t.surface, t.text_primary, 0.10f);
-    const Color<Srgb> thumb_col = mix(mix(t.surface_raised, t.text_primary, 0.10f), active_hue, 0.06f);
+    const Color<Srgb> thumb_col = mix(mix(t.surface_raised, t.text_primary, 0.13f), active_hue, 0.08f);
     const Color<Srgb> paper = t.background.fade(o.paper_alpha);   // the terminal's: a browser tab opens into it
     // a browser's or a slant's strip is a shade off the terminal, so the active
     // tab -- the terminal's own paper -- reads as opening into it
@@ -503,7 +640,7 @@ template <ControlContext C>
     for (const auto& tb : tabs) pinned += tb.pinned ? 1u : 0u;
     const float n = static_cast<float>(tabs.size());
     const float bh = std::min(tab_h, 26.0f);
-    const float plus_w = o.new_button ? bh + (o.new_menu ? 16.0f + t.spaced(1) : 0.0f) + 4.0f + kGap : 0.0f;
+    const float plus_w = o.new_button ? bh + (o.new_menu ? 16.0f + t.spaced(1) : 0.0f) + 4.0f + sw * 0.5f + kGap : 0.0f;
     const float ctl_w = o.window_controls ? 3.0f * std::round(o.height * 1.55f) + kGap : 0.0f;
     const float edges = t.spaced(6) + (o.window_controls ? 0.0f : t.spaced(6));
     const float sep_w = seps ? std::max(n - 1.0f, 0.0f) * (1.0f + kGap) : 0.0f;
@@ -519,8 +656,8 @@ template <ControlContext C>
     const bool two_lines = o.subtitle && tw >= 120.0f && tab_h >= fs * (0.98f + 0.78f) * 1.3f + t.spaced(1) + 8.0f;
     const float icon_d = std::clamp(tab_h - 10.0f, 16.0f, two_lines ? 26.0f : 20.0f);
     const bool centred = minimal || neon;   // words in the middle of the tab
-    const float pad_l = (capsule ? std::max(t.spaced(8.0f), tab_h * 0.42f) : t.spaced(show_icon ? 6.0f : centred ? 7.0f : 10.0f)) + sw * 0.8f;
-    const float pad_r = (capsule ? std::max(t.spaced(5.0f), tab_h * 0.25f) : t.spaced(7.0f)) + sw * 0.8f;
+    const float pad_l = (capsule ? std::max(t.spaced(8.0f), tab_h * 0.42f) : t.spaced(show_icon ? 6.0f : centred ? 7.0f : 10.0f)) + sw * 0.55f;
+    const float pad_r = (capsule ? std::max(t.spaced(5.0f), tab_h * 0.25f) : t.spaced(7.0f)) + sw * 0.55f;
     const float row_gap = t.spaced(two_lines ? 9.0f : 7.0f);
     constexpr float slot = 18.0f;
     // what the words have: the tab less its padding, icon and trailing slot
@@ -543,6 +680,19 @@ template <ControlContext C>
     layers.push_back((box() | size(1e4f, 1) | bg(var::border) | absolute(0, o.bottom ? 0.0f : H - 1.0f)).build());
     Node thumb;   // segment: the marker lives in the track, under its tabs
     bool has_thumb = false;
+    Node slant_front;   // slant: the active plate's slopes again, over its neighbours' feet
+    bool has_front = false;
+    // a translucent window's flat, browser or slant strip: the active tab is
+    // a hole in the strip's glass (see StripHole), not paper laid over it
+    const bool glass = o.paper_alpha < 0.999f && (flat || browser || slant);
+    bool holed = false;
+    const auto hole = [&](detail::StripHole h0) {
+        h0.paper = strip_col;
+        h0.hairline = t.border;
+        h0.bottom = o.bottom;
+        layers[0] = (node(detail::strip_hole(h0)) | size(1e4f, H) | absolute(0.0f, 0.0f)).build();   // in place of the hairline
+        holed = true;
+    };
     if (slide && active >= 0) {
         // The marker in its frame's coordinates. Both rects are measured from
         // layout, so use the frame's MEASURED origin (its target), never its
@@ -576,7 +726,8 @@ template <ControlContext C>
             }
             case S::flat:
                 // the active tab is the terminal's own paper, full height: it opens into it
-                layers.push_back((box() | size(r.width(), H) | bg(paper) | absolute(x, 0.0f) | id_of(marker_id)).build());
+                if (glass) hole({.kind = 1, .x = x, .w = r.width(), .depth = H + 1.0f});
+                layers.push_back((box() | size(r.width(), H) | bg(glass ? clear : paper) | absolute(x, 0.0f) | id_of(marker_id)).build());
                 layers.push_back((box() | size(r.width(), 2.0f) | bg(active_hue)
                                   | absolute(x, o.bottom ? H - 2.0f : 0.0f)).build());
                 break;
@@ -589,10 +740,11 @@ template <ControlContext C>
                 const float tall = o.bottom ? y + r.height() + run : H - y + run;
                 const float fr = std::min(rad, 7.0f);
                 const Radius far_r = o.bottom ? radius(0.0f, 0.0f, rad, rad) : radius(rad, rad, 0.0f, 0.0f);
-                layers.push_back((box() | size(r.width(), tall) | bg(paper) | far_r | border(t.stroke(1), mix(t.border, active_hue, 0.2f))
+                if (glass) hole({.kind = 3, .x = x, .w = r.width(), .depth = tall - run, .rad = rad, .foot = fr >= 2.0f ? fr : 0.0f});
+                layers.push_back((box() | size(r.width(), tall) | bg(glass ? clear : paper) | far_r | border(t.stroke(1), mix(t.border, active_hue, 0.2f))
                                   | inner_shadow(0.0f, active_hue.fade(0.85f), {0.0f, o.bottom ? -2.0f : 2.0f})   // its colour along the far edge
-                                  | shadow(5.0f, colors::black.fade(0.22f), {0.0f, 0.0f}) | absolute(x, top) | id_of(marker_id)).build());
-                if (fr >= 2.0f) {
+                                  | when(!glass, shadow(5.0f, colors::black.fade(0.22f), {0.0f, 0.0f})) | absolute(x, top) | id_of(marker_id)).build());
+                if (fr >= 2.0f && !glass) {
                     const float fy = o.bottom ? 0.0f : H - fr;
                     layers.push_back((node(detail::tab_foot(paper, strip_col, fr, true, o.bottom)) | absolute(x - fr, fy)).build());
                     layers.push_back((node(detail::tab_foot(paper, strip_col, fr, false, o.bottom)) | absolute(x + r.width(), fy)).build());
@@ -600,11 +752,20 @@ template <ControlContext C>
                 break;
             }
             case S::slant: {
-                // a trapezoid of the terminal's paper, its wide foot on the edge it opens into
-                const float top = o.bottom ? -1.0f : y;
-                const float tall = o.bottom ? y + r.height() + 1.0f : H - y + 1.0f;
-                layers.push_back((h(node(detail::trapezoid(paper, mix(t.border, active_hue, 0.25f), sw, o.bottom)))
+                // a trapezoid of the terminal's paper, its wide foot on the
+                // edge it opens into; its outline, in a touch of its colour, is
+                // drawn over the tabs (the neighbours' slopes tuck under it)
+                const float top = o.bottom ? 0.0f : y;
+                const float tall = o.bottom ? y + r.height() : H - y;
+                const detail::Slant k{.run = sw, .over = sw * 0.5f, .foot_gap = 0.0f, .flip = o.bottom};
+                if (glass) hole({.kind = 2, .x = x, .w = r.width(), .depth = tall, .run = sw});
+                layers.push_back((h(node(detail::trapezoid(glass ? clear : paper, clear, k)))
                                   | size(r.width(), tall) | absolute(x, top) | id_of(marker_id)).build());
+                detail::Slant f = k;
+                f.far_edge = true;
+                slant_front = (h(node(detail::trapezoid(clear, mix(t.border_strong, active_hue, 0.45f), f)))
+                               | size(r.width(), tall) | absolute(x, top)).build();
+                has_front = true;
                 break;
             }
             case S::segment:
@@ -615,11 +776,14 @@ template <ControlContext C>
                 has_thumb = true;
                 break;
             case S::minimal: {
-                // a short bar just under the centred words; stretched on the way
+                // a short bar just under the centred words (a strip too short
+                // for that: on its edge, thinner); stretched on the way
                 const float base = std::min(18.0f, tsize.x * 0.4f);
                 const float w = base + std::max(0.0f, r.width() - tsize.x);
-                layers.push_back((box() | size(w, 2.5f) | bg(active_hue) | radius(1.25f)
-                                  | absolute(std::round(x + (r.width() - w) * 0.5f), std::min(under_text, H - 3.5f))
+                const bool room = under_text <= H - 3.5f;
+                const float bh2 = room ? 2.5f : 2.0f;
+                layers.push_back((box() | size(w, bh2) | bg(active_hue) | radius(bh2 * 0.5f)
+                                  | absolute(std::round(x + (r.width() - w) * 0.5f), room ? under_text : H - bh2)
                                   | id_of(marker_id)).build());
                 break;
             }
@@ -630,14 +794,17 @@ template <ControlContext C>
                                   | absolute(x, y) | id_of(marker_id)).build());
                 break;
             case S::neon: {
-                // a faint wash of its colour over the tab, and a bar that glows on the terminal's edge
+                // a soft pool of its colour rising from the terminal's edge (no
+                // box: it fades out sideways too), and a bar there that glows
                 const float inset = std::min(12.0f, std::round(r.width() * 0.16f));
                 layers.push_back((box() | size(r.width(), H)
-                                  | linear_gradient(active_hue.fade(o.bottom ? 0.16f : 0.0f), active_hue.fade(o.bottom ? 0.0f : 0.16f))
+                                  | radial_gradient(active_hue.fade(0.26f), active_hue.fade(0.0f), Vec2{0.5f, o.bottom ? 0.0f : 1.0f}, 0.62f)
                                   | absolute(x, 0.0f)).build());
+                // a short strip keeps its glow to the edge, clear of the words
+                const float glow = std::clamp((H - fs) * 0.9f, 3.0f, 9.0f);
                 layers.push_back((box() | size(std::max(r.width() - 2.0f * inset, 4.0f), 2.0f) | bg(mix(active_hue, t.text_primary, 0.2f)) | radius(1.0f)
-                                  | shadow(9.0f, active_hue.fade(0.9f), {0.0f, 0.0f}, 1.0f)
-                                  | absolute(x + inset, o.bottom ? 1.0f : H - 3.0f) | id_of(marker_id)).build());
+                                  | shadow(glow, active_hue.fade(0.9f), {0.0f, 0.0f}, 1.0f)
+                                  | absolute(x + inset, o.bottom ? (H >= 20.0f ? 1.0f : 0.0f) : H - (H >= 20.0f ? 3.0f : 2.0f)) | id_of(marker_id)).build());
                 break;
             }
             case S::line: case S::powerline: case S::tmux: break;   // drawn by tab_line, never here
@@ -653,9 +820,16 @@ template <ControlContext C>
     const auto finish = [&](Node inner, std::size_t i, const TermTabInfo& tb, bool on, bool hov, bool tip) -> Node {
         Node body = std::move(inner);
         if (slant) {
-            const Color<Srgb> plate = on ? (slide ? clear : paper) : mix(t.surface, t.text_primary, hov ? 0.14f : 0.095f);
+            // a resting card a tint over the strip (glass stays glass; where two
+            // feet cross the tint doubles, a stacked card's edge), its slopes
+            // ruled; it stops short of the strip's hairline, which only the
+            // active tab crosses, and tucks under the active tab beside it
+            const Color<Srgb> plate = on ? (slide ? clear : paper) : t.text_primary.fade(hov ? 0.085f : 0.045f);
+            const Color<Srgb> rule = on ? (slide ? clear : mix(t.border_strong, hue_of(tb), 0.45f)) : mix(t.border, t.text_primary, hov ? 0.10f : 0.0f);
+            const detail::Slant k{.run = sw, .over = sw * 0.5f, .foot_gap = on ? 0.0f : 1.0f, .flip = o.bottom, .far_edge = on,
+                                  .tuck_l = !on && static_cast<int>(i) == active + 1, .tuck_r = !on && static_cast<int>(i) + 1 == active};
             std::vector<Node> kids;
-            kids.push_back((h(node(detail::trapezoid(plate, clear, sw, o.bottom))) | width(pct(100)) | height(pct(100)) | absolute(0, 0)).build());
+            kids.push_back((h(node(detail::trapezoid(plate, rule, k))) | width(pct(100)) | height(pct(100)) | absolute(0, 0)).build());
             kids.push_back((node(std::move(body)) | grow() | height(pct(100)) | min_size(0, 0)).build());
             body = h_list(std::move(kids)).build();
         }
@@ -682,7 +856,7 @@ template <ControlContext C>
         const Color<Srgb> on_bg = lifted || flat ? pill_base : browser ? paper : segment ? thumb_col : capsule ? chip_of(hue, true) : clear;
         const Color<Srgb> rest_bg = capsule ? chip_of(hue, false) : clear;
         const Color<Srgb> hover_bg = minimal || neon || underline_s || slant ? clear   // words-only styles brighten their words instead
-                                   : segment ? mix(track_col, t.text_primary, 0.06f)
+                                   : segment ? mix(track_col, t.text_primary, 0.035f)
                                    : capsule ? mix(chip_of(hue, false), t.text_primary, 0.07f)
                                              : mix(t.surface, t.text_primary, browser ? 0.05f : 0.045f);
         const Color<Srgb> tab_bg = on ? (slide ? clear : on_bg) : hov ? hover_bg : rest_bg;
@@ -723,9 +897,9 @@ template <ControlContext C>
             bits.push_back((text_owned(std::move(said)) | font(fs) | (on ? semibold : weight(FontWeight::medium))
                             | fg(title_col)).build());
             // the dot in the tab's top corner, over nothing: the word keeps the width
-            if (dot_col.a > 0.0f) bits.push_back((box() | size(5, 5) | bg(dot_col) | radius(2.5f) | absolute(std::max(0.0f, tw - 9.0f - 1.8f * sw), 4.0f)).build());
+            if (dot_col.a > 0.0f) bits.push_back((box() | size(5, 5) | bg(dot_col) | radius(2.5f) | absolute(std::max(0.0f, tw - 9.0f - 1.1f * sw), 4.0f)).build());
             row_tabs.push_back(finish((h_list(std::move(bits), 3.0f) | align(Align::center) | justify(Justify::center) | tab_r | bg(tab_bg)
-                                       | pad(0, sw * 0.8f, 0, sw * 0.8f)).build(),
+                                       | pad(0, sw * 0.55f, 0, sw * 0.55f)).build(),
                                       i, tb, on, hov, true));
             continue;
         }
@@ -757,7 +931,7 @@ template <ControlContext C>
         const bool want_close = o.close == TabClose::always || (o.close == TabClose::hover && hov);
         Node trailing = tab_close_slot(c, id, i, std::move(status), o.close != TabClose::never, want_close,
                                        capsule ? slot * 0.5f : std::min(rad, 3.0f), fs,
-                                       segment ? mix(track_col, t.text_primary, 0.12f) : capsule ? mix(chip_of(hue, on), t.text_primary, 0.14f) : Color<Srgb>{});
+                                       segment ? mix(track_col, t.text_primary, 0.12f) : capsule ? mix(chip_of(hue, on), t.text_primary, 0.14f) : colors::transparent);
 
         std::string line2 = !tb.host.empty() ? tb.host : tb.cwd;
         if (tb.running) line2 = short_duration(tb.elapsed) + (line2.empty() ? "" : " \u00B7 " + line2);
@@ -834,19 +1008,20 @@ template <ControlContext C>
                        when(o.new_menu, h(text<"\u2304"> | glyph_size(fs * 0.8f) | fg(c.hovered(menu) ? t.text_primary : t.text_disabled))
                            | size(16, bh) | center | radius(std::min(rad, 3.0f)) | bg(c.hovered(menu) ? mix(t.surface, t.text_primary, 0.07f) : t.surface.fade(0.0f))
                            | pointer_cursor | label("new tab menu") | id_of(id, part_menu)))
-                     | gap(t.spaced(1)) | align(Align::center) | height(tab_h) | margin(0, 0, 0, 4)).build());
+                     | gap(t.spaced(1)) | align(Align::center) | height(tab_h) | margin(0, 0, 0, 4.0f + sw * 0.5f)).build());
     items.push_back((spacer()).build());
-    if (o.window_controls) items.push_back(window_controls(c, id, o.height, fs, t.surface));
+    if (o.window_controls) items.push_back(window_controls(c, id, o.height, fs, strip_col.fade(1.0f)));
 
     // a browser's and a slant's tabs stand on the strip's edge; every other style centres them
     const Align along = browser || slant ? (o.bottom ? Align::start : Align::end) : Align::center;
     layers.push_back((h_list(std::move(items), kGap) | align(along) | height(o.height) | width(pct(100))
                       | pad(0, o.window_controls ? 0.0f : t.spaced(6), 0, t.spaced(6)) | clip).build());
+    if (has_front) layers.push_back(std::move(slant_front));
 
     // the row fills the strip, so the spacer between the tabs and the
     // buttons has room to push them into the corner
     return (z(h_list(std::move(layers)) | width(pct(100)) | height(o.height) | clip) | width(pct(100)) | height(o.height)
-            | bg(strip_col) | role(a11y::Role::list) | label("tabs") | id_of(id)).build();
+            | bg(holed ? clear : strip_col) | role(a11y::Role::list) | label("tabs") | id_of(id)).build();
 }
 
 }  // namespace mayag::dsl

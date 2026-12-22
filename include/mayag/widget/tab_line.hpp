@@ -28,10 +28,19 @@ namespace detail {
 
 /// A powerline chevron. Parameters ride in the canvas's style, as arc_ring's
 /// do: fill colour = a solid arrow (its back on the left edge, its tip on the
-/// right), stroke colour = a thin › between two resting cells.
+/// right), stroke colour = a thin › between two resting cells; corners.tl
+/// > 0.5: the notch instead -- the fill round the arrow (what is left of the
+/// cell when the bar's arrow points into the next one), so the arrow itself
+/// is the bar showing through, whatever the bar's alpha.
 inline void chevron_paint(DrawList& dl, const Rect& r, const void* user) {
     const Style& s = *static_cast<const Style*>(user);
     const float l = r.left(), rr = r.right(), tp = r.top(), bt = r.bottom(), mid = r.center().y;
+    if (s.corners.tl > 0.5f) {
+        // two wedges reaching a pixel into the cell after them: no seam there
+        dl.quad(Vec2{l, tp}, Vec2{rr + 1.0f, tp}, Vec2{rr + 1.0f, mid + 0.5f}, Vec2{rr + 0.0f, mid + 0.5f}, s.fill.color);
+        dl.quad(Vec2{rr, mid - 0.5f}, Vec2{rr + 1.0f, mid - 0.5f}, Vec2{rr + 1.0f, bt}, Vec2{l, bt}, s.fill.color);
+        return;
+    }
     // a kite whose fourth corner sits a hair inside the cell it leaves: no seam
     if (s.fill.color.a > 0.0f) dl.quad(Vec2{l, tp}, Vec2{rr, mid}, Vec2{l, bt}, Vec2{l - 1.0f, mid}, s.fill.color);
     if (s.stroke.color.a > 0.0f) {
@@ -42,13 +51,14 @@ inline void chevron_paint(DrawList& dl, const Rect& r, const void* user) {
     }
 }
 
-/// A chevron `w` x `ht` over `back`.
-[[nodiscard]] inline Node chevron(Color<Srgb> fill, Color<Srgb> stroke_col, Color<Srgb> back, float w, float ht) {
+/// A chevron `w` x `ht` over `back` (`notch`: the fill round the arrow).
+[[nodiscard]] inline Node chevron(Color<Srgb> fill, Color<Srgb> stroke_col, Color<Srgb> back, float w, float ht, bool notch = false) {
     Style s;
     s.layout.width = px(w);
     s.layout.height = px(ht);
     s.fill.color = fill;
     s.stroke.color = stroke_col;
+    s.corners.tl = notch ? 1.0f : 0.0f;
     Node canvas = Node::make_canvas(&chevron_paint, nullptr, s);
     return (h(node(std::move(canvas))) | size(w, ht) | bg(back)).build();
 }
@@ -219,7 +229,7 @@ template <ControlContext C>
         if (closes || (marks && w.status))
             bits.push_back(tab_close_slot(c, id, i, std::move(mark), closes, show_x, 0.0f, fs,
                                           mix(under, on && inverse ? on_ink : ink, 0.14f), slot_w,
-                                          on && inverse ? on_ink : tmx ? ink : Color<Srgb>{}));
+                                          on && inverse ? on_ink : tmx ? ink : colors::transparent));
         // what the cell has no room for, on hover: its words when they were
         // cut, and the address (and its round trip) for a remote tab, else
         // where the shell is
@@ -240,7 +250,7 @@ template <ControlContext C>
             if (on) cells.push_back(detail::chevron(cell, colors::transparent, bar.fade(0.0f), chev_w, hgt));
             else if (next_on) {
                 const Color<Srgb> next_tone = tabs[i + 1].host_danger ? t.danger : t.accent;
-                cells.push_back(detail::chevron(mix(paper, ink, 0.045f), colors::transparent, next_tone, chev_w, hgt));
+                cells.push_back(detail::chevron(next_tone, colors::transparent, bar.fade(0.0f), chev_w, hgt, true));
             } else if (i + 1 < n) cells.push_back(detail::chevron(colors::transparent, faint, bar.fade(0.0f), chev_w, hgt));
         } else if (!tmx && i + 1 < n && !on && static_cast<int>(i + 1) != active) {
             // a 1px rule between two resting cells
@@ -258,7 +268,7 @@ template <ControlContext C>
                        | bg(nh ? mix(bar, ink, 0.06f) : bar.fade(0.0f)) | pointer_cursor | tooltip("new tab") | id_of(id, part_inc)).build());
     }
     row.push_back(spacer().build());
-    if (o.window_controls) row.push_back(window_controls(c, id, hgt, fs, bar, tmx ? ink : Color<Srgb>{}));
+    if (o.window_controls) row.push_back(window_controls(c, id, hgt, fs, bar, tmx ? ink : colors::transparent));
     return (h(std::move(row)) | align(Align::center) | height(hgt) | width(pct(100)) | bg(tmx ? bar : bar.fade(o.paper_alpha))   // tmux's bar is solid
             | inner_shadow(0.0f, mix(bar, ink, 0.08f), {0.0f, o.bottom ? 1.0f : -1.0f})
             | role(a11y::Role::list) | label("tabs") | id_of(id)).build();
