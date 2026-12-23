@@ -245,6 +245,7 @@ struct FontEntry {
     std::string   family;
     std::string   subfamily;
     std::uint16_t weight = 400;
+    std::uint16_t width = 5;   ///< usWidthClass, 5 normal: a Condensed cut shares its family's name
     bool          italic = false;
     bool          monospace = false;
     /// True when the face carries colour glyph tables — emoji fonts.
@@ -378,6 +379,7 @@ using EnvLookup = const char* (*)(const char*);
         e.family     = parsed->family();
         e.subfamily  = parsed->subfamily();
         e.weight     = parsed->weight();
+        e.width      = parsed->width();
         e.italic     = parsed->is_italic();
         e.color      = parsed->has_color();
         // Outlines THIS engine rasterises: glyf, CFF and CFF2 (macOS's
@@ -446,7 +448,7 @@ namespace detail {
 // directory's mtime is unchanged. MAYAG_FONT_CACHE=0 turns it off.
 
 inline constexpr std::uint32_t kCacheMagic = 0x4D464331;   // "MFC1"
-inline constexpr std::uint32_t kCacheVersion = 6;          // 2: + shapes, 3: morx shapes, 4: no LastResort stub, 5: + cover, 6: EBDT is not colour
+inline constexpr std::uint32_t kCacheVersion = 7;          // 2: + shapes, 3: morx shapes, 4: no LastResort stub, 5: + cover, 6: EBDT is not colour, 7: + width
 
 [[nodiscard]] inline std::int64_t mtime_ns(const std::filesystem::path& p) {
     std::error_code ec;
@@ -608,6 +610,7 @@ class CacheReader {
         e.monospace = (packed >> 17) & 1;
         e.color = (packed >> 18) & 1;
         e.outlines = (packed >> 19) & 1;
+        e.width = static_cast<std::uint16_t>((packed >> 20) & 0xF);
         e.glyphs = static_cast<std::uint16_t>(r.u32());
         e.scripts = r.u64();
         e.shapes = r.u64();
@@ -636,7 +639,7 @@ inline void save_cache(const std::string& path,
     for (const auto& e : entries) {
         w.str(e.path); w.u32(e.face_index); w.str(e.family); w.str(e.subfamily);
         w.u32(std::uint32_t{e.weight} | std::uint32_t{e.italic} << 16 | std::uint32_t{e.monospace} << 17 |
-              std::uint32_t{e.color} << 18 | std::uint32_t{e.outlines} << 19);
+              std::uint32_t{e.color} << 18 | std::uint32_t{e.outlines} << 19 | std::uint32_t{e.width} << 20);
         w.u32(e.glyphs);
         w.u64(e.scripts);
         w.u64(e.shapes);
@@ -689,7 +692,7 @@ class Database {
     [[nodiscard]] const std::vector<FamilyInfo>& families() const noexcept { return families_; }
 
     /// Find by family name, case-insensitively, choosing the face whose
-    /// weight and slant are closest to what was asked for.
+    /// weight and slant are closest to what was asked for, normal width first.
     [[nodiscard]] const FontEntry* find(std::string_view family,
                                         std::uint16_t weight = 400,
                                         bool italic = false) const {
@@ -704,6 +707,9 @@ class Database {
             int score = 1000;
             score -= std::abs(static_cast<int>(e.weight) - static_cast<int>(weight)) / 10;
             if (e.italic != italic) score -= 60;
+            // Width before either, as in CSS: DejaVu Sans Condensed is as
+            // regular as Book, and led when the directory listed it first.
+            score -= std::abs(static_cast<int>(e.width) - 5) * 100;
 
             if (score > best_score) { best_score = score; best = &e; }
         }
@@ -1070,11 +1076,13 @@ namespace detail {
     }
     // The leading face's other static weights and slants (Menlo Bold, Menlo
     // Italic), so bold text uses the real Bold instead of an emboldened
-    // Regular. Variable faces reach every weight on their own axis.
+    // Regular. Its own width only: a Condensed Bold is no bold for a normal
+    // face. Variable faces reach every weight on their own axis.
     if (stack->face_count() > 0 && !stack->primary()->is_variable()) {
         const std::string fam = stack->primary()->family();
+        const std::uint16_t width = stack->primary()->width();
         for (const auto& e : db.entries()) {
-            if (e.family != fam || already(&e)) continue;
+            if (e.family != fam || e.width != width || already(&e)) continue;
             if (auto face = Face::from_file(e.path, e.face_index)) {
                 added.emplace_back(e.path, e.face_index);
                 stack->add_sibling(0, std::move(face), e.weight, e.italic);
@@ -1466,7 +1474,7 @@ struct LoadedFamily {
 
 /// Open the first installed family of `families`: its regular and, unless it
 /// is variable (one file plays every weight) or `all_cuts` is off (a menu
-/// row's preview needs only the regular), its other cuts. Empty when none is
+/// row's preview needs only the regular), its other cuts of that width. Empty when none is
 /// installed. Reads files: keep it off the UI thread.
 [[nodiscard]] inline LoadedFamily load_family(std::span<const std::string_view> families, bool all_cuts = true) {
     LoadedFamily out;
@@ -1480,7 +1488,7 @@ struct LoadedFamily {
     out.cuts.push_back({std::move(face), e->weight, e->italic});
     if (!variable && all_cuts)
         for (const auto& o : db.entries()) {
-            if (o.family != out.name || (o.path == e->path && o.face_index == e->face_index)) continue;
+            if (o.family != out.name || o.width != e->width || (o.path == e->path && o.face_index == e->face_index)) continue;
             if (auto sib = Face::from_file(o.path, o.face_index)) out.cuts.push_back({std::move(sib), o.weight, o.italic});
         }
     return out;

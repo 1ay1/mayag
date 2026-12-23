@@ -785,6 +785,10 @@ class FontFile {
     [[nodiscard]] std::uint16_t weight() const noexcept {
         return os2_.present ? os2_.weight_class : (head_.bold_flag() ? 700 : 400);
     }
+    /// usWidthClass: 1 (ultra-condensed) to 9 (ultra-expanded), 5 normal.
+    [[nodiscard]] std::uint16_t width() const noexcept {
+        return os2_.present && os2_.width_class >= 1 && os2_.width_class <= 9 ? os2_.width_class : std::uint16_t{5};
+    }
 
     // ── metrics ─────────────────────────────────────────────────────────
 

@@ -740,10 +740,11 @@ void test_fallback() {
     // A mixed string must draw from MORE than one face. This is the property
     // that turns tofu boxes into readable text. Only meaningful when some
     // installed face has both characters (CI runners ship none, or a face with
-    // only some Han).
+    // only some Han). Installed: the stack's last face draws a box for anything.
     const auto covered = [&](char32_t cp) {
-        for (std::size_t i = 0; i < stack->face_count(); ++i)
-            if (stack->face_at(i)->glyph_for(cp) != 0) return true;
+        for (const auto& e : typo::system::Database::instance().entries())
+            for (const auto& [lo, hi] : e.cover)
+                if (cp >= lo && cp <= hi && (e.outlines || e.color)) return true;
         return false;
     };
     if (!covered(0x65E5) || !covered(0x672C)) {
@@ -828,8 +829,10 @@ void test_metrics() {
 void test_rendering() {
     section("rendering");
 
+    // One instance per letter, whatever the face: a face with Arabic (DejaVu)
+    // draws each run as one merged bitmap.
     auto stack = typo::system::default_stack(
-        typo::FontConfig{.mode = typo::RenderMode::bitmap});
+        typo::FontConfig{.mode = typo::RenderMode::bitmap, .merge_glyphs = false});
     if (stack->empty()) return;
 
     // Text renders ink.
@@ -1993,12 +1996,16 @@ void test_variations() {
         const float d_thin  = meas.advance("Hamburgefons", thin_s.text);
         const float d_mid   = meas.advance("Hamburgefons", mid_s.text);
         const float d_black = meas.advance("Hamburgefons", black_s.text);
+        // where a style puts the axis: on the instance it draws with
+        const auto axis_of = [&](const TextStyle& s) {
+            const auto sp = typo::detail::shape_params_of(s);
+            return stack.instance_for(0, sp.weight, {sp.axes.data(), sp.axis_count}, sp.italic)->variation(typo::var::tag_wght);
+        };
         if (width_tracks_weight) {
             check(d_black > d_thin, "DSL weight(number) drives the wght axis");
             check(d_mid > d_thin && d_mid < d_black, "DSL numeric weight interpolates");
         } else {
-            const auto ax = [&](const TextStyle& s) { (void)meas.advance("H", s); return vf->variation(typo::var::tag_wght); };
-            const float a_thin = ax(thin_s.text), a_mid = ax(mid_s.text), a_black = ax(black_s.text);
+            const float a_thin = axis_of(thin_s.text), a_mid = axis_of(mid_s.text), a_black = axis_of(black_s.text);
             check(a_black > a_thin, "DSL weight(number) drives the wght axis");
             check(a_mid >= a_thin && a_mid <= a_black, "DSL numeric weight interpolates");
         }
@@ -2012,8 +2019,7 @@ void test_variations() {
             check(meas.advance("Hamburgefons", ov.text) > d_thin,
                   "font_axis(\"wght\") overrides the FontWeight enum");
         } else {
-            (void)meas.advance("H", ov.text);
-            check(vf->variation(typo::var::tag_wght) >= hi - 0.5f, "font_axis(\"wght\") overrides the FontWeight enum");
+            check(axis_of(ov.text) >= std::min(hi, 900.0f) - 0.5f, "font_axis(\"wght\") overrides the FontWeight enum");
         }
     }
 

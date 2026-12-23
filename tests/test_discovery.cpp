@@ -126,6 +126,15 @@ void test_coverage_routing() {
 
     const auto& db = system::Database::instance();
 
+    // A family's Condensed cuts share its name and its weights: asked for by
+    // name it is the normal width, whichever the directory lists first.
+    for (const auto& f : db.families()) {
+        const auto cuts = db.family(f.name);
+        if (std::ranges::none_of(cuts, [](const auto* e) { return e->width == 5; })) continue;
+        const auto* e = db.find(f.name);
+        check(e != nullptr && e->width == 5, "find(\"" + f.name + "\") is its normal width");
+    }
+
     // The core invariant: if ANY entry covers a script, covering() for a
     // codepoint in that script returns a covering entry. This is what makes
     // tofu structurally impossible.
@@ -223,7 +232,13 @@ void test_color_emoji_renders() {
     section("colour emoji rendering");
 
     auto stack = system::default_stack();
-    const auto [face_idx, gid] = stack->resolve(0x1F600);   // grinning face
+    // As text draws it: resolve() answers for one codepoint, and only shaping
+    // knows an emoji wants the colour picture before DejaVu's outline of it.
+    ShapeParams sp;
+    sp.size_px = 48.0f;
+    const auto run = stack->shape("\xF0\x9F\x98\x80", sp);   // grinning face
+    const std::size_t   face_idx = run.glyphs.empty() ? 0 : run.glyphs.front().face_index;
+    const std::uint16_t gid = run.glyphs.empty() ? std::uint16_t{0} : run.glyphs.front().glyph_id;
     if (gid == 0) { std::printf("  (no emoji font — skipped)\n"); return; }
 
     const typo::Face* face = stack->face_at(face_idx);
@@ -303,8 +318,10 @@ void test_every_os_table() {
                   has("/var/lib/flatpak/exports/share/fonts") == 1 && has("/usr/share/fonts") == 1,
               "font directories: XDG data dirs searched, each once");
     }
-    check(d::cache_path(K::apple, fake_env) == "/home/u/Library/Caches/mayag/fonts.cache" &&
-              d::cache_path(K::gnu_linux, fake_env) == "/home/u/.cache/mayag/fonts.cache" &&
+    // (as paths: this machine's own separator joins them)
+    const auto cache = [](K os) { return std::filesystem::path{d::cache_path(os, fake_env)}.generic_string(); };
+    check(cache(K::apple) == "/home/u/Library/Caches/mayag/fonts.cache" &&
+              cache(K::gnu_linux) == "/home/u/.cache/mayag/fonts.cache" &&
               !d::cache_path(K::windows, fake_env).empty(),
           "the font cache: ~/Library/Caches, XDG, %LOCALAPPDATA%");
     check(system::ui_font_families(K::apple).front() == "SF Pro Text" &&

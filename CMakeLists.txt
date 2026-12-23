@@ -852,12 +852,16 @@ if(MAYAG_BUILD_TESTS)
         # Every trust claim (sendable_opt_in / frozen_opt_in) checked field by
         # field with C++26 reflection: a leaf nobody vouched for, or a stale
         # vouch, fails. Needs GCC 16+ (-freflection); the test COMPILES the
-        # audit (static_asserts) with that compiler, whatever builds mayag.
+        # audit (static_asserts) with that compiler, whatever builds mayag. A
+        # released one: a 16.0 snapshot (Ubuntu's PPA) binds std::vector's
+        # private base as a field, and the audit does not compile.
         find_program(MAYAG_REFLECT_CXX NAMES g++-16 g++)
         if(MAYAG_REFLECT_CXX)
             execute_process(COMMAND ${MAYAG_REFLECT_CXX} -std=c++26 -freflection -x c++ -fsyntax-only -
                             INPUT_FILE /dev/null RESULT_VARIABLE _refl_rc OUTPUT_QUIET ERROR_QUIET)
-            if(_refl_rc EQUAL 0)
+            execute_process(COMMAND ${MAYAG_REFLECT_CXX} -dumpfullversion
+                            OUTPUT_VARIABLE _refl_ver OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+            if(_refl_rc EQUAL 0 AND _refl_ver VERSION_GREATER_EQUAL 16.1)
                 add_test(NAME mayag_claims_audited
                          COMMAND ${MAYAG_REFLECT_CXX} -std=c++26 -freflection -fsyntax-only -DMAYAG_PLATFORM_HEADLESS
                                  -I${CMAKE_CURRENT_SOURCE_DIR}/include -I${MAYAG_JAAL_DIR}/include

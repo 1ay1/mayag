@@ -217,6 +217,7 @@ class Face {
     [[nodiscard]] const std::string& family() const noexcept { return file_.family(); }
     [[nodiscard]] const std::string& subfamily() const noexcept { return file_.subfamily(); }
     [[nodiscard]] std::uint16_t weight() const noexcept { return file_.weight(); }
+    [[nodiscard]] std::uint16_t width() const noexcept { return file_.width(); }
     [[nodiscard]] bool is_italic() const noexcept { return file_.is_italic(); }
     [[nodiscard]] bool is_bold() const noexcept { return file_.is_bold(); }
 
@@ -304,8 +305,16 @@ class Face {
         }
 
         m.line_height = m.ascent + m.descent + m.line_gap;
-        m.x_height    = os2.x_height   != 0 ? static_cast<float>(os2.x_height)   * s : m.ascent * 0.52f;
-        m.cap_height  = os2.cap_height != 0 ? static_cast<float>(os2.cap_height) * s : m.ascent * 0.72f;
+        // OS/2 before version 2 (DejaVu) has neither height: the letter's own
+        // top, as the spec defines them. A share of the ascent was half a
+        // pixel off at 18 px.
+        const auto top_of = [&](char32_t c, float otherwise) {
+            int xb = 0, top = 0, w = 0, h = 0;
+            const std::uint16_t g = glyph_for(c);
+            return g != 0 && extents(g, xb, top, w, h) && top > 0 ? static_cast<float>(top) * s : otherwise;
+        };
+        m.x_height    = os2.x_height   != 0 ? static_cast<float>(os2.x_height)   * s : top_of(U'x', m.ascent * 0.52f);
+        m.cap_height  = os2.cap_height != 0 ? static_cast<float>(os2.cap_height) * s : top_of(U'H', m.ascent * 0.72f);
         m.underline_position  = -m.descent * 0.5f;
         m.underline_thickness = num::max(size_px * 0.06f, 1.0f);
         if (const auto& post = file_.post(); post.present) {

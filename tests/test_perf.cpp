@@ -46,7 +46,8 @@ constexpr double kFrameBudget = 1000.0 / 60.0;   // 16.667 ms
 int main() {
     std::printf("mayag frame pipeline\n====================\n\n");
 
-    auto fonts = typo::system::default_stack();
+    // One instance per letter whatever the face (DejaVu's runs merge into one).
+    auto fonts = typo::system::default_stack(typo::FontConfig{.merge_glyphs = false});
     const auto th = make_theme(rgb<0x5B8CFF>, Mode::dark);
     const Vec2 vp{1400, 900};
 

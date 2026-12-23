@@ -282,8 +282,8 @@ inline void paint_ring(DrawList& dl, const Rect& f, const void* user) {
     dl.fill_gradient(Rect::centered(c, Vec2{rad * 2.0f, rad * 2.0f}), g, Corners{rad});
 
     for (int i = 0; i < steps; ++i) {
-        const float a0 = start + sweep * static_cast<float>(i) / steps;
-        const float a1 = start + sweep * static_cast<float>(i + 1) / steps;
+        const float a0 = start + sweep * static_cast<float>(i) / static_cast<float>(steps);
+        const float a1 = start + sweep * static_cast<float>(i + 1) / static_cast<float>(steps);
         dl.line(on(a0), on(a1), th, r.track);
     }
     const float f01 = num::saturate(r.fraction);
@@ -291,8 +291,8 @@ inline void paint_ring(DrawList& dl, const Rect& f, const void* user) {
     const int lit = std::max(1, static_cast<int>(std::ceil(f01 * steps)));
     const float end = start + sweep * f01;
     for (int i = 0; i < lit; ++i) {
-        const float a0 = start + (end - start) * static_cast<float>(i) / lit;
-        const float a1 = start + (end - start) * static_cast<float>(i + 1) / lit;
+        const float a0 = start + (end - start) * static_cast<float>(i) / static_cast<float>(lit);
+        const float a1 = start + (end - start) * static_cast<float>(i + 1) / static_cast<float>(lit);
         const float k = static_cast<float>(i + 1) / static_cast<float>(lit);
         dl.line(on(a0), on(a1), th, mix(r.quiet, r.tone, k));
     }
