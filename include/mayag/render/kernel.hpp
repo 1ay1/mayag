@@ -626,8 +626,11 @@ struct Env {
         const vec2 d = vec2{f.norm.x - f.axis.x, f.norm.y - f.axis.y};
         t = mg::clamp((mg::atan2(d.y, d.x) + k_pi) / k_two_pi, 0.0f, 1.0f);
     } else {
-        const vec2 ab = vec2{f.axis.z - f.axis.x, f.axis.w - f.axis.y};
-        const vec2 pa = vec2{f.norm.x - f.axis.x, f.norm.y - f.axis.y};
+        // a quad's corners fill its axis: its gradient's ends are in params
+        vec4 ax = f.axis;
+        if (f.kind == KIND_QUAD) ax = f.params;
+        const vec2 ab = vec2{ax.z - ax.x, ax.w - ax.y};
+        const vec2 pa = vec2{f.norm.x - ax.x, f.norm.y - ax.y};
         t = mg::clamp(mg::dot2(pa, ab) / mg::max(mg::dot2(ab, ab), 1e-6f), 0.0f, 1.0f);
     }
 

@@ -14,6 +14,7 @@
 #include <mayag/mayag.hpp>
 #include <mayag/backend/vulkan.hpp>
 #include <mayag/backend/tiled.hpp>
+#include <mayag/widget/quad.hpp>
 
 #include <cmath>
 #include <cstdio>
@@ -150,6 +151,17 @@ int main() {
         Diff d = compare(dev, n, W, H, colors::black);
         std::printf("  gradient: mean|d|=%.3f max=%d\n", d.mean, d.max);
         check(d.mean < 4.0, "gradient interpolation agrees within tolerance");
+    }
+    {   // a cursor's comet: a quad fading from its head to its tail (the ramp's ends ride in params)
+        const int W = 200, H = 80;
+        std::vector<Node> layers;
+        layers.push_back(quad_node(Vec2{10, 36}, Vec2{180, 10}, Vec2{190, 70}, Vec2{10, 44}, rgb<0x89B4FA>,
+                                   rgb<0x89B4FA>.fade(0.002f), Vec2{185, 40}, Vec2{10, 40}));
+        auto ui = z(h_list(std::move(layers))) | size(200, 80);
+        Node n = laid_out(ui, W, H);
+        Diff d = compare(dev, n, W, H, rgb<0x1E1E2E>);
+        std::printf("  comet quad: mean|d|=%.3f max=%d\n", d.mean, d.max);
+        check(d.mean < 1.0 && d.max <= 24, "a fading quad (the cursor's comet) agrees on GPU and CPU");
     }
 
     // ── determinism: two GPU renders of one scene are identical ──────────

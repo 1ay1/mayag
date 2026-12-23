@@ -437,6 +437,28 @@ class DrawList {
         push(i);
     }
 
+    /// The quad a-b-c-d filled with a linear ramp, `col` at `from` to `col2` at
+    /// `to` (same px space as the corners; Oklch, as every gradient). The ramp's
+    /// ends ride in params (the corners have the axis), as normalised coords.
+    void quad(Vec2 a, Vec2 b, Vec2 c, Vec2 d, Color<Srgb> col, Color<Srgb> col2, Vec2 from, Vec2 to) {
+        const Rect bounds = Rect::from_bounds(mayag::min(mayag::min(a, b), mayag::min(c, d)),
+                                              mayag::max(mayag::max(a, b), mayag::max(c, d)));
+        if (bounds.size.x <= 0.0f && bounds.size.y <= 0.0f) return;
+        const Vec2 o = bounds.center();
+        const float w = std::max(bounds.size.x, 1e-3f), h = std::max(bounds.size.y, 1e-3f);
+        Instance i{};
+        i.kind   = static_cast<std::uint32_t>(ShapeKind::quad);
+        i.rect   = {bounds.origin.x, bounds.origin.y, bounds.size.x, bounds.size.y};
+        i.axis   = {a.x - o.x, a.y - o.y, b.x - o.x, b.y - o.y};
+        i.radii  = {c.x - o.x, c.y - o.y, d.x - o.x, d.y - o.y};
+        i.color  = premultiplied(col);
+        i.color2 = premultiplied(col2);
+        i.params = {(from.x - bounds.origin.x) / w, (from.y - bounds.origin.y) / h,
+                    (to.x - bounds.origin.x) / w, (to.y - bounds.origin.y) / h};
+        i.flags  = instance_flags::gradient;
+        push(i);
+    }
+
     /// A line is a capsule: a rect rotated to the segment with fully rounded
     /// caps. Encoded as endpoints so the shader can do the exact SDF.
     void line(Vec2 a, Vec2 b, float thickness, Color<Srgb> c) {

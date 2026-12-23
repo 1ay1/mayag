@@ -423,8 +423,9 @@ fragment float4 mayag_fragment(Varyings v [[stage_in]],
             float2 d = v.norm - v.axis.xy;
             t = clamp((atan2(d.y, d.x) + 3.14159265) / 6.28318531, 0.0, 1.0);
         } else {
-            float2 ab = v.axis.zw - v.axis.xy;
-            t = clamp(dot(v.norm - v.axis.xy, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
+            float4 ax = v.kind == KIND_QUAD ? v.params : v.axis;   // a quad's corners fill its axis
+            float2 ab = ax.zw - ax.xy;
+            t = clamp(dot(v.norm - ax.xy, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
         }
         color = ((v.flags & FLAG_SRGB) != 0u)
               ? mix(v.color, v.color2, t)

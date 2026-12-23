@@ -1032,9 +1032,11 @@ class Software {
             const Vec2 d = n - c;
             t = num::saturate((num::atan2(d.y, d.x) + num::pi) / num::tau);
         } else {
-            // Linear: project onto the gradient axis.
-            const Vec2  a{inst.axis.x, inst.axis.y};
-            const Vec2  b{inst.axis.z, inst.axis.w};
+            // Linear: project onto the gradient axis (a quad's corners fill
+            // its axis: its gradient's ends are in params).
+            const Vec4& ax = kind == ShapeKind::quad ? inst.params : inst.axis;
+            const Vec2  a{ax.x, ax.y};
+            const Vec2  b{ax.z, ax.w};
             const Vec2  ab = b - a;
             const float len2 = dot(ab, ab);
             t = len2 <= 0.0f ? 0.0f : num::saturate(dot(n - a, ab) / len2);

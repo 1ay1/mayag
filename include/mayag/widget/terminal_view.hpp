@@ -615,9 +615,12 @@ template <ControlContext C>
 
     // ── cursor ──
     const bool moving = std::fabs(o.cursor_dx) > 0.02f || std::fabs(o.cursor_dy) > 0.02f;
-    if (o.focused && o.cursor_trail_a > 0.0f) {   // the trail: one shape from where it was to the cell
+    if (o.focused && o.cursor_trail_a > 0.0f) {   // the trail: a comet from where it was to the cell, fading to its tail
         const auto at = [&](int i) { return Vec2{ox + o.cursor_trail_x[i] * cw, oy + yoff + o.cursor_trail_y[i] * ch}; };
-        layers.push_back(quad_node(at(0), at(1), at(2), at(3), rgb_of(th.cursor, std::clamp(o.cursor_trail_a, 0.0f, 1.0f))));
+        const float a = std::clamp(o.cursor_trail_a, 0.0f, 1.0f);
+        // corners: tail +, head +, head -, tail -; their midpoints are the ends' centres
+        const Vec2 head = (at(1) + at(2)) * 0.5f, tail = (at(0) + at(3)) * 0.5f;
+        layers.push_back(quad_node(at(0), at(1), at(2), at(3), rgb_of(th.cursor, a), rgb_of(th.cursor, a * 0.002f), head, tail));
     }
     if (g.cursor_visible && g.cursor_row >= 0 && g.cursor_row < nrows && (o.cursor_on || !o.focused || moving)) {
         const float tx = col_x(g.cursor_col), ty = row_y(g.cursor_row);

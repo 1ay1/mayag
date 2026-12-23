@@ -1467,6 +1467,24 @@ void test_quad() {
         const auto px = fb.to_rgba8();
         check(at(px, 20, 20) == 255 && at(px, 60, 20) == 255, "quad: a folded corner order still draws both lobes");
     }
+    {   // a comet: one colour fading along the ramp, from opaque at one end to clear at the other
+        std::vector<std::uint8_t> soft;
+        for (const bool tiled : {false, true}) {
+            DrawList dl;
+            dl.quad(Vec2{5, 18}, Vec2{75, 5}, Vec2{75, 35}, Vec2{5, 22}, rgb<0xFFFFFF>, rgb<0xFFFFFF>.fade(0.002f), Vec2{75, 20}, Vec2{5, 20});
+            backend::Framebuffer fb{W, H};
+            fb.clear(rgb<0x000000>);
+            if (tiled) backend::Tiled::render(dl, fb, nullptr, &backend::shared_pool(), rgb<0x000000>);
+            else       backend::Software::render(dl, fb, nullptr);
+            const auto px = fb.to_rgba8();
+            if (tiled) { check(px == soft, "quad ramp: the tiled rasteriser draws it identically"); continue; }
+            soft = px;
+            check(at(px, 74, 20) > 245 && at(px, 40, 20) > 120 && at(px, 40, 20) < 230 && at(px, 6, 20) < 60,
+                  "quad ramp: opaque at its head, half-way along the body, nearly clear at its tail");
+            check(at(px, 40, 20) > at(px, 25, 20) && at(px, 60, 20) > at(px, 40, 20), "quad ramp: it falls off steadily toward the tail");
+            check(at(px, 40, 4) == 0 && at(px, 40, 36) == 0, "quad ramp: still only inside its four corners");
+        }
+    }
 }
 
 int main() {

@@ -5,8 +5,8 @@
 //              cursor is at its cell at once; only the trail travels: kitty)
 //   effects    ripple · sonicboom · wireframe · pixiedust · railgun · torpedo ·
 //              fireworks (on Enter) -- a tiny particle system
-//   trail      kitty's: one quad whose corners chase the cursor's corners,
-//              the leading ones fast, the trailing ones slow (Trail)
+//   trail      a comet from where the cursor was to its cell: the head on the
+//              cursor, the tail on a critically damped spring, fading (Trail)
 //
 // Pure model (State, Trail) + physics (emit / step / move_* / trail_*) +
 // drawing (draw: absolute nodes over a terminal_view in its own coordinates;
@@ -54,21 +54,30 @@ struct TrailBox {
     friend constexpr bool operator==(const TrailBox&, const TrailBox&) = default;
 };
 
-/// kitty's cursor trail (kitty/cursor_trail.c; Neovide's smear is the same
-/// idea). Four corners, top-left, top-right, bottom-right, bottom-left, each
-/// easing exponentially toward the same corner of the cursor's box. How fast
-/// depends on which way it points: the corners leading the move (pointing
-/// along it, away from the box's centre) decay in `fast` seconds, the ones
-/// behind in `slow`, the rest in between. So the shape stretches from where
-/// the cursor was to where it is and the tail snaps in after it -- one
-/// continuous, antialiased shape. kitty measures direction in NDC, which
-/// skews with the window's aspect; this takes the cell size so it is in px.
+/// The cursor's trail: a comet from where the cursor was to where it is.
+///
+/// kitty (cursor_trail.c) eases four corners on their own, the leading ones
+/// fast; mid-flight that quad folds into a kite that floats loose of the
+/// cursor and covers text in one flat colour. This is what Neovide's and
+/// smear-cursor's smears look like instead:
+///   * the head IS the cursor's box: attached every frame, never detached;
+///   * the tail chases it on a critically damped spring (exact, frame-rate
+///     independent): the streak holds for a moment, then pulls in fast and
+///     lands without overshoot; a move mid-flight carries its speed on, so a
+///     held `j` draws one steady streak, not a stutter of restarts;
+///   * the body is the hull of the head and a smaller tail box (the corners
+///     either side of the line of travel): a comet tapering with distance,
+///     always convex, never folded;
+///   * it fades from the cursor's colour at the head to nothing at the tail
+///     (terminal_view draws it with a gradient), so text shows through.
 struct Trail {
-    float x[4]{}, y[4]{};    ///< corners, cells
-    TrailBox to{};           ///< the box they are heading for
-    float opacity = 0.0f;    ///< fades with the cursor's visibility
-    bool  known = false;     ///< has a box (else the first aim lands)
-    bool  moving = false;    ///< not yet at its box: draw it, want frames
+    float x[4]{}, y[4]{};         ///< the body: tail +, head +, head -, tail - (cells)
+    TrailBox to{};                ///< the cursor's box: the head, where it is heading
+    float tx = 0.0f, ty = 0.0f;   ///< the tail's centre, cells
+    float vx = 0.0f, vy = 0.0f;   ///< ...its velocity, px/s
+    float opacity = 0.0f;         ///< fades with the cursor's visibility
+    bool  known = false;          ///< has a box (else the first aim lands)
+    bool  moving = false;         ///< not yet at its box: draw it, want frames
 };
 
 inline void trail_snap(Trail& s, TrailBox b) {
@@ -76,6 +85,9 @@ inline void trail_snap(Trail& s, TrailBox b) {
     s.x[1] = b.r; s.y[1] = b.t;
     s.x[2] = b.r; s.y[2] = b.b;
     s.x[3] = b.l; s.y[3] = b.b;
+    s.tx = (b.l + b.r) * 0.5f;
+    s.ty = (b.t + b.b) * 0.5f;
+    s.vx = s.vy = 0.0f;
     s.to = b;
     s.known = true;
     s.moving = false;
@@ -85,61 +97,68 @@ inline void trail_snap(Trail& s, TrailBox b) {
 /// cells on both axes snaps (typing, a TUI redrawing round its cursor):
 /// kitty's cursor_trail_start_threshold, default 2. `animate = false` snaps
 /// whatever the distance -- kitty's cases: output of a running command,
-/// the jump to the next prompt, a resize, a hidden cursor.
+/// the jump to the next prompt, a resize, a hidden cursor. Mid-flight every
+/// move is followed: the tail keeps chasing from where it is.
 inline void trail_aim(Trail& s, TrailBox to, bool animate, float threshold = 2.0f) {
     if (!s.known) { trail_snap(s, to); return; }
     if (to == s.to) return;
-    // kitty compares the resting top-right corner with the new one, in whole cells
-    const bool small = !s.moving && std::fabs(std::round(s.x[1] - to.r)) < threshold &&
-                       std::fabs(std::round(s.y[1] - to.t)) < threshold;
+    const bool small = !s.moving && std::fabs(std::round(s.to.r - to.r)) < threshold &&
+                       std::fabs(std::round(s.to.t - to.t)) < threshold;
     if (!animate || small) { trail_snap(s, to); return; }
     s.to = to;
     s.moving = true;
 }
 
-/// Every corner within half a pixel of its target: kitty's needs_render test.
-inline bool trail_settled(const Trail& s, float cw, float ch) {
-    const float tx[4] = {s.to.l, s.to.r, s.to.r, s.to.l}, ty[4] = {s.to.t, s.to.t, s.to.b, s.to.b};
-    for (int i = 0; i < 4; ++i)
-        if (std::fabs(tx[i] - s.x[i]) * cw >= 0.5f || std::fabs(ty[i] - s.y[i]) * ch >= 0.5f) return false;
-    return true;
+/// The tail within half a pixel of the head and all but still.
+inline bool trail_settled(const Trail& s, float cw, float ch, float hx = 0.0f, float hy = 0.0f) {
+    const float ex = (s.tx - (s.to.l + s.to.r) * 0.5f - hx) * cw, ey = (s.ty - (s.to.t + s.to.b) * 0.5f - hy) * ch;
+    return std::hypot(ex, ey) < 0.5f && std::hypot(s.vx, s.vy) < 30.0f;
 }
 
-/// One frame of kitty's corner decay. `fast`/`slow`: the seconds a leading /
-/// trailing corner takes to close all but 1/1024 of its distance (kitty's
-/// cursor_trail_decay, default 0.1 0.4). Frame-rate independent.
-inline void trail_step(Trail& s, float dt, float cw, float ch, float fast, float slow, bool visible = true) {
+/// How small the tail gets on a long jump (1: a stretched box, no taper).
+inline constexpr float kTrailTaper = 0.3f;
+
+/// One frame of the trail. `linger`: the seconds the tail takes to close
+/// all but 1/1024 of the way (the spring's rate is 9.23 / linger; it is
+/// mostly in by half that). `hx, hy`: the drawn cursor's offset from its
+/// cell, in cells, for a cursor that glides itself: the head stays on it.
+inline void trail_step(Trail& s, float dt, float cw, float ch, float linger, bool visible = true, float hx = 0.0f, float hy = 0.0f) {
     // kitty fades the trail with the cursor's visibility; at rest nothing
     // shows, so it lands at once (an idle window draws no frames to fade in)
     if (!s.moving) { s.opacity = visible ? 1.0f : 0.0f; return; }
-    const float fade = slow > 0.0f ? dt / slow : 1.0f;
+    const float fade = linger > 0.0f ? dt / linger : 1.0f;
     s.opacity = visible ? std::min(1.0f, s.opacity + fade) : std::max(0.0f, s.opacity - fade);
     if (!visible && s.opacity <= 0.0f) { trail_snap(s, s.to); return; }
-    if (slow <= 0.0f || fast <= 0.0f || cw <= 0.0f || ch <= 0.0f) { trail_snap(s, s.to); return; }
-    const float tx[4] = {s.to.l, s.to.r, s.to.r, s.to.l}, ty[4] = {s.to.t, s.to.t, s.to.b, s.to.b};
-    const float cx = (s.to.l + s.to.r) * 0.5f, cy = (s.to.t + s.to.b) * 0.5f;
-    const float half_diag = std::max(std::hypot((s.to.r - s.to.l) * cw, (s.to.b - s.to.t) * ch) * 0.5f, 1e-3f);
-    float dx[4], dy[4], dot[4];
-    float lo = 1e30f, hi = -1e30f;
-    for (int i = 0; i < 4; ++i) {
-        dx[i] = (tx[i] - s.x[i]) * cw;   // px, so the direction test is isotropic
-        dy[i] = (ty[i] - s.y[i]) * ch;
-        if (std::fabs(dx[i]) < 1e-4f && std::fabs(dy[i]) < 1e-4f) {
-            dx[i] = dy[i] = dot[i] = 0.0f;
-        } else {   // cosine between the way it must go and the way it points from the centre
-            dot[i] = (dx[i] * (tx[i] - cx) * cw + dy[i] * (ty[i] - cy) * ch) / half_diag / std::hypot(dx[i], dy[i]);
-        }
-        lo = std::min(lo, dot[i]);
-        hi = std::max(hi, dot[i]);
-    }
-    for (int i = 0; i < 4; ++i) {
-        if (dx[i] == 0.0f && dy[i] == 0.0f) continue;
-        const float decay = hi == lo ? slow : slow + (fast - slow) * (dot[i] - lo) / (hi - lo);
-        const float k = 1.0f - std::exp2(-10.0f * dt / decay);
-        s.x[i] += dx[i] / cw * k;
-        s.y[i] += dy[i] / ch * k;
-    }
-    if (trail_settled(s, cw, ch)) trail_snap(s, s.to);
+    if (linger <= 0.0f || cw <= 0.0f || ch <= 0.0f) { trail_snap(s, s.to); return; }
+    // the head: the cursor's box, in px
+    const float hcx = ((s.to.l + s.to.r) * 0.5f + hx) * cw, hcy = ((s.to.t + s.to.b) * 0.5f + hy) * ch;
+    const float hw = (s.to.r - s.to.l) * 0.5f * cw, hh = (s.to.b - s.to.t) * 0.5f * ch;
+    // the tail: a critically damped spring onto the head, stepped exactly
+    //   e(t) = (e0 + (v0 + w e0) t) exp(-w t),  v(t) = (v0 - w (v0 + w e0) t) exp(-w t)
+    const float w = 9.23f / linger;
+    float ex = s.tx * cw - hcx, ey = s.ty * ch - hcy;
+    const float decay = std::exp(-w * dt);
+    const float bx = s.vx + w * ex, by = s.vy + w * ey;
+    ex = (ex + bx * dt) * decay;
+    ey = (ey + by * dt) * decay;
+    s.vx = (s.vx - w * bx * dt) * decay;
+    s.vy = (s.vy - w * by * dt) * decay;
+    s.tx = (hcx + ex) / cw;
+    s.ty = (hcy + ey) / ch;
+    if (trail_settled(s, cw, ch, hx, hy)) { trail_snap(s, s.to); return; }
+    // the body: from the tail box's corners either side of the line of travel
+    // to the head box's. A side the line runs along takes the head's front
+    // corners and the tail's back ones, so the body spans the whole move.
+    const float dist = std::hypot(ex, ey);
+    const float dx = dist > 1e-4f ? -ex / dist : 1.0f, dy = dist > 1e-4f ? -ey / dist : 0.0f;   // tail -> head
+    const float nx = -dy, ny = dx;
+    const float u = std::clamp(dist / (3.0f * ch), 0.0f, 1.0f);
+    const float taper = 1.0f - (1.0f - kTrailTaper) * u * u * (3.0f - 2.0f * u);   // a comet on a long jump
+    const auto sgn = [](float n, float along) { return n > 1e-4f ? 1.0f : n < -1e-4f ? -1.0f : (along >= 0.0f ? 1.0f : -1.0f); };
+    const float tcx = s.tx * cw, tcy = s.ty * ch;
+    const float px[4] = {tcx + sgn(nx, -dx) * hw * taper, hcx + sgn(nx, dx) * hw, hcx + sgn(-nx, dx) * hw, tcx + sgn(-nx, -dx) * hw * taper};
+    const float py[4] = {tcy + sgn(ny, -dy) * hh * taper, hcy + sgn(ny, dy) * hh, hcy + sgn(-ny, dy) * hh, tcy + sgn(-ny, -dy) * hh * taper};
+    for (int i = 0; i < 4; ++i) { s.x[i] = px[i] / cw; s.y[i] = py[i] / ch; }
 }
 
 inline bool cursor_settled(const State& s, CursorAnim anim, float x, float y, float tx, float ty);
