@@ -124,7 +124,7 @@ template <ControlContext C>
     row.push_back(mono(hot ? "\u2191 prompt" : "", t.type_at(b.font_size, Tier::fine), tone).build());
     const float e = 1.0f - (1.0f - p.ease) * (1.0f - p.ease);
     return (v(h(std::move(row)) | gap(10.0f) | align(Align::center) | height(hh - 2.0f) | width(pct(100))
-                  | pad(0, b.padding + 10.0f, 0, b.padding + (p.marks ? 10.0f : 0.0f)),
+                  | pad(0, b.padding + 10.0f, 0, b.origin_x > 0.0f ? b.origin_x : b.padding + (p.marks ? 10.0f : 0.0f)),   // on the text's column
               // how far through its output you are: a hairline in its status colour
               h(box() | size(std::max(w * through, 2.0f), 2.0f) | bg(tone.fade(0.85f))) | width(pct(100)) | height(2.0f) | bg(faint))
             | size(w, hh) | clip | bg(hot ? mix(paper, ink, 0.085f) : mix(paper, ink, 0.05f))

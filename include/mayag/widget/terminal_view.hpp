@@ -190,6 +190,10 @@ struct TermViewOptions {
     /// one extra row above the viewport and a negative offset of up to a row,
     /// so the grid slides by sub-row amounts; the view clips the rest).
     float y_offset = 0.0f;
+    /// The first / last row alone drawn this many px lower (an app that runs a
+    /// program's bar on into the padding centres its text in the taller bar).
+    /// Where the rows ARE does not move: hit testing, the cursor, the overlays.
+    float first_row_dy = 0.0f, last_row_dy = 0.0f;
     /// Glow under the cursor (0..1), for a cursor that reads as a light source.
     float cursor_glow = 0.0f;
     /// What to draw: everything, or one half of the grid so a host can slot
@@ -342,7 +346,7 @@ template <ControlContext C>
         if (o.marks && row.mark != TermMark::none) {
             const std::uint32_t mc = row.mark == TermMark::error ? th.mark_error : row.mark == TermMark::ok ? th.mark_ok
                                    : row.mark == TermMark::running ? th.mark_running : th.mark_prompt;
-            rect(ox - margin, y + 2, 3, ch - 4, rgb_of(mc), 1.5f);   // the mark sits in the gutter just left of column 0
+            rect(ox - margin + 2, y + 2, 3, ch - 4, rgb_of(mc), 1.5f);   // in the gutter left of column 0, clear of the window's edge
         }
 
         // ── backgrounds: merged runs of equal colour, painted with the
@@ -606,7 +610,7 @@ template <ControlContext C>
         // grid (a pane edge being dragged) keeps every row's layout and paint
         return (z(h_list(std::move(layers))) | size(row_w, ch)).build();
       }));
-        all_layers.push_back((z(h_list(std::move(placed))) | size(row_w, ch) | absolute(0.0f, row_y(r))).build());
+        all_layers.push_back((z(h_list(std::move(placed))) | size(row_w, ch) | absolute(0.0f, row_y(r) + (r == 0 ? snap(o.first_row_dy) : 0.0f) + (r == nrows - 1 ? snap(o.last_row_dy) : 0.0f))).build());
     }
     layers = std::move(all_layers);
     if (o.layer == TermViewOptions::Layer::backgrounds)
