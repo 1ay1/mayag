@@ -55,6 +55,7 @@ struct SshHost {
         std::string   name;     ///< its title, else its program
         std::string   folder;   ///< where it is
         Where         where = Where::here;
+        std::string   by;       ///< elsewhere: that computer's name ("": not known)
     };
     std::vector<Tab> tabs;
     /// What the last probe found (the app probes; the widget draws): unknown,

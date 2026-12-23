@@ -1230,7 +1230,8 @@ template <ControlContext C, class On>
                 const auto col = here ? t.readable(t.success) : tb.where == W::open_there ? t.readable(t.info)
                                : tb.where == W::elsewhere ? t.readable(t.warning) : muted;
                 const std::string state = here ? "in this window" : tb.where == W::away ? "put away"
-                                        : tb.where == W::open_there ? "open in a window there" : "open on another computer";
+                                        : tb.where == W::open_there ? "open in a window there"
+                                        : tb.by.empty() ? "open on another computer" : "open on " + tb.by;
                 const std::string verb = here ? "go to" : tb.where == W::away ? "bring back" : "bring here";
                 rows.push_back((h(mono("\u25C6", t.type(Tier::fine), col),
                                   mono(tb.name.empty() ? std::string{"shell"} : tb.name, t.type(Tier::small), ink) | ellipsis | min_size(0, 0) | max_size(260.0f, 1e4f),

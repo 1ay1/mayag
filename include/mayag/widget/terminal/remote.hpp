@@ -110,6 +110,7 @@ struct TakenElsewhereProps {
     double      since = 0.0;   ///< seconds since it was taken (the card's entrance)
     bool        motion = true;
     bool        free = false;  ///< that computer let go since (it slept, closed the tab's window): any key carries on here
+    std::string where;         ///< where it is shown now, after "open ": "on laptop", "in a window there" ("": "on another computer")
 };
 
 /// A tab kept on another machine that a window on a third one took: this
@@ -129,9 +130,10 @@ template <ControlContext C>
                  | gap(6.0f) | align(Align::center) | pad(0, 9.0f) | height(std::round(fs * 1.9f))
                  | bg(hov ? mix(ink, paper, 0.1f) : ink) | border(1.0f, ink) | pointer_cursor | id_of(nid)).build();
     std::vector<Node> lines;
+    const std::string where = p.where.empty() ? std::string{"on another computer"} : p.where;
     lines.push_back((h(mono("\u25EB", t.type_at(b.font_size, Tier::fine), tone),
                        mono(p.free ? std::string{"the other computer let go of this tab"}
-                            : p.alias.empty() ? std::string{"this tab is open on another computer"} : p.alias + " \u00B7 open on another computer", fs, ink) | semibold)
+                            : p.alias.empty() ? "this tab is open " + where : p.alias + " \u00B7 open " + where, fs, ink) | semibold | ellipsis | min_size(0, 0))
                      | gap(8.0f) | align(Align::center)).build());
     lines.push_back((mono(p.free ? "any key carries on here, where it left off" : "this window stopped following it until you take it back",
                           t.type_at(b.font_size, Tier::fine), dim) | ellipsis).build());
