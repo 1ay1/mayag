@@ -279,20 +279,26 @@ class VulkanDevice {
 
     // ── the frame ────────────────────────────────────────────────────────
 
-    /// Render and present one frame to the swapchain. `prev`: the list the
-    /// last submit() was given, if the caller still has it -- then only the
-    /// instances that differ from it are written to the GPU's memory.
-    void submit(const DrawList& list, Color<Srgb> clear, const DrawList* prev = nullptr) {
-        if (!valid_ || offscreen_) return;
-        // the buffer holds `prev` only if that submit got as far as uploading it
-        if (!std::exchange(holds_last_submit_, false)) prev = nullptr;
+    /// Get an image to draw the next frame into. False: there is none now --
+    /// the frame is not drawn, needs_present() stays true, try again later.
+    ///
+    /// The images come back from the compositor, so this waits on ANOTHER
+    /// PROCESS, and never without a bound: one that froze or crashed while it
+    /// held them all gives none back, and a UI thread waiting for it for ever
+    /// takes no input and no SIGTERM -- it outlived its compositor as a
+    /// process only SIGKILL ended. The first refusal costs kImageWait; until
+    /// an image comes the later ones only look.
+    [[nodiscard]] bool begin() {
+        if (!valid_ || offscreen_) return false;
+        if (acquired_) return true;
+        const std::uint64_t patience = acquire_failed_ ? 1'000'000ull : kImageWait;
+        acquire_failed_ = true;   // until the end says otherwise
         if (rebuild_swapchain_) { rebuild_swapchain(); rebuild_swapchain_ = false; }
-        if (swapchain_ == nullptr) { acquire_failed_ = true; flush_frame_sync(); return; }
+        if (swapchain_ == nullptr) return false;
 
         using tclk = std::chrono::steady_clock;
-        static const bool gpu_trace = [] { const char* e = std::getenv("MAYAG_GPU_TRACE"); return e && *e && *e != '0'; }();
         const auto t0 = tclk::now();
-        api_->WaitForFences(device_, 1, &in_flight_, 1, ~0ull);
+        if (api_->WaitForFences(device_, 1, &in_flight_, 1, patience) != vk::VK_SUCCESS) return false;
         const auto t1 = tclk::now();
 
         // That wait is the completion clock. It returned, so the frame
@@ -306,12 +312,30 @@ class VulkanDevice {
         ++frames_completed_;
         reclaim_.collect(frames_completed_);
 
-        std::uint32_t image_index = 0;
-        VkResultCheck acq = api_->AcquireNextImageKHR(device_, swapchain_, ~0ull,
-                                                      image_available_, nullptr, &image_index);
-        if (acq == vk::VK_ERROR_OUT_OF_DATE_KHR) { rebuild_swapchain(); acquire_failed_ = true; flush_frame_sync(); return; }
-        if (acq != vk::VK_SUCCESS && acq != vk::VK_SUBOPTIMAL_KHR) { acquire_failed_ = true; flush_frame_sync(); return; }
+        const VkResultCheck acq = api_->AcquireNextImageKHR(device_, swapchain_, patience, image_available_, nullptr, &image_index_);
+        if (acq == vk::VK_ERROR_OUT_OF_DATE_KHR) { rebuild_swapchain(); return false; }
+        if (acq != vk::VK_SUCCESS && acq != vk::VK_SUBOPTIMAL_KHR) return false;   // VK_TIMEOUT, VK_NOT_READY among them
+        const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+        fence_ms_ = ms(t1 - t0);
+        acquire_ms_ = ms(tclk::now() - t1);
         acquire_failed_ = false;
+        acquired_ = true;
+        return true;
+    }
+
+    /// Render and present one frame to the swapchain. `prev`: the list the
+    /// last submit() was given, if the caller still has it -- then only the
+    /// instances that differ from it are written to the GPU's memory.
+    void submit(const DrawList& list, Color<Srgb> clear, const DrawList* prev = nullptr) {
+        if (!valid_ || offscreen_) return;
+        // the buffer holds `prev` only if that submit got as far as uploading it
+        if (!std::exchange(holds_last_submit_, false)) prev = nullptr;
+        if (!begin()) { flush_frame_sync(); return; }
+        acquired_ = false;
+        const std::uint32_t image_index = image_index_;
+
+        using tclk = std::chrono::steady_clock;
+        static const bool gpu_trace = [] { const char* e = std::getenv("MAYAG_GPU_TRACE"); return e && *e && *e != '0'; }();
         const auto t2 = tclk::now();
 
         api_->ResetFences(device_, 1, &in_flight_);
@@ -381,7 +405,7 @@ class VulkanDevice {
         if (gpu_trace) {
             const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
             ::mayag::diag::say("gpu: fence %.2f  acquire %.2f  record %.2f  submit+present %.2f ms  (%zu inst)\n",
-                         ms(t0, t1), ms(t1, t2), ms(t2, t3), ms(t3, tclk::now()), list.instances().size());
+                         fence_ms_, acquire_ms_, ms(t2, t3), ms(t3, tclk::now()), list.instances().size());
         }
         last_presented_ = image_index;
         ++frames_;
@@ -2887,6 +2911,10 @@ class VulkanDevice {
     const A* api_ = nullptr;
     bool content_changed_ = true;   ///< pixels changed since the last present (texture upload)
     bool acquire_failed_ = false;   ///< the last submit drew nothing
+    static constexpr std::uint64_t kImageWait = 100'000'000;   ///< ns: begin()'s patience, many refreshes past any image a live compositor owes
+    bool acquired_ = false;             ///< begin() has an image (image_index_) for the next submit
+    std::uint32_t image_index_ = 0;
+    double fence_ms_ = 0.0, acquire_ms_ = 0.0;   ///< what begin() waited (MAYAG_GPU_TRACE)
     bool prepared_ = false;
     A local_api_{};
     bool have_local_api_ = false;

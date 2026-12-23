@@ -775,7 +775,9 @@ class WaylandWindow {
         if (!open_ || display_ == nullptr) return {};
 
         while (L.display_prepare_read(display_) != 0) {
-            L.display_dispatch_pending(display_);
+            // a dead connection dispatches nothing more: the queue would
+            // never drain, and this loop never end
+            if (L.display_dispatch_pending(display_) < 0) { open_ = false; return std::move(pending_); }
         }
         L.display_flush(display_);
 
@@ -836,6 +838,7 @@ class WaylandWindow {
     /// storage with it instead of copying it.
     void present(const DrawList& dl, Color<Srgb> clear, DrawList* give = nullptr) {
         if (!open_ || surface_ == nullptr) return;
+        retry_at_ = {};
 
 #if MAYAG_GPU_VULKAN
         if (auto t = bringup_.poll()) {   // a GPU that missed frame one's budget
@@ -854,6 +857,14 @@ class WaylandWindow {
             // the picture). Texture and atlas uploads count as changes.
             if (last_had_frame_ && clear == last_clear_ && dl.same_as(last_list_) && !gpu_->needs_present()) {
                 ++frames_skipped_;
+                return;
+            }
+            // No image to draw into (the compositor holds them all: frozen,
+            // or gone). Nothing is sent; wants_redraw() asks for the frame
+            // again. last_list_ stays what the screen shows.
+            if (!gpu_->begin()) {
+                ++frames_dropped_;
+                retry_at_ = std::chrono::steady_clock::now() + kRetryFrame;
                 return;
             }
             request_feedback();   // before the commit vkQueuePresentKHR makes
@@ -885,7 +896,9 @@ class WaylandWindow {
             // being scanned out, which tears — but it is also a signal: a
             // caller that hits this constantly is presenting faster than the
             // display can consume, and should be pacing on frame callbacks.
+            // The picture is still owed: retry_due() asks for it again.
             ++frames_dropped_;
+            retry_at_ = std::chrono::steady_clock::now() + kRetryFrame;
             return;
         }
 
@@ -1369,6 +1382,9 @@ class WaylandWindow {
         return false;
 #endif
     }
+    /// A frame could not be sent (no buffer to draw into) and is still owed.
+    [[nodiscard]] bool retry_booked() const noexcept { return retry_at_ != std::chrono::steady_clock::time_point{}; }
+    [[nodiscard]] bool retry_due() const noexcept { return retry_booked() && std::chrono::steady_clock::now() >= retry_at_; }
     [[nodiscard]] bool gpu_ready_to_adopt() const {
 #if MAYAG_GPU_VULKAN
         return bringup_.ready();
@@ -3047,6 +3063,8 @@ class WaylandWindow {
     std::uint64_t frames_presented_ = 0;
     std::uint64_t frames_skipped_   = 0;   ///< identical frames not resubmitted
     std::uint64_t frames_dropped_   = 0;
+    static constexpr std::chrono::milliseconds kRetryFrame{30};
+    std::chrono::steady_clock::time_point retry_at_{};   ///< a frame found no image to draw into: when to ask again
     wldetail::KeyRepeat repeat_{};
 
     // Input methods (zwp_text_input_v3). The manager is global; the text
@@ -3233,9 +3251,10 @@ class WaylandWindow {
     }
     [[nodiscard]] bool gpu_active() const noexcept { return p_->gpu_active(); }
     /// The GPU finished coming up after the first CPU frames: redraw now so
-    /// the switch happens at once, not at the next input.
-    [[nodiscard]] bool wants_redraw() const noexcept { return p_ && p_->gpu_ready_to_adopt(); }
-    [[nodiscard]] bool redraw_pending() const noexcept { return p_ && p_->gpu_pending(); }
+    /// the switch happens at once, not at the next input. Or a frame could
+    /// not be sent, and it is time to try again.
+    [[nodiscard]] bool wants_redraw() const noexcept { return p_ && (p_->gpu_ready_to_adopt() || p_->retry_due()); }
+    [[nodiscard]] bool redraw_pending() const noexcept { return p_ && (p_->gpu_pending() || p_->retry_booked()); }
 
     [[nodiscard]] std::uint64_t frames_presented() const noexcept {
         return p_->frames_presented();
