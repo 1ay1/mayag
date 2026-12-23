@@ -109,6 +109,7 @@ struct TakenElsewhereProps {
     std::string alias;      ///< where the tab runs: "dev" ("": on this computer)
     double      since = 0.0;   ///< seconds since it was taken (the card's entrance)
     bool        motion = true;
+    bool        free = false;  ///< that computer let go since (it slept, closed the tab's window): any key carries on here
 };
 
 /// A tab kept on another machine that a window on a third one took: this
@@ -123,14 +124,17 @@ template <ControlContext C>
     const float fs = t.type_at(b.font_size, Tier::body);
     const std::string nid = std::string{id} + ".take";
     const bool hov = c.hovered(node_id(nid));
-    Node take = (h(mono("take back", t.type_at(b.font_size, Tier::small), paper) | semibold,
+    Node take = (h(mono(p.free ? "carry on" : "take back", t.type_at(b.font_size, Tier::small), paper) | semibold,
                    mono("\u23CE", t.type_at(b.font_size, Tier::fine), mix(paper, ink, 0.25f)))
                  | gap(6.0f) | align(Align::center) | pad(0, 9.0f) | height(std::round(fs * 1.9f))
                  | bg(hov ? mix(ink, paper, 0.1f) : ink) | border(1.0f, ink) | pointer_cursor | id_of(nid)).build();
     std::vector<Node> lines;
-    lines.push_back((h(mono("\u25EB", t.type_at(b.font_size, Tier::fine), tone), mono(p.alias.empty() ? std::string{"this tab is open on another computer"} : p.alias + " \u00B7 open on another computer", fs, ink) | semibold)
+    lines.push_back((h(mono("\u25EB", t.type_at(b.font_size, Tier::fine), tone),
+                       mono(p.free ? std::string{"the other computer let go of this tab"}
+                            : p.alias.empty() ? std::string{"this tab is open on another computer"} : p.alias + " \u00B7 open on another computer", fs, ink) | semibold)
                      | gap(8.0f) | align(Align::center)).build());
-    lines.push_back((mono("this window stopped following it until you take it back", t.type_at(b.font_size, Tier::fine), dim) | ellipsis).build());
+    lines.push_back((mono(p.free ? "any key carries on here, where it left off" : "this window stopped following it until you take it back",
+                          t.type_at(b.font_size, Tier::fine), dim) | ellipsis).build());
     lines.push_back((h(mono("\u25CF", t.type_at(b.font_size, Tier::fine), t.readable(t.success)),
                        mono("still running " + (p.alias.empty() ? std::string{"here"} : "on " + p.alias) + " \u00B7 nothing is lost", t.type_at(b.font_size, Tier::fine), mix(ink, paper, 0.2f)) | ellipsis)
                      | gap(6.0f) | align(Align::center)).build());

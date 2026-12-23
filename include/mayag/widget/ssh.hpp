@@ -42,6 +42,21 @@ struct SshHost {
     /// here), and whether the link to it is up now.
     int         kept = 0;
     bool        kept_down = false;
+    /// Those tabs, one by one, as far as the app knows them: where each is
+    /// shown now, so the page can take you to it or bring it here.
+    struct Tab {
+        enum class Where : std::uint8_t {
+            here,         ///< a tab of this window
+            away,         ///< put away from this window: still running there
+            open_there,   ///< in a window on that machine: it can be brought here
+            elsewhere,    ///< a window on a third computer follows it
+        };
+        std::uint64_t id = 0;
+        std::string   name;     ///< its title, else its program
+        std::string   folder;   ///< where it is
+        Where         where = Where::here;
+    };
+    std::vector<Tab> tabs;
     /// What the last probe found (the app probes; the widget draws): unknown,
     /// reachable with a round trip, or not with the reason.
     enum class Link : std::uint8_t { unknown, probing, up, down } link = Link::unknown;

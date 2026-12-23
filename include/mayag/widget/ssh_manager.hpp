@@ -59,6 +59,8 @@ struct SshManagerAction {
         files_open,                       ///< list `path` ("" = home) on `host`
         files_get, files_put, files_mkdir, files_terminal, files_copy_path,
         open_url,                         ///< a tunnel's local port in the browser (path = url)
+        tab_show,                         ///< `tab` of `host` (SshHost::tabs) is a tab here: go to it
+        tab_bring,                        ///< ...is shown elsewhere, or put away: bring it here (tab 0: every such one)
     };
     Kind        kind = Kind::connect;
     int         host = -1;        ///< index into the hosts given to the view (-1: a new host)
@@ -66,6 +68,7 @@ struct SshManagerAction {
     std::string old_alias;        ///< save: what it was called ("" = new); folders: the old name
     std::string path;             ///< files_*: the remote path; open_url: the url
     struct Folder { std::string name, user, jump, identity; int port = 0; } folder;   ///< save_folder
+    std::uint64_t tab = 0;        ///< tab_show / tab_bring: SshHost::Tab::id
 };
 
 /// The editor's fields, in tab order.
@@ -139,6 +142,8 @@ struct SshManagerProps {
     /// A tab's page rather than a card over the window: fills its box edge to
     /// edge -- no border, radius, shadow or close button (the tab closes it).
     bool                         windowed = false;
+    /// The app's key for "bring its tabs here", shown on that button ("": none).
+    std::string                  bring_key;
 };
 
 // ── pure helpers ───────────────────────────────────────────────────────────
@@ -1181,6 +1186,8 @@ template <ControlContext C, class On>
         // actions
         std::vector<Node> acts;
         acts.push_back(button("connect", "Connect", "\u23CE", true, false, [i = st.sel](SshManagerState& s) { s.out.push_back({A::Kind::connect, i, {}, {}}); }));
+        using W = SshHost::Tab::Where;
+        const auto bring = std::count_if(hst.tabs.begin(), hst.tabs.end(), [](const SshHost::Tab& x) { return x.where != W::here; });
         acts.push_back(button("here", "In this tab", "\u2325\u23CE", false, false, [i = st.sel](SshManagerState& s) { s.out.push_back({A::Kind::connect_here, i, {}, {}}); }));
         acts.push_back(button("split", "Beside", "\u21E7\u23CE", false, false, [i = st.sel](SshManagerState& s) { s.out.push_back({A::Kind::connect_split, i, {}, {}}); }));
         acts.push_back(button("edit", "Edit", "e", false, false, [hp, i = st.sel](SshManagerState& s) { o::begin_edit(s, *hp, i); }));
@@ -1192,6 +1199,69 @@ template <ControlContext C, class On>
         else if (hst.editable || !hst.tags.empty() || hst.pinned || !hst.forwards.empty() || !hst.command.empty() || hst.source == "history")
             acts.push_back(button("delete", hst.editable ? "Delete" : "Forget", "", false, true, [](SshManagerState& s) { s.confirm_delete = true; }));
         pane.push_back((h_list(std::move(acts), 8.0f) | wrap | align(Align::center) | width(pct(100)) | pad(4.0f, 0)).build());   // a narrow pane wraps its buttons to a second line
+        // its tabs: the work that runs there, wherever it is shown -- a click goes to one, or brings it here
+        if ((!hst.tabs.empty() || hst.kept > 0) && !(st.tab == 1 && p.files_tab)) {
+            {   // the heading, and beside it every tab not here in one go
+                const auto aid = node_id(base + ".bringall");
+                const bool hov = c.hovered(aid);
+                std::vector<Node> head;
+                head.push_back((text_owned("TABS RUNNING THERE") | font(t.type(Tier::fine)) | semibold | tracking(1.0f) | fg(muted)).build());
+                head.push_back(spacer().build());
+                if (bring > 1) {
+                    std::vector<Node> all;
+                    all.push_back((text_owned("bring all " + std::to_string(bring) + " here") | font(t.type(Tier::small)) | fg(hov ? ink : t.accent)).build());
+                    if (!p.bring_key.empty())
+                        all.push_back((h(mono(p.bring_key, t.type(Tier::fine), t.text_secondary)) | height(18.0f) | pad(0, 5.0f) | center | radius(4.0f)
+                                       | bg(mix(paper, ink, 0.06f)) | border(1.0f, line)).build());
+                    head.push_back((h_list(std::move(all), 8.0f) | align(Align::center) | pointer_cursor | id_of_raw(aid)
+                                    | role(a11y::Role::button) | label("bring all its tabs here")
+                                    | on_click([op, i = st.sel] {
+                                          return op([i](SshManagerState& s) { A a; a.kind = A::Kind::tab_bring; a.host = i; s.out.push_back(std::move(a)); });
+                                      })).build());
+                }
+                pane.push_back((h_list(std::move(head), 8.0f) | align(Align::center) | width(pct(100)) | pad(10.0f, 0, 2.0f, 0)).build());
+            }
+            std::vector<Node> rows;
+            const int more = hst.kept - static_cast<int>(hst.tabs.size());   // free there, shown nowhere: Connect has them back
+            for (std::size_t q = 0; q < hst.tabs.size(); ++q) {
+                const SshHost::Tab& tb = hst.tabs[q];
+                const auto rid = part_id(base + ".tabrow", q);
+                const bool hov = c.hovered(rid), here = tb.where == W::here;
+                const auto col = here ? t.readable(t.success) : tb.where == W::open_there ? t.readable(t.info)
+                               : tb.where == W::elsewhere ? t.readable(t.warning) : muted;
+                const std::string state = here ? "in this window" : tb.where == W::away ? "put away"
+                                        : tb.where == W::open_there ? "open in a window there" : "open on another computer";
+                const std::string verb = here ? "go to" : tb.where == W::away ? "bring back" : "bring here";
+                rows.push_back((h(mono("\u25C6", t.type(Tier::fine), col),
+                                  mono(tb.name.empty() ? std::string{"shell"} : tb.name, t.type(Tier::small), ink) | ellipsis | min_size(0, 0) | max_size(260.0f, 1e4f),
+                                  mono(tb.folder, t.type(Tier::fine), faint) | grow() | ellipsis | min_size(0, 0),
+                                  mono(state, t.type(Tier::fine), col),
+                                  h(mono(verb, t.type(Tier::fine), hov ? ink : t.accent)) | align(Align::center) | height(22.0f) | pad(0, 7.0f) | radius(5.0f)
+                                      | bg(hov ? t.accent.fade(0.2f) : t.accent.fade(0.1f)))
+                                | gap(10.0f) | align(Align::center) | height(36.0f) | width(pct(100)) | pointer_cursor | id_of_raw(rid)
+                                | role(a11y::Role::button) | label(verb + " " + tb.name)
+                                | inner_shadow(0.0f, q + 1 == hst.tabs.size() && more <= 0 ? line.fade(0.0f) : line.fade(0.7f), {0.0f, -1.0f})
+                                | on_click([op, i = st.sel, id = tb.id, here] {
+                                      return op([i, id, here](SshManagerState& s) {
+                                          A a; a.kind = here ? A::Kind::tab_show : A::Kind::tab_bring; a.host = i; a.tab = id;
+                                          s.out.push_back(std::move(a));
+                                      });
+                                  })).build());
+            }
+            if (more > 0) {
+                const auto mid = node_id(base + ".tabmore");
+                const bool hov = c.hovered(mid);
+                rows.push_back((h(mono("\u25C6", t.type(Tier::fine), muted),
+                                  mono(std::to_string(more) + " more", t.type(Tier::small), ink),
+                                  mono("in no window", t.type(Tier::fine), faint) | grow() | ellipsis | min_size(0, 0),
+                                  h(mono("connect", t.type(Tier::fine), hov ? ink : t.accent)) | align(Align::center) | height(22.0f) | pad(0, 7.0f) | radius(5.0f)
+                                      | bg(hov ? t.accent.fade(0.2f) : t.accent.fade(0.1f)))
+                                | gap(10.0f) | align(Align::center) | height(36.0f) | width(pct(100)) | pointer_cursor | id_of_raw(mid)
+                                | role(a11y::Role::button) | label("connect: its other tabs come back")
+                                | on_click([op, i = st.sel] { return op([i](SshManagerState& s) { s.out.push_back({A::Kind::connect, i, {}, {}}); }); })).build());
+            }
+            pane.push_back(card(std::move(rows)));
+        }
         // connection
         // ── tabs: what the host is / what is on it ────────────────────────
         if (p.files_tab) {
