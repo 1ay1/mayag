@@ -152,12 +152,15 @@ class Win32Gpu {
         else if (api_ == Api::vulkan) vk_->resize(logical, dpi);
 #endif
     }
-    void submit(const DrawList& dl, Color<Srgb> clear) {
-        if (api_ == Api::d3d11) d3d_->submit(dl, clear);
+    /// False: the frame will not show and is still owed (or the GPU is lost()).
+    [[nodiscard]] bool submit(const DrawList& dl, Color<Srgb> clear) {
+        if (api_ == Api::d3d11) return d3d_->submit(dl, clear);
 #if MAYAG_GPU_VULKAN
-        else if (api_ == Api::vulkan) vk_->submit(dl, clear);
+        if (api_ == Api::vulkan) return vk_->begin() && vk_->submit(dl, clear);
 #endif
+        return false;
     }
+    [[nodiscard]] bool lost() const noexcept { return MG_GPU_CALL(d3d_->lost(), vk_->lost(), false); }
     template <typename AtlasT>
     void sync_atlas(AtlasT& atlas) {
         if (api_ == Api::d3d11) d3d_->sync_atlas(atlas);

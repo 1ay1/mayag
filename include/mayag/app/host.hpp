@@ -660,7 +660,7 @@ class window_host {
 
     /// When a frame is next owed; now or earlier = owed now.
     [[nodiscard]] std::optional<time_point> frame_due(time_point now) const noexcept {
-        if (window_wants_redraw()) return now;
+        if (window_wants_redraw()) return booked_draw().value_or(now);   // booked: asking sooner only puts it off again
         if (paste_ready()) return now;   // the clipboard lane has the text: fold its paste
         if (font_ready()) return now;    // a font family is read: into the stack, then its answer
         if (external_loop_ && tick_pending_) return now;   // a display-link frame draws now
@@ -756,12 +756,12 @@ class window_host {
     // changed) and redraw_pending() (it will want one soon).
     [[nodiscard]] bool window_wants_redraw() const noexcept {
         if constexpr (platform::has<W, platform::cap::asks_for_redraw>)
-            return window_.wants_redraw();
+            return window_.wants_redraw() || std::ranges::any_of(children_, [](const auto& s) { return s->win.wants_redraw(); });
         else return false;
     }
     [[nodiscard]] bool window_redraw_pending() const noexcept {
         if constexpr (platform::has<W, platform::cap::owes_redraw>)
-            return window_.redraw_pending();
+            return window_.redraw_pending() || std::ranges::any_of(children_, [](const auto& s) { return s->win.redraw_pending(); });
         else return false;
     }
 

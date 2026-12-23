@@ -144,11 +144,8 @@ struct ShmBuffer {
     /// safe with more than one buffer in flight.
     Rect           pending_damage{};
 
-    void unmap() noexcept {
-        if (pixels != nullptr) {
-            ::munmap(pixels, bytes);
-            pixels = nullptr;
-        }
+    void drop() noexcept {
+        pixels = nullptr;   // the pool's mapping: drop_shm() unmaps it whole
         if (buffer != nullptr) {
             wl::request_destroy(buffer, wl::buffer_destroy);
             buffer = nullptr;
@@ -772,6 +769,7 @@ class WaylandWindow {
     [[nodiscard]] std::vector<Event> dispatch() {
         const wl::Lib& L = wl::lib();
         pending_.clear();
+        stranded_ = false;
         if (!open_ || display_ == nullptr) return {};
 
         while (L.display_prepare_read(display_) != 0) {
@@ -838,6 +836,16 @@ class WaylandWindow {
     /// storage with it instead of copying it.
     void present(const DrawList& dl, Color<Srgb> clear, DrawList* give = nullptr) {
         if (!open_ || surface_ == nullptr) return;
+        draw(dl, clear, give);
+        // Waiting for an image, the driver reads the display's socket: our
+        // events it met are queued here now, and the fd stays silent about
+        // them. seconds_until_repeat() has them read at once.
+        const wl::Lib& L = wl::lib();
+        if (L.display_prepare_read(display_) != 0) stranded_ = true;
+        else L.display_cancel_read(display_);
+    }
+
+    void draw(const DrawList& dl, Color<Srgb> clear, DrawList* give) {
         retry_at_ = {};
 
 #if MAYAG_GPU_VULKAN
@@ -852,6 +860,7 @@ class WaylandWindow {
         // case gpu_->valid() is false and control falls through to shm.
         if (gpu_active_) {
             if (atlas_ != nullptr) sync_atlas_to_gpu();
+            if (gpu_->lost()) { lose_gpu(); return draw(dl, clear, give); }
             // Same pixels as what's on screen: don't wake the GPU and the
             // compositor for it (a hover or model change that didn't change
             // the picture). Texture and atlas uploads count as changes.
@@ -863,12 +872,18 @@ class WaylandWindow {
             // or gone). Nothing is sent; wants_redraw() asks for the frame
             // again. last_list_ stays what the screen shows.
             if (!gpu_->begin()) {
+                if (gpu_->lost()) { lose_gpu(); return draw(dl, clear, give); }
                 ++frames_dropped_;
                 retry_at_ = std::chrono::steady_clock::now() + kRetryFrame;
                 return;
             }
             request_feedback();   // before the commit vkQueuePresentKHR makes
-            gpu_->submit(dl, clear, last_had_frame_ ? &last_list_ : nullptr);
+            if (!gpu_->submit(dl, clear, last_had_frame_ ? &last_list_ : nullptr)) {
+                if (gpu_->lost()) { lose_gpu(); return draw(dl, clear, give); }
+                ++frames_dropped_;
+                retry_at_ = std::chrono::steady_clock::now() + kRetryFrame;
+                return;
+            }
             if (give != nullptr) last_list_.swap_commands(*give);
             else last_list_.assign_from(dl);
             last_clear_ = clear; last_had_frame_ = true;
@@ -1199,7 +1214,7 @@ class WaylandWindow {
             // presented rather than what was.
             const int w = static_cast<int>(logical_.x * scale_ + 0.5f);
             const int h = static_cast<int>(logical_.y * scale_ + 0.5f);
-            if (readback_gpu_.valid() || readback_gpu_.init_offscreen()) {
+            if (!readback_gpu_.lost() && (readback_gpu_.valid() || readback_gpu_.init_offscreen())) {
                 if (atlas_sync_) atlas_sync_(readback_gpu_);
                 if (readback_gpu_.render_offscreen(last_list_, w, h, last_clear_, out)) {
                     return out;
@@ -1319,14 +1334,34 @@ class WaylandWindow {
         images::replay(images_, *gpu_);   // every image uploaded while on shm
         // The shm buffers are done with; give them back.
         if (shm_made_) {
-            for (auto& b : buffers_) b.unmap();
-            if (pool_ != nullptr) { wl::request_destroy(pool_, wl::shm_pool_destroy); pool_ = nullptr; }
-            if (pool_fd_ >= 0) { ::close(pool_fd_); pool_fd_ = -1; }
+            drop_shm();
             fb_ = backend::Framebuffer{1, 1};
             shm_made_ = false;
         }
     }
+
+    /// The device is lost: this frame goes out on the CPU, and a new device
+    /// is brought up meanwhile (present() adopts it). One lost again within
+    /// seconds of the last is not coming back: the window stays on the CPU.
+    void lose_gpu() {
+        gpu_->destroy();
+        gpu_ = std::make_unique<backend::VulkanDevice>();
+        gpu_active_ = false;
+        last_had_frame_ = false;
+        const auto now = std::chrono::steady_clock::now();
+        const bool again = lost_at_ != std::chrono::steady_clock::time_point{} && now - lost_at_ < kLostForGood;
+        lost_at_ = now;
+        if (!again) bringup_.start(std::make_unique<backend::VulkanDevice>());
+    }
 #endif
+
+    /// The CPU path's buffers, and the one mapping they share.
+    void drop_shm() noexcept {
+        for (auto& b : buffers_) b.drop();
+        if (pool_ != nullptr) { wl::request_destroy(pool_, wl::shm_pool_destroy); pool_ = nullptr; }
+        if (pool_base_ != nullptr) { ::munmap(pool_base_, pool_bytes_); pool_base_ = nullptr; pool_bytes_ = 0; }
+        if (pool_fd_ >= 0) { ::close(pool_fd_); pool_fd_ = -1; }
+    }
 
     /// Whether this window's renderer can blend subpixel text: the software
     /// path always, the GPU path when it has dual-source blending.
@@ -1455,12 +1490,7 @@ class WaylandWindow {
 
         fb_ = backend::Framebuffer{pixel_w_, pixel_h_};
 
-        for (auto& b : buffers_) b.unmap();
-        if (pool_ != nullptr) {
-            wl::request_destroy(pool_, wl::shm_pool_destroy);
-            pool_ = nullptr;
-        }
-        if (pool_fd_ >= 0) { ::close(pool_fd_); pool_fd_ = -1; }
+        drop_shm();
 
         const std::size_t stride = static_cast<std::size_t>(pixel_w_) * 4u;
         const std::size_t one    = stride * static_cast<std::size_t>(pixel_h_);
@@ -2900,10 +2930,7 @@ class WaylandWindow {
         readback_gpu_.destroy();
 #endif
 
-        for (auto& b : buffers_) b.unmap();
-        if (pool_ != nullptr)         wl::request_destroy(pool_, wl::shm_pool_destroy);
-        if (pool_base_ != nullptr)    ::munmap(pool_base_, pool_bytes_);
-        if (pool_fd_ >= 0)            ::close(pool_fd_);
+        drop_shm();
 
         if (compose_state_ != nullptr && xkb_.compose_state_unref != nullptr)
             xkb_.compose_state_unref(compose_state_);
@@ -3066,6 +3093,9 @@ class WaylandWindow {
     std::uint64_t frames_skipped_   = 0;   ///< identical frames not resubmitted
     std::uint64_t frames_dropped_   = 0;
     static constexpr std::chrono::milliseconds kRetryFrame{30};
+    static constexpr std::chrono::seconds kLostForGood{10};
+    bool stranded_ = false;   ///< present() left events in the queue: dispatch() is owed
+    std::chrono::steady_clock::time_point lost_at_{};    ///< the GPU device was last lost
     std::chrono::steady_clock::time_point retry_at_{};   ///< a frame found no image to draw into: when to ask again
     wldetail::KeyRepeat repeat_{};
 
@@ -3207,6 +3237,7 @@ class WaylandWindow {
     /// Seconds until the held key's next client-side repeat, or a negative
     /// value when no key is held. The host wakes then and pumps dispatch().
     [[nodiscard]] double seconds_until_repeat() const noexcept {
+        if (p_ && p_->stranded_) return 0.0;   // events the loop's wait cannot see (present())
         if (!p_ || !p_->repeat_.active() || p_->ti_enabled_) return -1.0;
         return std::max(0.0, p_->repeat_.next - wldetail::monotonic_now());
     }

@@ -422,7 +422,8 @@ class Win32Window {
 
     void present(const DrawList& dl, Color<Srgb> clear) {
         if (!state_ || state_->hwnd == nullptr || state_->minimized) return;
-        adopt_gpu();
+        state_->retry_at = {};
+        adopt_gpu(/*wait=*/!state_->shown);
         if (state_->monitor_changed && !state_->in_modal) {
             state_->monitor_changed = false;
             const HMONITOR m = ::MonitorFromWindow(state_->hwnd, MONITOR_DEFAULTTONEAREST);
@@ -450,7 +451,11 @@ class Win32Window {
                 state_->photon.settle();   // a move that changed nothing waits for no photon
                 return;
             }
-            state_->gpu->submit(dl, clear);
+            if (!state_->gpu->submit(dl, clear)) {
+                if (state_->gpu->lost()) { lose_gpu(); return present(dl, clear); }
+                state_->retry_at = std::chrono::steady_clock::now() + kRetryFrame;   // still owed: wants_redraw()
+                return;
+            }
             {
                 const PhotonMeter::Frame f = state_->photon.take(qpc_seconds());
                 if (f.input_at >= 0.0) {
@@ -478,6 +483,29 @@ class Win32Window {
     }
 
   private:
+    [[nodiscard]] bool retry_booked() const noexcept { return state_->retry_at != std::chrono::steady_clock::time_point{}; }
+
+    /// The device is lost (a GPU reset, a driver update). A new one is made at
+    /// once, waited for as frame one's was, or the CPU draws. One lost again
+    /// within seconds of the last is not coming back: the CPU draws from then on.
+    void lose_gpu() {
+        State* st = state_.get();
+        st->gpu->destroy();
+        st->gpu.reset();
+        st->gpu_active = false;
+        st->had_frame = false;
+        st->photon_sent.clear();
+        const auto now = std::chrono::steady_clock::now();
+        const bool again = st->lost_at != std::chrono::steady_clock::time_point{} && now - st->lost_at < kLostForGood;
+        st->lost_at = now;
+        if (again) { st->gpu_failed = true; return; }
+        st->bringup.start(std::make_unique<backend::Win32Gpu>());
+        adopt_gpu(/*wait=*/true);
+    }
+
+    static constexpr std::chrono::milliseconds kRetryFrame{30};
+    static constexpr std::chrono::seconds kLostForGood{10};
+
     /// The GPU was expected (so the window was made without a GDI redirection
     /// surface) and failed. GDI cannot present to such a window and the flag
     /// cannot be changed after creation, so a fresh HWND replaces it -- same
@@ -787,6 +815,16 @@ class Win32Window {
         return state_ ? state_->frames_skipped : 0;
     }
 
+    /// The GPU that missed the first frame is ready, or a frame that could
+    /// not be sent is due again.
+    [[nodiscard]] bool wants_redraw() const noexcept {
+        if (!state_ || state_->minimized) return false;
+        return state_->bringup.ready() || (retry_booked() && std::chrono::steady_clock::now() >= state_->retry_at);
+    }
+    [[nodiscard]] bool redraw_pending() const noexcept {
+        return state_ && !state_->minimized && (state_->bringup.pending() || retry_booked());
+    }
+
     /// Would a frame presented now wait behind one still queued (and so
     /// show a refresh late)? Never true inside the OS's modal size loop,
     /// where every step must draw.
@@ -877,7 +915,9 @@ class Win32Window {
         /// (see start_gpu); adopt_gpu() takes the result between frames.
         Win32BringUp bringup;   ///< platform/gpu_bringup.hpp (the prestart's, when adopted)
         struct Settings { bool low_latency, transparent; };
-        std::optional<Settings> gpu_settings;   ///< set when the device was prestarted
+        std::optional<Settings> gpu_settings;   ///< what the window asked of its device
+        std::chrono::steady_clock::time_point retry_at{};   ///< a frame could not be sent: when to ask again
+        std::chrono::steady_clock::time_point lost_at{};    ///< the GPU device was last lost
 
         // ── the OS modal loop (drag-resize, window move) ─────────────
         std::function<void()> live_draw;   ///< the host's "draw now"
@@ -965,11 +1005,11 @@ class Win32Window {
     void start_gpu([[maybe_unused]] const WindowConfig& cfg) {
         if (backend::gpu_policy::software_only()) return;
         State* st = state_.get();
+        st->gpu_settings = State::Settings{!cfg.vsync, cfg.transparent};
         // Already preparing since the process started (gpu_prestart): adopt
         // that job instead of beginning again.
         if (auto& pre = prestart(); pre.pending()) {
             st->bringup = std::move(pre);
-            st->gpu_settings = State::Settings{!cfg.vsync, cfg.transparent};
             return;
         }
         auto d = std::make_unique<backend::Win32Gpu>();
@@ -1018,17 +1058,17 @@ class Win32Window {
     /// later presents only poll. Failure is not an error: no device, a
     /// software adapter under RDP, or MAYAG_BACKEND=software all draw on the
     /// CPU path.
-    void adopt_gpu() {
+    void adopt_gpu(bool wait) {
         State* st = state_.get();
         if (!st->bringup.pending()) return;
         if (!st->shown) startup::mark(st->bringup.ready() ? "first present: gpu already prepared" : "first present: waiting for gpu");
         // The first present waits (woken the instant the device is ready:
         // Sleep(1) polling rounds every sleep up to the 15.6 ms timer tick);
         // later presents only poll.
-        auto taken = st->shown ? st->bringup.poll() : st->bringup.first_frame(std::chrono::milliseconds{gpu_wait_budget_ms()});
+        auto taken = wait ? st->bringup.first_frame(std::chrono::milliseconds{gpu_wait_budget_ms()}) : st->bringup.poll();
         if (!taken) return;
         auto d = std::move(*taken);
-        if (d && st->gpu_settings) {   // a prestarted device learns the window's wishes now
+        if (d && st->gpu_settings) {   // a device prepared without them learns the window's wishes now
             d->set_low_latency(st->gpu_settings->low_latency);
             d->set_transparent(st->gpu_settings->transparent);
         }
@@ -1916,7 +1956,8 @@ class Win32Window {
 // fails the build, naming the capability.
 static_assert(check_capabilities<Win32Window, caps<cap::event_fd, cap::draws_live, cap::counts_skipped_frames,
                                                           cap::reports_queue_full, cap::latches_late, cap::counts_latch_misses,
-                                                          cap::reports_display_timing, cap::fullscreens, cap::manages_itself,
+                                                          cap::reports_display_timing, cap::asks_for_redraw, cap::owes_redraw,
+                                                          cap::fullscreens, cap::manages_itself,
                                                           cap::uploads_images, cap::takes_text_input, cap::prestarts_gpu,
                                                           cap::reads_clipboard_anywhere, cap::measures_photons>>());
 

@@ -180,9 +180,13 @@ inline void hint_bar(const C& c, std::string_view id, const HintBarProps& p) {
                       .offset = 0.0f, .layer = 5, .at = Vec2{16.0f, p.y}, .passthrough = true});
 }
 
-/// A visual bell's shake: a damped wobble over 0.4 s (`t` seconds since the bell).
+/// How long bell_shake moves: past it the wobble is under half a pixel, and
+/// its frames would draw what is already there.
+inline constexpr float kBellShake = 0.3f;
+
+/// A visual bell's shake: a damped wobble (`t` seconds since the bell).
 [[nodiscard]] inline Node bell_shake(Node n, float t) {
-    if (t < 0.0f || t >= 0.4f) return n;
+    if (t < 0.0f || t >= kBellShake) return n;
     const float k = (1.0f - t / 0.4f) * (1.0f - t / 0.4f);
     return (node(std::move(n)) | translate(7.0f * k * std::sin(t * 62.0f), 2.0f * k * std::sin(t * 47.0f))).build();
 }

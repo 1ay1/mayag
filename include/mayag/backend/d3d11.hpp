@@ -224,6 +224,9 @@ class D3D11Device {
     }
 
     [[nodiscard]] bool valid() const noexcept { return valid_; }
+    /// Brought up, then given up by the driver (a GPU reset, a driver
+    /// update): nothing drawn on it shows; the window makes a new one.
+    [[nodiscard]] bool lost() const noexcept { return dev_ != nullptr && !valid_; }
     [[nodiscard]] const char* device_name() const noexcept { return device_name_; }
     [[nodiscard]] bool needs_present() const noexcept { return content_changed_; }
 
@@ -251,8 +254,11 @@ class D3D11Device {
             release(atlas_srv_); release(atlas_tex_);
             release(color_srv_); release(color_tex_);
             atlas_w_ = a.width; atlas_h_ = a.height;
-            (void)make_texture(atlas_w_, atlas_h_, DXGI_FORMAT_R8_UNORM, nullptr, 0, atlas_tex_, atlas_srv_);
-            (void)make_texture(atlas_w_, atlas_h_, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, 0, color_tex_, color_srv_);
+            if (!make_texture(atlas_w_, atlas_h_, DXGI_FORMAT_R8_UNORM, nullptr, 0, atlas_tex_, atlas_srv_) ||
+                !make_texture(atlas_w_, atlas_h_, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, 0, color_tex_, color_srv_)) {
+                valid_ = false;   // a removed device makes nothing
+                return;
+            }
             ctx_->UpdateSubresource(atlas_tex_, 0, nullptr, a.coverage, static_cast<UINT>(a.width), 0);
             a.ack_coverage();
             if (a.has_color && a.color) { ctx_->UpdateSubresource(color_tex_, 0, nullptr, a.color, static_cast<UINT>(a.width) * 4, 0); a.ack_color(); }
@@ -296,11 +302,13 @@ class D3D11Device {
         }
     }
 
-    /// Render and present one frame.
-    void submit(const DrawList& list, Color<Srgb> clear) {
-        if (!valid_) return;
+    /// Render and present one frame. False: it will not show, and the
+    /// device is lost().
+    bool submit(const DrawList& list, Color<Srgb> clear) {
+        if (!valid_) return false;
         if (resize_pending_) { resize_pending_ = false; resize_swapchain(); }
-        if (rtv_srgb_ == nullptr) return;
+        if (rtv_srgb_ == nullptr) valid_ = false;
+        if (!valid_) return false;
         // Wait for the swapchain to want a frame (latency 1). The host asks
         // queue_full() first and holds a late draw rather than come here
         // with the queue full (see there); a probe that found it free left a
@@ -318,7 +326,7 @@ class D3D11Device {
         }
         just_resized_ = false;
 
-        upload_instances(list);
+        if (!upload_instances(list)) { valid_ = false; return false; }
         const UINT vw = sc_w_, vh = sc_h_;
         const float vp[4] = {static_cast<float>(vw), static_cast<float>(vh), 0.0f, 0.0f};
         ctx_->UpdateSubresource(viewport_cb_, 0, nullptr, vp, 0, 0);
@@ -408,11 +416,12 @@ class D3D11Device {
                 pstats_.present_ms.push_back(static_cast<double>(p1.QuadPart - p0.QuadPart) * 1000.0 / static_cast<double>(f.QuadPart));
             }
         }
-        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) valid_ = false;
+        if (FAILED(hr)) { valid_ = false; return false; }   // removed, reset, hung (occluded is a success)
         content_changed_ = false;
         ++frames_;
         learn_latch(submit_q, queue_was_empty);
         if (pstats_.on) track_present(submit_q);
+        return true;
     }
 
     /// How long before a vblank a frame must be presented to make it: DWM's
@@ -995,7 +1004,7 @@ class D3D11Device {
         return SUCCEEDED(dev_->CreateShaderResourceView(tex, nullptr, &srv));
     }
 
-    void upload_instances(const DrawList& list) {
+    [[nodiscard]] bool upload_instances(const DrawList& list) {
         const auto& insts = list.instances();
         const UINT bytes = static_cast<UINT>(std::max<std::size_t>(insts.size(), 1) * sizeof(Instance));
         if (bytes > instance_capacity_) {
@@ -1004,14 +1013,14 @@ class D3D11Device {
             D3D11_BUFFER_DESC bd{};
             bd.ByteWidth = instance_capacity_; bd.Usage = D3D11_USAGE_DYNAMIC;
             bd.BindFlags = D3D11_BIND_VERTEX_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-            if (FAILED(dev_->CreateBuffer(&bd, nullptr, &instance_buf_))) { instance_capacity_ = 0; return; }
+            if (FAILED(dev_->CreateBuffer(&bd, nullptr, &instance_buf_))) { instance_capacity_ = 0; return false; }
         }
-        if (insts.empty()) return;
+        if (insts.empty()) return true;
         D3D11_MAPPED_SUBRESOURCE m{};
-        if (SUCCEEDED(ctx_->Map(instance_buf_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-            std::memcpy(m.pData, insts.data(), insts.size() * sizeof(Instance));
-            ctx_->Unmap(instance_buf_, 0);
-        }
+        if (FAILED(ctx_->Map(instance_buf_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return false;
+        std::memcpy(m.pData, insts.data(), insts.size() * sizeof(Instance));
+        ctx_->Unmap(instance_buf_, 0);
+        return true;
     }
 
     [[nodiscard]] ID3D11ShaderResourceView* srv_for(std::uint32_t id) const {

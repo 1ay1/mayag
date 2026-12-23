@@ -173,13 +173,17 @@ class VulkanDevice {
         // the pipeline creates it — not inside create_swapchain(), which runs
         // first to discover the surface format the pipeline needs.
         make_framebuffers();
-        valid_ = true;
-        return true;
+        valid_ = !lost_;
+        return valid_;
     }
 
   public:
 
     [[nodiscard]] bool valid() const noexcept { return valid_; }
+    /// The driver gave the device or the surface up (a GPU reset, a driver
+    /// update, out of memory). Nothing drawn on it will ever show: the window
+    /// destroys it, draws on the CPU and brings a new one up.
+    [[nodiscard]] bool lost() const noexcept { return lost_; }
 
     void resize(Vec2 logical, float dpi) {
         if (!valid_ || offscreen_) return;
@@ -211,7 +215,7 @@ class VulkanDevice {
         if (w != atlas_w_ || h != atlas_h_) {
             // The atlas grew. The frame in flight still samples the old
             // image: let it finish before destroying it.
-            if (atlas_image_) api_->WaitForFences(device_, 1, &in_flight_, 1, ~0ull);
+            if (atlas_image_ && !works(api_->WaitForFences(device_, 1, &in_flight_, 1, ~0ull))) return;
             recreate_atlas_image(w, h);
             full = true;
         }
@@ -221,6 +225,7 @@ class VulkanDevice {
             ensure_staging(bytes);
             std::memcpy(staging_ptr_, atlas.coverage, bytes);
             upload_plane(atlas_image_, w, h, /*channels=*/1);
+            if (lost_) return;   // still dirty: the next device needs it
             atlas.ack_coverage();
             content_changed_ = true;
             static const bool trace = [] { const char* e = std::getenv("MAYAG_GPU_TRACE"); return e && *e && *e != '0'; }();
@@ -234,7 +239,7 @@ class VulkanDevice {
         if (atlas.has_color && atlas.color != nullptr) {
             bool color_full = false;
             if (w != color_w_ || h != color_h_) {
-                if (color_image_) api_->WaitForFences(device_, 1, &in_flight_, 1, ~0ull);
+                if (color_image_ && !works(api_->WaitForFences(device_, 1, &in_flight_, 1, ~0ull))) return;
                 recreate_color_image(w, h);
                 color_full = true;
             }
@@ -243,6 +248,7 @@ class VulkanDevice {
                 ensure_staging(bytes);
                 std::memcpy(staging_ptr_, atlas.color, bytes);
                 upload_plane(color_image_, w, h, /*channels=*/4);
+                if (lost_) return;
                 atlas.ack_color();
                 content_changed_ = true;
             }
@@ -294,12 +300,15 @@ class VulkanDevice {
         if (acquired_) return true;
         const std::uint64_t patience = acquire_failed_ && wait == kImageWait ? 1'000'000ull : wait;
         acquire_failed_ = true;   // until the end says otherwise
-        if (rebuild_swapchain_) { rebuild_swapchain(); rebuild_swapchain_ = false; }
+        if (rebuild_swapchain_ && !rebuild_swapchain()) return false;
         if (swapchain_ == nullptr) return false;
 
         using tclk = std::chrono::steady_clock;
         const auto t0 = tclk::now();
-        if (api_->WaitForFences(device_, 1, &in_flight_, 1, patience) != vk::VK_SUCCESS) return false;
+        if (const VkResultCheck f = api_->WaitForFences(device_, 1, &in_flight_, 1, patience); f != vk::VK_SUCCESS) {
+            (void)works(f);
+            return false;
+        }
         const auto t1 = tclk::now();
 
         // That wait is the completion clock. It returned, so the frame
@@ -313,9 +322,17 @@ class VulkanDevice {
         ++frames_completed_;
         reclaim_.collect(frames_completed_);
 
-        const VkResultCheck acq = api_->AcquireNextImageKHR(device_, swapchain_, patience, image_available_, nullptr, &image_index_);
-        if (acq == vk::VK_ERROR_OUT_OF_DATE_KHR) { rebuild_swapchain(); return false; }
-        if (acq != vk::VK_SUCCESS && acq != vk::VK_SUBOPTIMAL_KHR) return false;   // VK_TIMEOUT, VK_NOT_READY among them
+        const auto acquire = [&] { return api_->AcquireNextImageKHR(device_, swapchain_, patience, image_available_, nullptr, &image_index_); };
+        VkResultCheck acq = acquire();
+        if (acq == vk::VK_ERROR_OUT_OF_DATE_KHR) {   // the new swapchain's image is as good, and now
+            if (!rebuild_swapchain()) return false;
+            acq = acquire();
+            if (acq == vk::VK_ERROR_OUT_OF_DATE_KHR) { rebuild_swapchain_ = true; return false; }
+        }
+        if (acq != vk::VK_SUCCESS && acq != vk::VK_SUBOPTIMAL_KHR) {   // VK_TIMEOUT, VK_NOT_READY among them
+            (void)works(acq);
+            return false;
+        }
         const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
         fence_ms_ = ms(t1 - t0);
         acquire_ms_ = ms(tclk::now() - t1);
@@ -327,11 +344,13 @@ class VulkanDevice {
     /// Render and present one frame to the swapchain. `prev`: the list the
     /// last submit() was given, if the caller still has it -- then only the
     /// instances that differ from it are written to the GPU's memory.
-    void submit(const DrawList& list, Color<Srgb> clear, const DrawList* prev = nullptr) {
-        if (!valid_ || offscreen_) return;
+    /// False: the frame will not show (no image, the swapchain is out of
+    /// date, the device is lost()); it is still owed.
+    bool submit(const DrawList& list, Color<Srgb> clear, const DrawList* prev = nullptr) {
+        if (!valid_ || offscreen_) return false;
         // the buffer holds `prev` only if that submit got as far as uploading it
         if (!std::exchange(holds_last_submit_, false)) prev = nullptr;
-        if (!begin(~0ull)) { flush_frame_sync(); return; }
+        if (!begin(~0ull)) { flush_frame_sync(); return false; }
         acquired_ = false;
         const std::uint32_t image_index = image_index_;
 
@@ -368,7 +387,7 @@ class VulkanDevice {
             stages.push_back(kFragmentStage);
             wait_values.push_back(w.value);
         }
-        std::vector<vk::VkSemaphore> signals{render_done_};
+        std::vector<vk::VkSemaphore> signals{render_done_[image_index]};
         std::vector<std::uint64_t> signal_values{0};
         for (const auto& s : frame_signals_) {
             signals.push_back(s.sem);
@@ -392,17 +411,20 @@ class VulkanDevice {
         si.signalSemaphoreCount = static_cast<std::uint32_t>(signals.size());
         si.pSignalSemaphores = signals.data();
         const auto t3 = tclk::now();
-        api_->QueueSubmit(queue_, 1, &si, in_flight_);
+        // refused, the fence never signals: nothing may wait for it again
+        if (!works(api_->QueueSubmit(queue_, 1, &si, in_flight_))) return false;
 
         vk::VkPresentInfoKHR pi{};
         pi.sType = vk::VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-        pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &render_done_;
+        pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &render_done_[image_index];
         pi.swapchainCount = 1; pi.pSwapchains = &swapchain_;
         pi.pImageIndices = &image_index;
         VkResultCheck pr = api_->QueuePresentKHR(queue_, &pi);
         if (pr == vk::VK_ERROR_OUT_OF_DATE_KHR || pr == vk::VK_SUBOPTIMAL_KHR) {
             rebuild_swapchain_ = true;
         }
+        const bool shown = pr >= 0;
+        if (!shown) { (void)works(pr); holds_last_submit_ = false; }
         if (gpu_trace) {
             const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
             ::mayag::diag::say("gpu: fence %.2f  acquire %.2f  record %.2f  submit+present %.2f ms  (%zu inst)\n",
@@ -410,7 +432,8 @@ class VulkanDevice {
         }
         last_presented_ = image_index;
         ++frames_;
-        content_changed_ = false;
+        if (shown) content_changed_ = false;
+        return shown;
     }
 
     /// The screen would change even for an identical draw list: a resize or
@@ -485,6 +508,7 @@ class VulkanDevice {
             api_->CmdCopyImageToBuffer(cb, off_image_, vk::VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                        readback_buf_.buf, 1, &region);
         });
+        if (lost_) return false;
 
         out_rgba.resize(static_cast<std::size_t>(w) * h * 4);
         std::memcpy(out_rgba.data(), readback_ptr_, out_rgba.size());
@@ -1262,7 +1286,8 @@ class VulkanDevice {
         if (in_flight_) api_->DestroyFence(device_, in_flight_, nullptr);
         if (oneshot_fence_) api_->DestroyFence(device_, oneshot_fence_, nullptr);
         if (image_available_) api_->DestroySemaphore(device_, image_available_, nullptr);
-        if (render_done_) api_->DestroySemaphore(device_, render_done_, nullptr);
+        for (auto sem : render_done_) api_->DestroySemaphore(device_, sem, nullptr);
+        render_done_.clear();
         if (cmd_pool_) api_->DestroyCommandPool(device_, cmd_pool_, nullptr);
         api_->DestroyDevice(device_, nullptr);
         if (surface_) api_->DestroySurfaceKHR(instance_, surface_, nullptr);
@@ -1730,7 +1755,6 @@ class VulkanDevice {
         vk::VkSemaphoreCreateInfo sci{};
         sci.sType = vk::VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
         api_->CreateSemaphore(device_, &sci, nullptr, &image_available_);
-        api_->CreateSemaphore(device_, &sci, nullptr, &render_done_);
         return true;
     }
 
@@ -1785,8 +1809,18 @@ class VulkanDevice {
         si.sType = vk::VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1; si.pCommandBuffers = &oneshot_cb_;
         api_->ResetFences(device_, 1, &oneshot_fence_);
-        api_->QueueSubmit(queue_, 1, &si, oneshot_fence_);
-        api_->WaitForFences(device_, 1, &oneshot_fence_, 1, ~0ull);
+        if (works(api_->QueueSubmit(queue_, 1, &si, oneshot_fence_)))
+            (void)works(api_->WaitForFences(device_, 1, &oneshot_fence_, 1, ~0ull));
+    }
+
+    /// Every result a frame depends on comes through here. An error other
+    /// than "out of date" is final for this device: see lost().
+    bool works(VkResultCheck r) {
+        if (r >= 0 || r == vk::VK_ERROR_OUT_OF_DATE_KHR) return r >= 0;
+        if (!lost_) ::mayag::diag::say("mayag: the GPU device is lost (VkResult %d)\n", static_cast<int>(r));
+        lost_ = true;
+        valid_ = false;
+        return false;
     }
 
     void begin_cb(vk::VkCommandBuffer cb) {
@@ -2327,7 +2361,10 @@ class VulkanDevice {
             ci.flags |= vk::VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
         }
         vk::VkSwapchainKHR new_swap = nullptr;
-        if (api_->CreateSwapchainKHR(device_, &ci, nullptr, &new_swap) != vk::VK_SUCCESS) return false;
+        if (const VkResultCheck r = api_->CreateSwapchainKHR(device_, &ci, nullptr, &new_swap); r != vk::VK_SUCCESS) {
+            (void)works(r);   // the old one is retired even so: start over
+            return false;
+        }
         if (swapchain_) {
             destroy_swapchain_objects();
             // Passing it as oldSwapchain only RETIRES it; it must still be
@@ -2348,6 +2385,15 @@ class VulkanDevice {
         framebuffers_.resize(count);
         text_views_.assign(count, nullptr);
         text_framebuffers_.assign(count, nullptr);
+        // One per image: only that image's next acquire proves its present
+        // is done with the semaphore; the frame's fence does not.
+        while (render_done_.size() < count) {
+            vk::VkSemaphoreCreateInfo si{};
+            si.sType = vk::VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+            vk::VkSemaphore sem = nullptr;
+            if (!works(api_->CreateSemaphore(device_, &si, nullptr, &sem))) return false;
+            render_done_.push_back(sem);
+        }
         for (std::uint32_t i = 0; i < count; ++i) {
             vk::VkImageViewCreateInfo vci{};
             vci.sType = vk::VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -2389,13 +2435,15 @@ class VulkanDevice {
         }
     }
 
-    void rebuild_swapchain() {
+    /// False: there is none to draw into yet; the rebuild stays owed.
+    bool rebuild_swapchain() {
+        rebuild_swapchain_ = true;
         static const bool trace = std::getenv("MAYAG_SWAP_TRACE") != nullptr;
         using clk = std::chrono::steady_clock;
         const auto t0 = clk::now();
-        api_->DeviceWaitIdle(device_);
+        if (!works(api_->DeviceWaitIdle(device_))) return false;
         const auto t1 = clk::now();
-        if (!create_swapchain()) return;
+        if (!create_swapchain()) return false;
         const auto t2 = clk::now();
         make_framebuffers();
         const auto t3 = clk::now();
@@ -2403,6 +2451,8 @@ class VulkanDevice {
             const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
             ::mayag::diag::say("swap rebuild: idle %.2f  create %.2f  fbs %.2f ms\n", ms(t0, t1), ms(t1, t2), ms(t2, t3));
         }
+        rebuild_swapchain_ = false;
+        return true;
     }
 
     void destroy_swapchain_objects() {
@@ -2940,7 +2990,8 @@ class VulkanDevice {
     vk::VkCommandPool cmd_pool_ = nullptr;
     vk::VkCommandBuffer frame_cb_ = nullptr, oneshot_cb_ = nullptr;
     vk::VkFence in_flight_ = nullptr, oneshot_fence_ = nullptr;
-    vk::VkSemaphore image_available_ = nullptr, render_done_ = nullptr;
+    vk::VkSemaphore image_available_ = nullptr;
+    std::vector<vk::VkSemaphore> render_done_;   // per swapchain image
 
     vk::VkRenderPass render_pass_ = nullptr;
     // A second render pass identical to render_pass_ but with loadOp=LOAD, used
@@ -3024,6 +3075,7 @@ class VulkanDevice {
     Vec2 viewport_{};
     float dpi_ = 1.0f;
     bool valid_ = false;
+    bool lost_ = false;
     std::uint64_t frames_ = 0;
 };
 
