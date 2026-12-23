@@ -739,11 +739,15 @@ void test_fallback() {
 
     // A mixed string must draw from MORE than one face. This is the property
     // that turns tofu boxes into readable text. Only meaningful when some
-    // installed face has Han (CI runners ship none).
-    bool has_han = false;
-    for (std::size_t i = 0; i < stack->face_count() && !has_han; ++i) has_han = stack->face_at(i)->glyph_for(0x65E5) != 0;
-    if (!has_han) {
-        std::printf("  note: no installed face covers Han, skipping CJK fallback checks\n");
+    // installed face has both characters (CI runners ship none, or a face with
+    // only some Han).
+    const auto covered = [&](char32_t cp) {
+        for (std::size_t i = 0; i < stack->face_count(); ++i)
+            if (stack->face_at(i)->glyph_for(cp) != 0) return true;
+        return false;
+    };
+    if (!covered(0x65E5) || !covered(0x672C)) {
+        std::printf("  note: no installed face covers 日本, skipping CJK fallback checks\n");
         return;
     }
     const auto mixed = stack->shape("Hi 日本", p);
@@ -958,6 +962,24 @@ void test_rendering() {
         render::paint(root, dl, po);
 
         check(dl.size() > 20, "the scene produced instances (" + std::to_string(dl.size()) + ")");
+        if (dl.size() <= 20) {   // which letters went, and whose they are
+            struct T { const char* s; float px, weight; };
+            for (const T& w : {T{"Title", 28, 700}, T{"Body text here", 14, 400}, T{"Label", 12, 400}}) {
+                typo::ShapeParams p;
+                p.size_px = w.px;
+                p.weight = w.weight;
+                const auto run = stack->shape(w.s, p);
+                std::printf("    \"%s\" %.0f px, %.1f wide:", w.s, static_cast<double>(w.px), static_cast<double>(run.width));
+                for (const auto& g : run.glyphs) {
+                    const auto* c = stack->glyph(g.face_index, g.glyph_id, w.px, w.weight);
+                    std::printf(" %c=%zu/%u%s%.0fx%.0f", w.s[g.cluster], static_cast<std::size_t>(g.face_index), static_cast<unsigned>(g.glyph_id),
+                                c == nullptr ? " none " : " ", c ? static_cast<double>(c->size.x) : 0.0, c ? static_cast<double>(c->size.y) : 0.0);
+                }
+                std::printf("\n");
+            }
+            for (std::size_t i = 0; i < std::min<std::size_t>(stack->face_count(), 4); ++i)
+                std::printf("    face %zu: %s %s\n", i, stack->face_at(i)->family().c_str(), stack->face_at(i)->subfamily().c_str());
+        }
         // Text and shapes INTERLEAVE here, so this only passes because the
         // glyph atlas is a permanently-bound slot rather than a batch key.
         check(dl.batches().size() == 1,
@@ -1630,7 +1652,7 @@ void test_glyphs_centred() {
         double m = 0, w = 0;
         for (std::size_t y = 0; y < cov.size(); ++y) { m += cov[y] * (static_cast<double>(y) + 0.5); w += cov[y]; }
         const auto fm = s->metrics(px, TextStyle{}.family);
-        const double base = std::round(typo::text_first_baseline(fm, lh));
+        const double base = static_cast<double>(std::round(typo::text_first_baseline(fm, lh)));
         const double cap = static_cast<double>(fm.cap_height);
         return w > 0 ? m / w - (base - cap / 2.0) : 99.0;
     };

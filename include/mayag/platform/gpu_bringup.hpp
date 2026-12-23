@@ -49,6 +49,13 @@ class GpuBringUp {
     GpuBringUp() = default;
     GpuBringUp(GpuBringUp&&) noexcept = default;
     GpuBringUp& operator=(GpuBringUp&&) noexcept = default;
+    /// A job still running is waited for, however long the driver takes. The
+    /// pool alone gives it 2 s and then leaves it behind, and a program that
+    /// exits under a driver still starting corrupts the heap (lavapipe's LLVM
+    /// registering its passes while exit() frees them).
+    ~GpuBringUp() {
+        while (pending() && !job_.wait_for_at_root(std::chrono::seconds{1})) {}
+    }
 
     /// Prepare `device` on a worker, starting now.
     void start(std::unique_ptr<Device> device) {

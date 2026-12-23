@@ -227,6 +227,12 @@ void test_color_emoji_renders() {
     if (gid == 0) { std::printf("  (no emoji font — skipped)\n"); return; }
 
     const typo::Face* face = stack->face_at(face_idx);
+    // DejaVu Sans draws U+1F600 in outline: with no colour face that has it
+    // there is nothing to test, but one that lost to it is a failure.
+    bool have_colour = false;
+    for (std::size_t i = 0; i < stack->face_count() && !have_colour; ++i)
+        have_colour = stack->face_at(i)->is_color() && stack->face_at(i)->glyph_for(0x1F600) != 0;
+    if (!have_colour) { std::printf("  (no colour emoji font — skipped)\n"); return; }
     check(face != nullptr && face->is_color(), "U+1F600 resolves to a colour face");
     if (face == nullptr) return;
 

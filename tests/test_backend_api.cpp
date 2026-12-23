@@ -26,6 +26,7 @@
 #include <mayag/render/shader_source.hpp>
 #include <mayag/platform/gpu_bringup.hpp>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <string_view>
@@ -148,6 +149,15 @@ struct Slow {
         return d;
     }
 };
+/// Slower than the 2 s a jaal pool gives its workers before leaving them.
+struct Glacial {
+    static inline std::atomic<bool> done{false};
+    static std::unique_ptr<FakeGpu> run(std::unique_ptr<FakeGpu> d) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2300));
+        done = true;
+        return d;
+    }
+};
 }  // namespace bringup
 
 // ── capabilities as types (platform/concepts.hpp), on fake windows ──
@@ -223,6 +233,13 @@ static void check_gpu_bringup() {
         platform::GpuBringUp<FakeGpu, Fast> b = std::move(a);   // Win32: a prestart adopted by the window
         auto t = b.first_frame(2s);
         check(t && *t && (*t)->prepared == 1, "a bring-up begun elsewhere moves to its window intact");
+    }
+    {
+        {
+            platform::GpuBringUp<FakeGpu, Glacial> b;
+            b.start(std::make_unique<FakeGpu>());
+        }
+        check(Glacial::done, "one dropped while its driver is still starting waits for it (exit never runs under a driver)");
     }
 }
 

@@ -192,6 +192,7 @@ jobs:
     name: ${{ matrix.san }}
     runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false   # each sanitizer finds its own things
       matrix:
         san: [address, undefined, thread]
     steps:
@@ -216,5 +217,7 @@ jobs:
           cmake --build build -j 3 --target $suites
           for t in $suites; do
             echo "== $t"
-            TSAN_OPTIONS=halt_on_error=1 ./build/$t
+            # one that hangs is aborted, and says where
+            TSAN_OPTIONS=halt_on_error=1:handle_abort=1 ASAN_OPTIONS=handle_abort=1 \
+              timeout -s ABRT -k 30 600 ./build/$t
           done

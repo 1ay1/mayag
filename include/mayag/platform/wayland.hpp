@@ -575,15 +575,15 @@ class WaylandWindow {
         const wl::Lib& L = wl::lib();
         if (!L.ok) return false;                 // no libwayland: fall back
 
+        display_ = L.display_connect(nullptr);
+        if (display_ == nullptr) return false;            // no compositor: and no driver started for nothing
+
 #if MAYAG_GPU_VULKAN
         // Driver init (instance + device) takes tens of ms and needs no
         // window, so it runs on a worker while we talk to the compositor.
         const bool allow_gpu = backend::gpu_policy::allows(backend::gpu_policy::Choice::vulkan);
         if (allow_gpu) bringup_.start(std::move(gpu_));   // platform/gpu_bringup.hpp
 #endif
-
-        display_ = L.display_connect(nullptr);
-        if (display_ == nullptr) return false;            // no compositor
 
         cfg_    = cfg;
         logical_ = cfg.size;
@@ -2894,6 +2894,8 @@ class WaylandWindow {
         // both are still alive — before the surface is destroyed and the
         // display disconnected below. Doing it in the VulkanDevice destructor
         // instead runs it after ~Impl and crashes in the driver.
+        // One still coming up is waited for and let go here too.
+        if (auto d = bringup_.finish()) d->destroy();
         if (gpu_active_) { gpu_->destroy(); gpu_active_ = false; }
         readback_gpu_.destroy();
 #endif
