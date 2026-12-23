@@ -61,10 +61,12 @@ struct TrailBox {
 /// cursor and covers text in one flat colour. This is what Neovide's and
 /// smear-cursor's smears look like instead:
 ///   * the head IS the cursor's box: attached every frame, never detached;
-///   * the tail chases it on a critically damped spring (exact, frame-rate
-///     independent): the streak holds for a moment, then pulls in fast and
-///     lands without overshoot; a move mid-flight carries its speed on, so a
-///     held `j` draws one steady streak, not a stutter of restarts;
+///   * the tail chases it exponentially (exact, frame-rate independent):
+///     fastest on the very first frame, so the streak is already pulling in
+///     when it first shows -- no hold, nothing lags (a spring from rest held
+///     the full streak for ~50 ms and read as a slow cursor); it lands
+///     without overshoot, and a move mid-flight chases on from where the
+///     tail is, so a held `j` draws one steady streak, not restarts;
 ///   * the body is the hull of the head and a smaller tail box (the corners
 ///     either side of the line of travel): a comet tapering with distance,
 ///     always convex, never folded;
@@ -119,8 +121,8 @@ inline bool trail_settled(const Trail& s, float cw, float ch, float hx = 0.0f, f
 inline constexpr float kTrailTaper = 0.3f;
 
 /// One frame of the trail. `linger`: the seconds the tail takes to close
-/// all but 1/1024 of the way (the spring's rate is 9.23 / linger; it is
-/// mostly in by half that). `hx, hy`: the drawn cursor's offset from its
+/// all but 1/1024 of the way (kitty's cursor_trail_decay; half of it is
+/// gone in a tenth of that). `hx, hy`: the drawn cursor's offset from its
 /// cell, in cells, for a cursor that glides itself: the head stays on it.
 inline void trail_step(Trail& s, float dt, float cw, float ch, float linger, bool visible = true, float hx = 0.0f, float hy = 0.0f) {
     // kitty fades the trail with the cursor's visibility; at rest nothing
@@ -133,16 +135,11 @@ inline void trail_step(Trail& s, float dt, float cw, float ch, float linger, boo
     // the head: the cursor's box, in px
     const float hcx = ((s.to.l + s.to.r) * 0.5f + hx) * cw, hcy = ((s.to.t + s.to.b) * 0.5f + hy) * ch;
     const float hw = (s.to.r - s.to.l) * 0.5f * cw, hh = (s.to.b - s.to.t) * 0.5f * ch;
-    // the tail: a critically damped spring onto the head, stepped exactly
-    //   e(t) = (e0 + (v0 + w e0) t) exp(-w t),  v(t) = (v0 - w (v0 + w e0) t) exp(-w t)
-    const float w = 9.23f / linger;
-    float ex = s.tx * cw - hcx, ey = s.ty * ch - hcy;
-    const float decay = std::exp(-w * dt);
-    const float bx = s.vx + w * ex, by = s.vy + w * ey;
-    ex = (ex + bx * dt) * decay;
-    ey = (ey + by * dt) * decay;
-    s.vx = (s.vx - w * bx * dt) * decay;
-    s.vy = (s.vy - w * by * dt) * decay;
+    // the tail: e(t) = e0 * 2^(-10 t / linger), stepped exactly
+    const float ox = s.tx * cw, oy = s.ty * ch;
+    const float keep = std::exp2(-10.0f * dt / linger);
+    float ex = (ox - hcx) * keep, ey = (oy - hcy) * keep;
+    if (dt > 0.0f) { s.vx = (hcx + ex - ox) / dt; s.vy = (hcy + ey - oy) / dt; }
     s.tx = (hcx + ex) / cw;
     s.ty = (hcy + ey) / ch;
     if (trail_settled(s, cw, ch, hx, hy)) { trail_snap(s, s.to); return; }
