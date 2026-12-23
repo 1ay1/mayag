@@ -111,47 +111,57 @@ struct TakenElsewhereProps {
     bool        motion = true;
     bool        free = false;  ///< that computer let go since (it slept, closed the tab's window): any key carries on here
     std::string where;         ///< where it is shown now, after "open ": "on laptop", "in a window there" ("": "on another computer")
+    std::string all_key;       ///< the chord that lists every tab ("ctrl+shift+L"): said under the button ("": not said)
 };
 
-/// A tab kept on another machine that a window on a third one took: this
-/// window's view of it stopped following. Calm (nothing is wrong, nothing is
-/// lost): it says where the tab is followed now and offers it back.
-/// Clicked on node_id(id + ".take").
+/// A tab that runs on (here, or kept on another machine) and that another
+/// window shows now: this pane is a still of it. The screen as it left stays
+/// behind -- it is where the work was, and where it comes back to -- and a
+/// card in its middle says where the tab is shown and takes it back.
+/// Calm: nothing is wrong, nothing is lost. Clicked on node_id(id + ".take").
 template <ControlContext C>
 [[nodiscard]] inline Node taken_elsewhere(const C& c, std::string_view id, const TermBox& b, const TakenElsewhereProps& p) {
     using term_detail::mono;
     const Theme& t = c.theme;
-    const auto tone = t.readable(t.accent), paper = t.background, ink = t.text_primary, dim = mix(ink, paper, 0.45f);
+    const auto tone = t.readable(t.accent), paper = t.background, ink = t.text_primary, dim = mix(ink, paper, 0.4f);
     const float fs = t.type_at(b.font_size, Tier::body);
     const std::string nid = std::string{id} + ".take";
     const bool hov = c.hovered(node_id(nid));
     Node take = (h(mono(p.free ? "carry on" : "take back", t.type_at(b.font_size, Tier::small), paper) | semibold,
                    mono("\u23CE", t.type_at(b.font_size, Tier::fine), mix(paper, ink, 0.25f)))
-                 | gap(6.0f) | align(Align::center) | pad(0, 9.0f) | height(std::round(fs * 1.9f))
-                 | bg(hov ? mix(ink, paper, 0.1f) : ink) | border(1.0f, ink) | pointer_cursor | id_of(nid)).build();
+                 | gap(6.0f) | align(Align::center) | pad(0, 11.0f) | height(std::round(fs * 2.0f))
+                 | bg(hov ? mix(ink, paper, 0.12f) : ink) | border(1.0f, ink) | pointer_cursor | id_of(nid)).build();
     std::vector<Node> lines;
     const std::string where = p.where.empty() ? std::string{"on another computer"} : p.where;
+    const std::string runs = p.alias.empty() ? std::string{"here"} : "on " + p.alias;
     lines.push_back((h(mono("\u25EB", t.type_at(b.font_size, Tier::fine), tone),
                        mono(p.free ? std::string{"the other computer let go of this tab"}
                             : p.alias.empty() ? "this tab is open " + where : p.alias + " \u00B7 open " + where, fs, ink) | semibold | ellipsis | min_size(0, 0))
                      | gap(8.0f) | align(Align::center)).build());
-    lines.push_back((mono(p.free ? "any key carries on here, where it left off" : "this window stopped following it until you take it back",
-                          t.type_at(b.font_size, Tier::fine), dim) | ellipsis).build());
     lines.push_back((h(mono("\u25CF", t.type_at(b.font_size, Tier::fine), t.readable(t.success)),
-                       mono("still running " + (p.alias.empty() ? std::string{"here"} : "on " + p.alias) + " \u00B7 nothing is lost", t.type_at(b.font_size, Tier::fine), mix(ink, paper, 0.2f)) | ellipsis)
+                       mono(p.free ? "any key carries on here, where it left off"
+                                   : "it keeps running " + runs + " \u00B7 nothing is lost \u00B7 this is its screen as it left",
+                            t.type_at(b.font_size, Tier::fine), dim) | ellipsis | min_size(0, 0))
                      | gap(6.0f) | align(Align::center)).build());
+    std::vector<Node> act;
+    act.push_back(std::move(take));
+    if (!p.all_key.empty() && !p.free)
+        act.push_back((mono(p.all_key + "  every tab", t.type_at(b.font_size, Tier::fine), mix(ink, paper, 0.55f))).build());
     std::vector<Node> row;
-    row.push_back((v(std::move(lines)) | gap(4.0f) | grow() | min_size(0, 0)).build());
-    row.push_back(std::move(take));
-    const float w = std::min(620.0f, b.size.x - 32.0f);
+    row.push_back((v(std::move(lines)) | gap(6.0f) | grow() | min_size(0, 0)).build());
+    row.push_back((v(std::move(act)) | gap(5.0f) | align(Align::end)).build());
+    const float w = std::min(640.0f, b.size.x - 32.0f);
     const float e = std::clamp(static_cast<float>(p.since) * 5.0f, 0.0f, 1.0f);
     const float ease = p.motion ? 1.0f - (1.0f - e) * (1.0f - e) * (1.0f - e) : 1.0f;
-    return (h(std::move(row))
-            | gap(10.0f) | align(Align::center) | pad(10.0f, 14.0f) | width(w)
-            | bg(mix(paper, ink, 0.04f)) | border(1.0f, mix(paper, tone, 0.55f))
-            | shadow(28.0f, colors::black.fade(0.45f), {0.0f, 10.0f}) | role(a11y::Role::dialog) | label("open on another computer")
-            | opacity(ease) | translate(0.0f, (1.0f - ease) * 12.0f)
-            | absolute((b.size.x - w) * 0.5f, b.size.y - std::round(fs * 6.4f) - 18.0f)).build();
+    std::vector<Node> card;
+    card.push_back((h(std::move(row))
+                    | gap(14.0f) | align(Align::center) | pad(12.0f, 16.0f) | width(w)
+                    | bg(mix(paper, ink, 0.05f)) | border(1.0f, mix(paper, tone, 0.55f))
+                    | shadow(32.0f, colors::black.fade(0.5f), {0.0f, 12.0f}) | role(a11y::Role::dialog) | label("open " + where)
+                    | opacity(ease) | translate(0.0f, (1.0f - ease) * 12.0f)).build());
+    // (no scrim over the still: text draws above a translucent rect, so one
+    // would darken the paper and leave the text as bright as before)
+    return (v(std::move(card)) | center | size(b.size.x, b.size.y) | absolute(0.0f, 0.0f)).build();
 }
 
 }  // namespace mayag::dsl
