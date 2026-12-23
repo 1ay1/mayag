@@ -157,6 +157,7 @@ struct TermViewOptions {
     bool  focused = true;
     bool  cursor_on = true;         ///< blink phase (the app's clock)
     float dim_unfocused = 0.0f;     ///< 0..1 darken when not focused (splits)
+    float veil = 0.0f;              ///< 0..1 every colour of the grid this far toward the paper, and no cursor: a still of a screen, not a live one
     float bell = 0.0f;              ///< 0..1 visual-bell flash strength
     bool  marks = true;             ///< draw shell-integration marks in a margin
     float opacity = 1.0f;           ///< background opacity (translucent windows)
@@ -285,6 +286,10 @@ template <ControlContext C>
     const auto bright = [&](Color<Srgb> col, bool is_bold) {
         return is_bold && th.bold_brighten > 0.0f ? mix(col, colors::white, th.bold_brighten) : col;
     };
+    // the veil, in each colour drawn (glyphs paint over every rect of the view:
+    // a wash laid on top would cover the cell colours and leave the text as bright)
+    const float veil = std::clamp(o.veil, 0.0f, 1.0f);
+    const auto veiled = [&](Color<Srgb> col) { return veil > 0.0f ? mix(col, rgb_of(th.bg, col.a), veil) : col; };
 
     std::vector<Node> layers;
     const auto rect = [&](float x, float y, float w, float h, Color<Srgb> col, float r = 0.0f) {
@@ -308,7 +313,7 @@ template <ControlContext C>
          .add(static_cast<int>(o.family)).add(o.ligatures).add(o.font_key).add(g.hover_link).add(g.cols)
          .add(th.fg).add(th.bg).add(th.selection_bg).add(th.selection_fg).add(th.match_bg).add(th.match_current_bg)
          .add(th.match_current_fg).add(th.link).add(th.bold_brighten).add(th.mark_prompt).add(th.mark_ok)
-         .add(th.mark_error).add(th.mark_running).add(th.min_contrast).add(th.faint).add(th.distinguish).add(static_cast<int>(o.layer));
+         .add(th.mark_error).add(th.mark_running).add(th.min_contrast).add(th.faint).add(th.distinguish).add(static_cast<int>(o.layer)).add(o.veil);
         return static_cast<std::uint64_t>(k);
     }();
     // Two rows with equal keys in one frame (blank rows, a repeated line)
@@ -369,7 +374,7 @@ template <ControlContext C>
             const bool inv = (cell.flags & term_attr::inverse) != 0;
             const bool def = inv ? cell.default_fg : cell.default_bg;
             if (def && !inv) return {false, {}};
-            return {true, rgb_of(inv ? (cell.default_fg ? th.fg : cell.fg) : cell.bg)};
+            return {true, veiled(rgb_of(inv ? (cell.default_fg ? th.fg : cell.fg) : cell.bg))};
         };
         for (int col = 0; col <= ncols; ++col) {
             const auto [has, colr] = col < ncols ? cell_bg(col) : std::pair<bool, Color<Srgb>>{false, {}};
@@ -430,7 +435,7 @@ template <ControlContext C>
                     }
                 }
                 if (cell.link != 0 && cell.link == g.hover_link) f = rgb_of(th.link);
-                return f;
+                return veiled(f);
             };
             const Color<Srgb> fa = fg_of(a, c0);
             int c1 = c0 + 1;
@@ -574,7 +579,7 @@ template <ControlContext C>
                 s = e;
             }
             // Decorations.
-            const Color<Srgb> ulc = a.ul_color != 0 ? rgb_of(a.ul_color) : fa;
+            const Color<Srgb> ulc = a.ul_color != 0 ? veiled(rgb_of(a.ul_color)) : fa;
             const float run_w = static_cast<float>(c1 - c0) * cw;
             // A hyperlink run says so under the pointer: an id-less layer
             // with a pointer cursor. Clicks pass through to the grid (no id);
@@ -626,7 +631,7 @@ template <ControlContext C>
         const Vec2 head = (at(1) + at(2)) * 0.5f, tail = (at(0) + at(3)) * 0.5f;
         layers.push_back(quad_node(at(0), at(1), at(2), at(3), rgb_of(th.cursor, a), rgb_of(th.cursor, a * 0.002f), head, tail));
     }
-    if (g.cursor_visible && g.cursor_row >= 0 && g.cursor_row < nrows && (o.cursor_on || !o.focused || moving)) {
+    if (g.cursor_visible && o.veil <= 0.0f && g.cursor_row >= 0 && g.cursor_row < nrows && (o.cursor_on || !o.focused || moving)) {
         const float tx = col_x(g.cursor_col), ty = row_y(g.cursor_row);
         const float x = tx + o.cursor_dx * cw, y = ty + o.cursor_dy * ch;
         if (o.focused && o.cursor_glow > 0.0f)

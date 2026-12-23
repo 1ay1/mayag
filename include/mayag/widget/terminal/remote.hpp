@@ -140,7 +140,7 @@ template <ControlContext C>
                      | gap(8.0f) | align(Align::center)).build());
     lines.push_back((h(mono("\u25CF", t.type_at(b.font_size, Tier::fine), t.readable(t.success)),
                        mono(p.free ? "any key carries on here, where it left off"
-                                   : "it keeps running " + runs + " \u00B7 nothing is lost \u00B7 this is its screen as it left",
+                                   : "still running " + runs + " \u00B7 nothing is lost",
                             t.type_at(b.font_size, Tier::fine), dim) | ellipsis | min_size(0, 0))
                      | gap(6.0f) | align(Align::center)).build());
     std::vector<Node> act;
@@ -150,7 +150,7 @@ template <ControlContext C>
     std::vector<Node> row;
     row.push_back((v(std::move(lines)) | gap(6.0f) | grow() | min_size(0, 0)).build());
     row.push_back((v(std::move(act)) | gap(5.0f) | align(Align::end)).build());
-    const float w = std::min(640.0f, b.size.x - 32.0f);
+    const float w = std::min(560.0f, b.size.x - 32.0f);
     const float e = std::clamp(static_cast<float>(p.since) * 5.0f, 0.0f, 1.0f);
     const float ease = p.motion ? 1.0f - (1.0f - e) * (1.0f - e) * (1.0f - e) : 1.0f;
     std::vector<Node> card;
@@ -159,8 +159,8 @@ template <ControlContext C>
                     | bg(mix(paper, ink, 0.05f)) | border(1.0f, mix(paper, tone, 0.55f))
                     | shadow(32.0f, colors::black.fade(0.5f), {0.0f, 12.0f}) | role(a11y::Role::dialog) | label("open " + where)
                     | opacity(ease) | translate(0.0f, (1.0f - ease) * 12.0f)).build());
-    // (no scrim over the still: text draws above a translucent rect, so one
-    // would darken the paper and leave the text as bright as before)
+    // (the still behind is veiled by the terminal itself, TermViewOptions::veil:
+    // a scrim from here would darken the paper and leave the text as bright)
     return (v(std::move(card)) | center | size(b.size.x, b.size.y) | absolute(0.0f, 0.0f)).build();
 }
 
