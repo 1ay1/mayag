@@ -203,7 +203,7 @@ template <ControlContext C>
     // Everything below is merged per pixel row of the strip: a long history
     // puts hundreds of prompts, failures and hits on the same few pixels.
     const int rows_px = std::max(1, static_cast<int>(std::ceil(height_px)));
-    const auto row_of = [&](double line) { return std::clamp(static_cast<int>(line * k), 0, rows_px - 1); };
+    const auto row_of = [&](double line) { return std::clamp(static_cast<int>(line * static_cast<double>(k)), 0, rows_px - 1); };
 
     // command stripes down the left edge, one state per pixel row (a failure
     // wins over a running command, which wins over a success), drawn as runs.
@@ -215,7 +215,7 @@ template <ControlContext C>
         std::vector<std::uint8_t> st(static_cast<std::size_t>(rows_px), 0);
         for (const auto& sp : s.spans) {
             const int y0 = row_of(sp.first);
-            int y1 = std::max(y0 + 1, std::min(rows_px, static_cast<int>(std::ceil(static_cast<double>(sp.last + 1) * k))));
+            int y1 = std::max(y0 + 1, std::min(rows_px, static_cast<int>(std::ceil(static_cast<double>(sp.last + 1) * static_cast<double>(k)))));
             if (sp.kind == K::running && !open) y1 = std::min(y1, y0 + 8);
             const std::uint8_t v = sp.kind == K::error ? 3 : sp.kind == K::running ? 2 : 1;
             for (int y = y0; y < y1; ++y) st[static_cast<std::size_t>(y)] = std::max(st[static_cast<std::size_t>(y)], v);

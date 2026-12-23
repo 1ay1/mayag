@@ -211,7 +211,9 @@ jobs:
           # text stack, which parses untrusted font bytes: UCD/bidi, the
           # OpenType layout engine and shapers, and the font engine.
           suites="mayag_tests mayag_concurrency_tests mayag_app_tests mayag_handler_tests mayag_simulate_tests mayag_unicode_tests mayag_shaping_tests mayag_font_tests"
-          cmake --build build -j --target $suites
+          # Three at a time: a bare -j starts every file at once, and the
+          # runner was shut down in the middle of the compile.
+          cmake --build build -j 3 --target $suites
           for t in $suites; do
             echo "== $t"
             TSAN_OPTIONS=halt_on_error=1 ./build/$t
