@@ -1432,7 +1432,13 @@ class WaylandWindow {
         return frames_presented_;
     }
     [[nodiscard]] std::uint64_t frames_skipped() const noexcept { return frames_skipped_; }
-    [[nodiscard]] bool replaces_queued_frames() const noexcept { return gpu_ != nullptr && gpu_->valid() && gpu_->replaces_queued(); }
+    [[nodiscard]] bool replaces_queued_frames() const noexcept {
+#if MAYAG_GPU_VULKAN
+        return gpu_ != nullptr && gpu_->valid() && gpu_->replaces_queued();
+#else
+        return false;
+#endif
+    }
     /// A commit now would wait a refresh behind one of ours the compositor
     /// already holds (compositor_queue.hpp): the host holds the draw to the
     /// next latch point instead -- same vblank, freshest input, and the
