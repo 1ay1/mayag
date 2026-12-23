@@ -17,11 +17,15 @@
 #include <mayag/platform/wayland.hpp>
 #include <mayag/platform/wayland_protocol.hpp>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <string_view>
+
+#include <signal.h>
+#include <unistd.h>
 
 using namespace mayag;
 using namespace mayag::dsl;
@@ -410,6 +414,33 @@ void test_live_window() {
     check(moved.frames_presented() >= 1, "a moved window still presents");
 }
 
+// A client that pastes our text owns the pipe we write it to: it may stop
+// reading, or leave. Neither holds the writer for ever, and neither ends
+// the process (a write to a pipe with no reader raises SIGPIPE).
+void test_clipboard_pipe() {
+    std::printf("\n-- clipboard: the pipe is the other client's --\n");
+    const std::string big(4u << 20, 'x');   // more than any pipe holds
+    {
+        int fds[2];
+        check(::pipe(fds) == 0, "a pipe");
+        ::close(fds[0]);
+        WaylandWindow::write_clipboard_fd(fds[1], big);
+        sigset_t pending;
+        sigemptyset(&pending);
+        (void)::sigpending(&pending);
+        check(sigismember(&pending, SIGPIPE) == 0, "a reader that left: the write returns, the process lives, no SIGPIPE is left behind");
+    }
+    {
+        int fds[2];
+        check(::pipe(fds) == 0, "a pipe");
+        const auto t0 = std::chrono::steady_clock::now();
+        WaylandWindow::write_clipboard_fd(fds[1], big);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        check(ms >= 1500 && ms < 5000, "a reader that reads nothing: given up on after its 2 s, not waited on for ever");
+        ::close(fds[0]);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -421,6 +452,7 @@ int main() {
     test_text_input_state();
     test_evdev_keymap();
     test_damage_union();
+    test_clipboard_pipe();
     test_no_compositor_is_not_a_crash();
     test_live_window();
 

@@ -86,6 +86,8 @@
 #include <fcntl.h>
 #include <optional>
 #include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <string>
 #include <string_view>
 #include <sys/mman.h>
@@ -1171,17 +1173,35 @@ class WaylandWindow {
     }
     /// Our text to a client that pasted it, closing the pipe. Blocks while the
     /// reader is slow (bounded: 2 s without progress), so: not on the UI thread.
+    ///
+    /// The pipe is the client's, and blocking as it comes: a write of more
+    /// than it holds would wait for ALL of it to be read, whatever poll
+    /// said, so it is made non-blocking here (the bound is the loop's). And
+    /// a reader that closes early raises SIGPIPE at the writer, which by
+    /// default ends the process: held on this thread for the write and
+    /// taken off it after, so it reaches no one (EPIPE ends the loop).
     static void write_clipboard_fd(int fd, std::string text) {
+        if (const int fl = ::fcntl(fd, F_GETFL); fl >= 0) (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        sigset_t pipe_sig, before;
+        sigemptyset(&pipe_sig);
+        sigaddset(&pipe_sig, SIGPIPE);
+        const bool held = ::pthread_sigmask(SIG_BLOCK, &pipe_sig, &before) == 0;
         std::size_t off = 0;
         for (int idle_ms = 0; off < text.size() && idle_ms < 2000;) {
             pollfd pfd{fd, POLLOUT, 0};
             if (::poll(&pfd, 1, 50) <= 0) { idle_ms += 50; continue; }
             const ssize_t n = ::write(fd, text.data() + off, text.size() - off);
+            if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;   // (poll waits again; its timeouts count the idle)
             if (n <= 0) break;
             off += static_cast<std::size_t>(n);
             idle_ms = 0;
         }
         ::close(fd);
+        if (held) {
+            const timespec none{};
+            while (::sigtimedwait(&pipe_sig, nullptr, &none) > 0) {}   // ours, if the reader left: gone with this write
+            (void)::pthread_sigmask(SIG_SETMASK, &before, nullptr);
+        }
     }
 
     /// The clipboard, read here and now (a host without a clipboard lane;

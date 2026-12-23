@@ -308,6 +308,10 @@ class window_host {
         // embedded_app also calls this from turn().)
         settle_input();
         std::vector<Event> events = window_.dispatch();
+        // Another client pasting OUR text asked in that dispatch: answered
+        // now. present() is too late a place for it -- an idle window draws
+        // no frame, and the client would wait on its pipe until one came.
+        send_clipboard();
         // Only the newest pointer position can change hover, so earlier moves
         // in one batch are dropped (a trackpad sends dozens per frame).
         std::size_t last_move = events.size();
@@ -1933,12 +1937,9 @@ class window_host {
     }
     [[nodiscard]] bool has_handled() const noexcept { return !handled_.empty(); }
 
-    /// Clipboard reads whose text is in: their messages, in the order the
-    /// pastes were asked for (a later paste never overtakes an earlier one).
-    template <class K>
-    void take_pastes(K& k) {
-        // Other clients pasting OUR text: the writes go to the clipboard lane
-        // (a reader that stalls holds a worker, never the frame)
+    /// Other clients pasting OUR text: the writes go to the clipboard lane
+    /// (a reader that stalls holds a worker, never the frame).
+    void send_clipboard() {
         if constexpr (platform::has<W, platform::cap::pipes_clipboard>) {
             for (auto& s : window_.take_clipboard_sends()) {
                 if (!clip_lane_) clip_lane_.emplace(1u);
@@ -1946,6 +1947,12 @@ class window_host {
                                  std::move(s.text));
             }
         }
+    }
+    /// Clipboard reads whose text is in: their messages, in the order the
+    /// pastes were asked for (a later paste never overtakes an earlier one).
+    template <class K>
+    void take_pastes(K& k) {
+        send_clipboard();
         while (!pastes_.empty() && pastes_.front().text.ready()) {
             Paste p = std::move(pastes_.front());
             pastes_.erase(pastes_.begin());
