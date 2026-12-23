@@ -287,11 +287,12 @@ class VulkanDevice {
     /// held them all gives none back, and a UI thread waiting for it for ever
     /// takes no input and no SIGTERM -- it outlived its compositor as a
     /// process only SIGKILL ended. The first refusal costs kImageWait; until
-    /// an image comes the later ones only look.
-    [[nodiscard]] bool begin() {
+    /// an image comes the later ones only look. Only for a caller that asks
+    /// again (WaylandWindow::retry_due): submit() alone waits as long as it takes.
+    [[nodiscard]] bool begin(std::uint64_t wait = kImageWait) {
         if (!valid_ || offscreen_) return false;
         if (acquired_) return true;
-        const std::uint64_t patience = acquire_failed_ ? 1'000'000ull : kImageWait;
+        const std::uint64_t patience = acquire_failed_ && wait == kImageWait ? 1'000'000ull : wait;
         acquire_failed_ = true;   // until the end says otherwise
         if (rebuild_swapchain_) { rebuild_swapchain(); rebuild_swapchain_ = false; }
         if (swapchain_ == nullptr) return false;
@@ -330,7 +331,7 @@ class VulkanDevice {
         if (!valid_ || offscreen_) return;
         // the buffer holds `prev` only if that submit got as far as uploading it
         if (!std::exchange(holds_last_submit_, false)) prev = nullptr;
-        if (!begin()) { flush_frame_sync(); return; }
+        if (!begin(~0ull)) { flush_frame_sync(); return; }
         acquired_ = false;
         const std::uint32_t image_index = image_index_;
 
