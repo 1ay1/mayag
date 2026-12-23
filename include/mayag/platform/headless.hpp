@@ -156,6 +156,7 @@ class Headless {
         std::sort(ms.begin(), ms.end());
 #else
         (void)runs;
+        (void)gap;
 #endif
         return ms;
     }

@@ -44,12 +44,16 @@ void check(bool c, const std::string& what) {
 #if MAYAG_OS_WINDOWS
 template <class T> void rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
+/// DirectWrite's face behind a mayag one (Face::os_face; the Face caches it,
+/// so the pointer lives as long as the Face does). Null: it has none.
+IDWriteFontFace* dwrite_face(const typo::Face& f) { return static_cast<IDWriteFontFace*>(f.os_face().get()); }
+
 struct Result { double mean = 0, worst = 0, over8 = 0; bool ran = false; };
 
 Result compare(typo::FontConfig cfg) {
     Result res;
     auto stack = typo::system::default_stack(cfg);
-    if (!stack || stack->face_count() == 0 || stack->face_at(0)->dwrite_face() == nullptr) return res;
+    if (!stack || stack->face_count() == 0 || dwrite_face(*stack->face_at(0)) == nullptr) return res;
 
     struct Case { const char* s; float px; Color<Srgb> fg, bg; };
     const Case cases[] = {
@@ -110,7 +114,7 @@ Result compare(typo::FontConfig cfg) {
             pen += g.advance;
         }
         DWRITE_GLYPH_RUN gr{};
-        gr.fontFace = stack->face_at(0)->dwrite_face();
+        gr.fontFace = dwrite_face(*stack->face_at(0));
         gr.fontEmSize = c.px;
         gr.glyphCount = static_cast<UINT32>(ids.size());
         gr.glyphIndices = ids.data(); gr.glyphAdvances = adv.data(); gr.glyphOffsets = off.data();
@@ -170,7 +174,7 @@ int main() {
         const auto* e = db.first_available(std::vector<std::string_view>{fam});
         if (e == nullptr || e->family != fam) continue;
         auto face = typo::Face::from_file(e->path, e->face_index);
-        IDWriteFontFace* dw = face ? face->dwrite_face() : nullptr;
+        IDWriteFontFace* dw = face ? dwrite_face(*face) : nullptr;
         if (dw == nullptr) continue;
         DWRITE_FONT_METRICS m{};
         dw->GetMetrics(&m);

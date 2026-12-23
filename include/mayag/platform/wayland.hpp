@@ -1099,7 +1099,7 @@ class WaylandWindow {
         if (source_ != nullptr) {
             std::vector<std::string> out;
             for (const auto& it : clip_items_) out.push_back(it.mime);
-            if (!clipboard_.empty() && std::ranges::find(out, "text/plain") == out.end()) out.emplace_back("text/plain");
+            if (!clipboard_.empty() && std::ranges::find(out, std::string_view{"text/plain"}) == out.end()) out.emplace_back("text/plain");
             return out;
         }
         return selection_offer_ != nullptr ? selection_types_ : std::vector<std::string>{};

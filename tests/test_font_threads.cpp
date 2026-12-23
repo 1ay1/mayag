@@ -16,10 +16,16 @@
 #include <csignal>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
+#if __has_include(<sys/wait.h>)   // fork: the check that must abort runs in a child
 #include <sys/wait.h>
 #include <unistd.h>
+#define MAYAG_TEST_FORK 1
+#else
+#define MAYAG_TEST_FORK 0
+#endif
 
 using namespace mayag;
 
@@ -115,6 +121,7 @@ int main() {
         }
         const int differ_pool = pa + pb;
         ok(differ_pool == 0, "render_to_pixels with no stack is safe from two threads (pooled forks)");
+#if MAYAG_TEST_FORK
         // two renderers on ONE atlas: refused at once, with the reason
         const pid_t pid = ::fork();
         if (pid == 0) {
@@ -126,6 +133,7 @@ int main() {
         int st = 0;
         ::waitpid(pid, &st, 0);
         ok(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT, "a second renderer on one stack's atlas aborts at once (never corrupts)");
+#endif
     }
 
     std::printf(fails ? "FAIL\n" : "PASS\n");
