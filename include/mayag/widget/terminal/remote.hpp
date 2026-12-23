@@ -106,7 +106,7 @@ template <ControlContext C>
 }
 
 struct TakenElsewhereProps {
-    std::string alias;      ///< where the tab runs: "dev"
+    std::string alias;      ///< where the tab runs: "dev" ("": on this computer)
     double      since = 0.0;   ///< seconds since it was taken (the card's entrance)
     bool        motion = true;
 };
@@ -128,11 +128,11 @@ template <ControlContext C>
                  | gap(6.0f) | align(Align::center) | pad(0, 9.0f) | height(std::round(fs * 1.9f))
                  | bg(hov ? mix(ink, paper, 0.1f) : ink) | border(1.0f, ink) | pointer_cursor | id_of(nid)).build();
     std::vector<Node> lines;
-    lines.push_back((h(mono("\u25EB", t.type_at(b.font_size, Tier::fine), tone), mono(p.alias + " \u00B7 open on another computer", fs, ink) | semibold)
+    lines.push_back((h(mono("\u25EB", t.type_at(b.font_size, Tier::fine), tone), mono(p.alias.empty() ? std::string{"this tab is open on another computer"} : p.alias + " \u00B7 open on another computer", fs, ink) | semibold)
                      | gap(8.0f) | align(Align::center)).build());
     lines.push_back((mono("this window stopped following it until you take it back", t.type_at(b.font_size, Tier::fine), dim) | ellipsis).build());
     lines.push_back((h(mono("\u25CF", t.type_at(b.font_size, Tier::fine), t.readable(t.success)),
-                       mono("still running on " + p.alias + " \u00B7 nothing is lost", t.type_at(b.font_size, Tier::fine), mix(ink, paper, 0.2f)) | ellipsis)
+                       mono("still running " + (p.alias.empty() ? std::string{"here"} : "on " + p.alias) + " \u00B7 nothing is lost", t.type_at(b.font_size, Tier::fine), mix(ink, paper, 0.2f)) | ellipsis)
                      | gap(6.0f) | align(Align::center)).build());
     std::vector<Node> row;
     row.push_back((v(std::move(lines)) | gap(4.0f) | grow() | min_size(0, 0)).build());
