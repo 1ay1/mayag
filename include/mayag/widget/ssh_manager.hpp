@@ -1222,7 +1222,8 @@ template <ControlContext C, class On>
                 pane.push_back((h_list(std::move(head), 8.0f) | align(Align::center) | width(pct(100)) | pad(10.0f, 0, 2.0f, 0)).build());
             }
             std::vector<Node> rows;
-            const int more = hst.kept - static_cast<int>(hst.tabs.size());   // free there, shown nowhere: Connect has them back
+            const int stuck = std::max(hst.kept_stuck, 0);   // in a window there, and that hand cannot be asked for them
+            const int more = hst.kept - static_cast<int>(hst.tabs.size()) - stuck;   // free there, shown nowhere: Connect has them back
             for (std::size_t q = 0; q < hst.tabs.size(); ++q) {
                 const SshHost::Tab& tb = hst.tabs[q];
                 const auto rid = part_id(base + ".tabrow", q);
@@ -1241,7 +1242,7 @@ template <ControlContext C, class On>
                                       | bg(hov ? t.accent.fade(0.2f) : t.accent.fade(0.1f)))
                                 | gap(10.0f) | align(Align::center) | height(36.0f) | width(pct(100)) | pointer_cursor | id_of_raw(rid)
                                 | role(a11y::Role::button) | label(verb + " " + tb.name)
-                                | inner_shadow(0.0f, q + 1 == hst.tabs.size() && more <= 0 ? line.fade(0.0f) : line.fade(0.7f), {0.0f, -1.0f})
+                                | inner_shadow(0.0f, q + 1 == hst.tabs.size() && more <= 0 && stuck == 0 ? line.fade(0.0f) : line.fade(0.7f), {0.0f, -1.0f})
                                 | on_click([op, i = st.sel, id = tb.id, here] {
                                       return op([i, id, here](SshManagerState& s) {
                                           A a; a.kind = here ? A::Kind::tab_show : A::Kind::tab_bring; a.host = i; a.tab = id;
@@ -1249,6 +1250,13 @@ template <ControlContext C, class On>
                                       });
                                   })).build());
             }
+            if (stuck > 0)   // said, not offered: nothing here can bring them
+                rows.push_back((h(mono("\u25C6", t.type(Tier::fine), t.readable(t.info)),
+                                  mono(std::to_string(stuck) + (stuck == 1 ? " tab" : " tabs"), t.type(Tier::small), ink),
+                                  mono("open in a window there", t.type(Tier::fine), t.readable(t.info)),
+                                  mono("hand there is older and cannot hand them over \u00B7 update it there", t.type(Tier::fine), faint) | grow() | ellipsis | min_size(0, 0))
+                                | gap(10.0f) | align(Align::center) | height(36.0f) | width(pct(100))
+                                | inner_shadow(0.0f, more <= 0 ? line.fade(0.0f) : line.fade(0.7f), {0.0f, -1.0f})).build());
             if (more > 0) {
                 const auto mid = node_id(base + ".tabmore");
                 const bool hov = c.hovered(mid);

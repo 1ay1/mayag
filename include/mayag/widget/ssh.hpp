@@ -42,6 +42,9 @@ struct SshHost {
     /// here), and whether the link to it is up now.
     int         kept = 0;
     bool        kept_down = false;
+    /// Of `kept`, those a window there shows and will not be handed over:
+    /// that machine's hand is from before tabs could be asked for.
+    int         kept_stuck = 0;
     /// Those tabs, one by one, as far as the app knows them: where each is
     /// shown now, so the page can take you to it or bring it here.
     struct Tab {
