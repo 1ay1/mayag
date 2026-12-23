@@ -96,10 +96,10 @@ static void test_inheritance() {
 
 static void test_tokens() {
     section("tokens and vars");
-    const Node r = resolve(v(box() | size(10, 10) | bg(var::accent) | id<"a">,
-                             box() | size(10, 10) | bg(var::accent.fade(0.5f)) | id<"b">,
-                             box() | size(10, 10) | border(1, var::border) | id<"c">,
-                             text<"t"> | fg(var::text_secondary) | id<"t">));
+    const Node r = resolve(v(box() | size(10, 10) | bg(var::accent) | dsl::id<"a">,
+                             box() | size(10, 10) | bg(var::accent.fade(0.5f)) | dsl::id<"b">,
+                             box() | size(10, 10) | border(1, var::border) | dsl::id<"c">,
+                             text<"t"> | fg(var::text_secondary) | dsl::id<"t">));
     check(same(find(r, "a").style().fill.color, th.accent), "bg(var::accent) resolves to the theme");
     check(same(find(r, "b").style().fill.color, th.accent.fade(0.5f)), "fade() multiplies alpha");
     check(same(find(r, "c").style().stroke.color, th.border), "tokens work in border colour");
@@ -108,23 +108,23 @@ static void test_tokens() {
     // A theme switch restyles the same tree with no view change.
     CascadeInput day{};
     day.theme = &themes::daylight;
-    const Node d = resolve(v(box() | bg(var::surface) | size(4, 4) | id<"s">), day);
+    const Node d = resolve(v(box() | bg(var::surface) | size(4, 4) | dsl::id<"s">), day);
     check(same(find(d, "s").style().fill.color, themes::daylight.surface), "tokens follow the theme");
 
     // Scoped override, alias, named tokens, and the loud unbound default.
     constexpr auto brand = var::named("brand");
-    const Node o = resolve(v(v(box() | size(4, 4) | bg(var::accent) | id<"in">,
-                               box() | size(4, 4) | bg(brand) | id<"named">)
+    const Node o = resolve(v(v(box() | size(4, 4) | bg(var::accent) | dsl::id<"in">,
+                               box() | size(4, 4) | bg(brand) | dsl::id<"named">)
                              | vars(var::accent = var::danger, brand = rgb<0x00D1B2>),
-                             box() | size(4, 4) | bg(var::accent) | id<"out">,
-                             box() | size(4, 4) | bg(brand) | id<"unbound">));
+                             box() | size(4, 4) | bg(var::accent) | dsl::id<"out">,
+                             box() | size(4, 4) | bg(brand) | dsl::id<"unbound">));
     check(same(find(o, "in").style().fill.color, th.danger), "vars() rebinds a role for the subtree");
     check(same(find(o, "out").style().fill.color, th.accent), "and only for the subtree");
     check(same(find(o, "named").style().fill.color, rgb<0x00D1B2>), "named tokens bind");
     check(same(find(o, "unbound").style().fill.color, rgb<0xFF00FF>), "an unbound named token is loud magenta");
 
     // A token inherited through text resolves in the CHILD's scope.
-    const Node s = resolve(v(v(text<"x"> | id<"x">) | vars(var::text_primary = rgb<0x123456>))
+    const Node s = resolve(v(v(text<"x"> | dsl::id<"x">) | vars(var::text_primary = rgb<0x123456>))
                            | fg(var::text_primary));
     check(same(find(s, "x").style().text.color, rgb<0x123456>),
           "an inherited token resolves where it lands, like a CSS custom property");
@@ -132,7 +132,7 @@ static void test_tokens() {
 
 static void test_variants() {
     section("state variants");
-    const Node tree = v(h(text<"Save">) | btn | id<"save">);
+    const Node tree = v(h(text<"Save">) | btn | dsl::id<"save">);
     CascadeInput in{};
 
     Node r = resolve(tree);
@@ -168,8 +168,8 @@ static void test_variants() {
 
     // Disabled beats pressed regardless of declaration order, and
     // propagates to descendants.
-    const Node dis = v(h(text<"x">) | btn | disabled() | id<"d">,
-                       v(box() | size(4, 4) | when(state::disabled, opacity(0.2f)) | id<"kid">) | disabled());
+    const Node dis = v(h(text<"x">) | btn | disabled() | dsl::id<"d">,
+                       v(box() | size(4, 4) | when(state::disabled, opacity(0.2f)) | dsl::id<"kid">) | disabled());
     CascadeInput p{};
     p.hovered = p.pressed = node_id("d");
     r = resolve(dis, p);
@@ -177,7 +177,7 @@ static void test_variants() {
     check(find(r, "kid").style().opacity == 0.2f, "disabled propagates to descendants");
 
     // Order independence: declare pressed BEFORE hovered.
-    const Node rev = v(box() | size(4, 4) | pressed(bg(colors::red)) | hovered(bg(colors::blue)) | id<"r">);
+    const Node rev = v(box() | size(4, 4) | pressed(bg(colors::red)) | hovered(bg(colors::blue)) | dsl::id<"r">);
     CascadeInput hp{};
     hp.hovered = hp.pressed = node_id("r");
     r = resolve(rev, hp);
@@ -188,7 +188,7 @@ static void test_variants() {
     const Node sel = v(box() | size(4, 4) | selected()
                        | when(state::selected, bg(colors::green))
                        | when(state::selected && state::hover, bg(colors::blue))
-                       | when(!state::selected, bg(colors::red)) | id<"s">);
+                       | when(!state::selected, bg(colors::red)) | dsl::id<"s">);
     r = resolve(sel);
     check(same(find(r, "s").style().fill.color, colors::green), "selected");
     CascadeInput hs{};
@@ -197,8 +197,8 @@ static void test_variants() {
     check(same(find(r, "s").style().fill.color, colors::blue), "selected && hover beats selected");
 
     // App flags.
-    const Node fl = v(box() | size(4, 4) | flag<2>() | when(state::flag<2>, bg(colors::red)) | id<"f">,
-                      box() | size(4, 4) | flag<2>(false) | when(state::flag<2>, bg(colors::red)) | id<"g">);
+    const Node fl = v(box() | size(4, 4) | flag<2>() | when(state::flag<2>, bg(colors::red)) | dsl::id<"f">,
+                      box() | size(4, 4) | flag<2>(false) | when(state::flag<2>, bg(colors::red)) | dsl::id<"g">);
     r = resolve(fl);
     check(same(find(r, "f").style().fill.color, colors::red), "flag<N> on");
     check(!find(r, "g").style().fill.visible(), "flag<N> off");
@@ -208,7 +208,7 @@ static void test_pointer_propagation() {
     section("hover propagates to ancestors; hover-only nodes");
     // A card with a hover look and a button inside it, neither id'd except
     // the button: hovering the button hovers the card too.
-    const Node tree = v(v(h(text<"go">) | id<"go">)
+    const Node tree = v(v(h(text<"go">) | dsl::id<"go">)
                         | pad(8) | hovered(bg(colors::red)));
     CascadeInput in{};
     in.hovered = node_id("go");
@@ -239,9 +239,9 @@ static void test_pointer_propagation() {
 static void test_groups() {
     section("groups");
     const Node tree = v(h(text<"Row">,
-                          text<">"> | fg(var::text_disabled) | group_hovered(fg(var::text_primary)) | id<"chev">)
-                        | group() | id<"row">,
-                        text<"far"> | group_hovered(fg(colors::red)) | id<"orphan">);
+                          text<">"> | fg(var::text_disabled) | group_hovered(fg(var::text_primary)) | dsl::id<"chev">)
+                        | group() | dsl::id<"row">,
+                        text<"far"> | group_hovered(fg(colors::red)) | dsl::id<"orphan">);
     Node r = resolve(tree);
     check(same(find(r, "chev").style().text.color, th.text_disabled), "group rest");
     CascadeInput in{};
@@ -270,7 +270,7 @@ static void test_responsive_and_theme() {
 
 static void test_runtime_elements() {
     section("runtime elements: text_owned and node()");
-    const Node t = v(text_owned("dyn") | hovered(fg(colors::red)) | id<"t">) | fg(colors::blue);
+    const Node t = v(text_owned("dyn") | hovered(fg(colors::red)) | dsl::id<"t">) | fg(colors::blue);
     Node r = resolve(t);
     check(same(find(r, "t").style().text.color, colors::blue), "owned text inherits");
     CascadeInput in{};
@@ -279,7 +279,7 @@ static void test_runtime_elements() {
     check(same(find(r, "t").style().text.color, colors::red), "owned text takes variants");
 
     const Node built = (v(text<"inner">) | hovered(bg(colors::red))).build();
-    const Node wrapped = v(node(built) | id<"w"> | pressed(bg(colors::blue)));
+    const Node wrapped = v(node(built) | dsl::id<"w"> | pressed(bg(colors::blue)));
     CascadeInput hp{};
     hp.hovered = hp.pressed = node_id("w");
     r = resolve(wrapped, hp);
@@ -291,7 +291,7 @@ static void test_classes() {
     section("classes compose");
     constexpr auto base = styles(pad(4), radius(4), hovered(bg(colors::red)));
     constexpr auto loud = styles(base, bg(colors::blue), transition());
-    const Node r = resolve(v(box() | size(4, 4) | loud | id<"l">));
+    const Node r = resolve(v(box() | size(4, 4) | loud | dsl::id<"l">));
     check(same(find(r, "l").style().fill.color, colors::blue), "nested class applies its base");
     check(find(r, "l").style().transition.on(), "class carries transition()");
     check(find(r, "l").style().layout.padding.top == 4.0f, "and the inner class's layout");
@@ -313,7 +313,7 @@ static void test_idempotent_and_overlay_sized() {
 static void test_transitions() {
     section("transitions");
     const Node tree = v(box() | size(20, 20) | bg(colors::black) | hovered(bg(colors::white))
-                        | transition() | id<"t">);
+                        | transition() | dsl::id<"t">);
     StyleMotion m;
     CascadeInput rest{};
     CascadeInput hover{};
@@ -385,13 +385,13 @@ static void test_transitions() {
         check(out_v > 0.0f && out_v < end_v, std::string(what) + " fades out instead of vanishing");
     };
     appears("a background on a bare row",
-            [] { return v(box() | size(20, 20) | hovered(bg(colors::red)) | transition() | id<"a">); },
+            [] { return v(box() | size(20, 20) | hovered(bg(colors::red)) | transition() | dsl::id<"a">); },
             [](const Style& s) { return s.fill.kind == FillKind::solid ? s.fill.color.a : 0.0f; });
     appears("a ring on a borderless control",
-            [] { return v(box() | size(20, 20) | hovered(border(2, colors::blue)) | transition() | id<"a">); },
+            [] { return v(box() | size(20, 20) | hovered(border(2, colors::blue)) | transition() | dsl::id<"a">); },
             [](const Style& s) { return s.stroke.width; });
     appears("an elevation shadow",
-            [] { return v(box() | size(20, 20) | bg(colors::white) | hovered(elevation(8)) | transition() | id<"a">); },
+            [] { return v(box() | size(20, 20) | bg(colors::white) | hovered(elevation(8)) | transition() | dsl::id<"a">); },
             [](const Style& s) { return s.shadow_count > 0 ? s.shadows[0].blur : 0.0f; });
 }
 
@@ -430,7 +430,7 @@ struct Hover {
     static Cmd update(Model& m, Clicked_) { ++m.clicks; return {}; }
     static Node view(const Model&) {
         return v(v(h(text<"Go">) | pad(10) | bg(var::surface) | hovered(bg(var::accent))
-                   | transition() | id<"go">)
+                   | transition() | dsl::id<"go">)
                  | pad(20) | hovered(bg(colors::red)) | grow())
              | size(300, 200);
     }

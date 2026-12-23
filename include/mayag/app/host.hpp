@@ -741,7 +741,10 @@ class window_host {
         // Looks, not frames (owes_frame() answers them from stored times):
         // the window is waiting on something (the GPU coming up) and will
         // want a redraw when it lands; look again soon.
-        if (window_redraw_pending()) sooner(ns{2'000'000});
+        if (window_redraw_pending()) {
+            if constexpr (platform::has<W, platform::cap::times_redraw>) sooner(window_.redraw_poll());
+            else sooner(ns{2'000'000});
+        }
         // Wayland wakes us through its fd. A window with none (Cocoa) has to
         // be asked: poll it often enough that input feels instant.
         if (!external_loop_ && !animating() && (poll_window_ || !children_.empty()))

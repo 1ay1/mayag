@@ -482,6 +482,12 @@ if(MAYAG_BUILD_TESTS)
     target_compile_options(mayag_pacing_tests PRIVATE ${MAYAG_WARNINGS})
     add_test(NAME mayag_pacing_tests COMMAND mayag_pacing_tests)
 
+    # Our stand-in for the macOS window shadow, against the system's profile.
+    add_executable(mayag_window_shadow_tests tests/test_window_shadow.cpp)
+    target_link_libraries(mayag_window_shadow_tests PRIVATE mayag)
+    target_compile_options(mayag_window_shadow_tests PRIVATE ${MAYAG_WARNINGS})
+    add_test(NAME mayag_window_shadow_tests COMMAND mayag_window_shadow_tests)
+
     # The world can't stall the UI: world effects run on the host's lane.
     add_executable(mayag_world_lane_tests tests/test_world_lane.cpp)
     target_link_libraries(mayag_world_lane_tests PRIVATE mayag)

@@ -29,6 +29,7 @@
 #include "concepts.hpp"   // check_capabilities
 #include "keys.hpp"
 #include "photon.hpp"
+#include "window_shadow.hpp"
 #include "images.hpp"
 #include "../backend/gpu_policy.hpp"
 
@@ -49,6 +50,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -379,6 +381,7 @@ class MacWindow {
 
     void close() {
         unenroll();
+        drop_shadow();
         if (view_ != nullptr) ti_slot(view_) = nullptr;   // the view may outlive us in AppKit's pools
         if (window_ != nullptr && primary_window() == window_) primary_window() = nullptr;
         if (window_ != nullptr) { objc::msg<void>(window_, objc::sel("close")); (void)take_close(window_); }
@@ -500,7 +503,7 @@ class MacWindow {
         // when you minimised it.
         if (open_) {
             const int bits = take_close(window_);
-            if (bits & close_done) open_ = false;                     // gone: the host stops
+            if (bits & close_done) { open_ = false; drop_shadow(); }  // gone: the host stops
             if (bits) out.push_back(CloseRequest{});                  // a request: the app decides
         }
         return out;
@@ -555,10 +558,16 @@ class MacWindow {
 
     // ── presentation ────────────────────────────────────────────────────
 
-    void present(const DrawList& dl, Color<Srgb> clear) {
+    /// The frame given away: `dl` comes back holding an older one's storage,
+    /// to clear() and fill. Saves a copy of the whole list a frame.
+    void present(DrawList&& dl, Color<Srgb> clear) { present(dl, clear, &dl); }
+
+    /// `give`: `dl` itself, when the caller is done with it -- the window
+    /// keeps the frame by trading storage with it instead of copying it.
+    void present(const DrawList& dl, Color<Srgb> clear, DrawList* give = nullptr) {
         const int w = static_cast<int>(size_.x * dpi_);
         const int h = static_cast<int>(size_.y * dpi_);
-        if (w <= 0 || h <= 0 || !visible_) return;   // nobody can see it: no work, no blocking
+        if (w <= 0 || h <= 0 || !visible_) { retry_at_ = {}; return; }   // nobody can see it: no work, no blocking
         sync_surface(clear);
 #if MAYAG_GPU_METAL
         if (gpu_enabled_) {
@@ -577,13 +586,30 @@ class MacWindow {
             // host sees frames_skipped move and keeps the refresh slot free
             // for the change that is coming (the shell's echo).
             if (last_had_frame_ && clear == last_clear_ && dl.same_as(last_list_) && !gpu_.needs_present()) {
+                retry_at_ = {};   // back to what the screen shows: nothing owed
                 ++frames_skipped_;
                 return;
             }
-            // false: the list changed but no pixel did (the damage keys) --
-            // nothing presented, the same as an identical list
-            if (!gpu_.submit(dl, clear, next_tag())) ++frames_skipped_;
-            last_list_.assign_from(dl); last_clear_ = clear; last_had_frame_ = true;
+            // Still nothing to draw into: asking would block input for up to
+            // a second, and again for every line of output. The frame stays
+            // owed, and the retry draws whatever is newest by then.
+            if (redraw_pending() && !may_ask_again(std::chrono::steady_clock::now())) return;
+            retry_at_ = {};
+            switch (gpu_.submit(dl, clear, next_tag(), last_had_frame_ ? &last_list_ : nullptr)) {
+                case backend::MetalDevice::Submit::drawn: break;
+                // the list changed but no pixel did (the damage keys):
+                // nothing presented, the same as an identical list
+                case backend::MetalDevice::Submit::unchanged: ++frames_skipped_; break;
+                // Nothing to draw into (the window server holds every
+                // drawable). The picture is still owed: wants_redraw() asks
+                // for it again, and last_list_ stays what the screen shows.
+                case backend::MetalDevice::Submit::no_drawable:
+                    retry_at_ = std::chrono::steady_clock::now() + kRetryFrame;
+                    return;
+            }
+            if (give != nullptr) last_list_.swap_commands(*give);
+            else last_list_.assign_from(dl);
+            last_clear_ = clear; last_had_frame_ = true;
             return;
         }
 #endif
@@ -611,6 +637,21 @@ class MacWindow {
 
     /// Frames not handed over because they matched what is on screen.
     [[nodiscard]] std::uint64_t frames_skipped() const noexcept { return frames_skipped_; }
+
+    /// A frame found no drawable and is still owed: draw it again now.
+    [[nodiscard]] bool wants_redraw() const noexcept {
+        if (!redraw_pending()) return false;
+        const auto now = std::chrono::steady_clock::now();
+        return now >= retry_at_ && may_ask_again(now);
+    }
+    /// How soon to look whether it can be drawn: a refresh while the stall is
+    /// young, then rarely (a display asleep for the night).
+    [[nodiscard]] std::chrono::nanoseconds redraw_poll() const noexcept {
+        return std::chrono::steady_clock::now() < retry_at_ + std::chrono::seconds{1} ? std::chrono::milliseconds{16}
+                                                                                      : std::chrono::milliseconds{100};
+    }
+    /// ...and will be, once there is something to draw into.
+    [[nodiscard]] bool redraw_pending() const noexcept { return retry_at_ != std::chrono::steady_clock::time_point{}; }
 
     /// The compositor's part of the look (WindowBackdrop): applied on the
     /// next present, which knows whether the window is see-through at all.
@@ -1055,9 +1096,9 @@ class MacWindow {
     ///                 corners are cut -- opaque otherwise, the fast path
     ///   corners       the layer cut round (continuous, like the system's),
     ///                 square in fullscreen and on a decorated window
-    ///   blur          WindowServer blurs what shows through (the private
-    ///                 CGS call Ghostty, kitty and iTerm2 use; looked up at
-    ///                 run time, so a system without it just stays sharp)
+    ///   blur          what shows through, blurred by the WindowServer: a
+    ///                 backdrop layer under the frame (blur_behind), or the
+    ///                 whole-window call where there is none
     /// Each is set only when it changes: a frame costs one styleMask read.
     void sync_surface(Color<Srgb> clear) {
         using namespace objc;
@@ -1065,7 +1106,7 @@ class MacWindow {
         const bool fullscreen = (msg<unsigned long>(window_, sel("styleMask")) & full) != 0;
         const float radius = fullscreen || decorated_ ? 0.0f : std::max(backdrop_.radius, 0.0f);
         const bool see_through = clear.a < 0.999f || radius > 0.0f;
-        id layer = msg<id>(view_, sel("layer"));
+        id layer = content_layer();
         const bool fresh = layer != surface_layer_;   // the GPU swapped the layer in: set it all again
         surface_layer_ = layer;
         if (see_through != translucent_ || fresh) {
@@ -1083,26 +1124,219 @@ class MacWindow {
         }
         if ((radius != applied_radius_ || fresh) && layer != nullptr) {
             applied_radius_ = radius;
-            msg<void>(layer, sel("setCornerRadius:"), static_cast<double>(radius));
-            msg<void>(layer, sel("setMasksToBounds:"), static_cast<BOOL>(radius > 0.0f ? YES : NO));
-            if (msg<BOOL>(layer, sel("respondsToSelector:"), sel("setCornerCurve:")))
-                msg<void>(layer, sel("setCornerCurve:"), nsstring("continuous"));
+            round_layer(layer, radius);
+            if (blur_layer_ != nullptr) round_layer(blur_layer_, radius);
             shadow_stale_ = 2;
         }
         // blur only where something shows through: a cut corner is clear
         const int blur = clear.a < 0.999f ? static_cast<int>(std::lround(std::max(backdrop_.blur, 0.0f))) : 0;
         if (blur != applied_blur_ || fresh) {
             applied_blur_ = blur;
-            using Conn = std::int32_t (*)();
-            using SetBlur = std::int32_t (*)(std::int32_t, std::int32_t, std::int32_t);
-            static const auto conn = reinterpret_cast<Conn>(dlsym(RTLD_DEFAULT, "CGSMainConnectionID"));
-            static const auto set_blur = reinterpret_cast<SetBlur>(dlsym(RTLD_DEFAULT, "CGSSetWindowBackgroundBlurRadius"));
-            if (conn != nullptr && set_blur != nullptr)
-                (void)set_blur(conn(), static_cast<std::int32_t>(msg<long>(window_, sel("windowNumber"))), blur);
+            if (!blur_behind(layer, blur)) blur_window(blur);
         }
         // the window's shadow follows its pixels' alpha: re-derive it once the
         // new shape has been drawn (this frame and the next)
         if (shadow_stale_ > 0) { --shadow_stale_; msg<void>(window_, sel("invalidateShadow")); }
+        sync_shadow(see_through && !decorated_ && !fullscreen, radius);
+    }
+
+    /// `ours`: the shadow is drawn once, into a still window under this one,
+    /// and the system's is off (see window_shadow.hpp for why and for how it
+    /// looks). A window that is not see-through has the system's: its shape
+    /// is known, and nothing is worked out per frame. MAYAG_SHADOW=system:
+    /// always the system's.
+    void sync_shadow(bool ours, float radius) {
+        using namespace objc;
+        static const bool off = [] { const char* e = std::getenv("MAYAG_SHADOW"); return e != nullptr && std::strcmp(e, "system") == 0; }();
+        if (off) return;
+        if (!ours) {
+            if (shadow_window_ != nullptr) { drop_shadow(); glint(false); msg<void>(window_, sel("setHasShadow:"), static_cast<BOOL>(YES)); }
+            return;
+        }
+        if (shadow_window_ == nullptr) {
+            if (!msg<BOOL>(window_, sel("isVisible"))) return;   // a child comes on screen when it is added
+            id w = msg<id>(msg_cls<id>(objc_getClass("NSWindow"), sel("alloc")), sel("initWithContentRect:styleMask:backing:defer:"),
+                           mayag_cgrect(0, 0, 100, 100), 0ul, 2ul, static_cast<BOOL>(NO));
+            if (w == nullptr) return;
+            msg<void>(w, sel("setReleasedWhenClosed:"), static_cast<BOOL>(NO));
+            msg<void>(w, sel("setOpaque:"), static_cast<BOOL>(NO));
+            msg<void>(w, sel("setBackgroundColor:"), msg_cls<id>(objc_getClass("NSColor"), sel("clearColor")));
+            msg<void>(w, sel("setHasShadow:"), static_cast<BOOL>(NO));
+            msg<void>(w, sel("setIgnoresMouseEvents:"), static_cast<BOOL>(YES));
+            msg<void>(w, sel("setExcludedFromWindowsMenu:"), static_cast<BOOL>(YES));
+            msg<void>(w, sel("setAnimationBehavior:"), 2l);          // none
+            msg<void>(w, sel("setAccessibilityElement:"), static_cast<BOOL>(NO));   // nothing to a screen reader or a window manager
+            msg<void>(w, sel("setCollectionBehavior:"), 8ul | 64ul);   // transient, ignores the window cycle
+            msg<void>(msg<id>(w, sel("contentView")), sel("setWantsLayer:"), static_cast<BOOL>(YES));
+            for (id& rim : shadow_rims_) {   // the content view's layer holds them
+                rim = msg_cls<id>(objc_getClass("CALayer"), sel("layer"));
+                msg<void>(rim, sel("setActions:"), no_actions());
+                msg<void>(msg<id>(msg<id>(w, sel("contentView")), sel("layer")), sel("addSublayer:"), rim);
+            }
+            shadow_window_ = w;
+            shadow_radius_ = -1.0f;
+        }
+        const bool redrawn = shadow_radius_ != radius || shadow_dpi_ != dpi_;
+        if (redrawn) {
+            shadow_radius_ = radius;
+            shadow_dpi_ = dpi_;
+            auto img = WindowShadow::image(radius, dpi_);
+            const auto side = static_cast<std::size_t>(img.side);
+            CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+            CGContextRef ctx = CGBitmapContextCreate(img.rgba.data(), side, side, 8, side * 4, rgb, mayag_cg_rgba8);
+            CGImageRef pic = ctx != nullptr ? CGBitmapContextCreateImage(ctx) : nullptr;
+            id layer = msg<id>(msg<id>(shadow_window_, sel("contentView")), sel("layer"));
+            msg<void>(layer, sel("setContents:"), reinterpret_cast<id>(pic));
+            msg<void>(layer, sel("setContentsScale:"), static_cast<double>(dpi_));
+            const double c = static_cast<double>(img.side / 2) / img.side;   // its middle pixel stretches, the rest stays as it is
+            msg<void>(layer, sel("setContentsCenter:"), mayag_cgrect(c, c, 1.0 / img.side, 1.0 / img.side));
+            if (pic != nullptr) CGImageRelease(pic);
+            if (ctx != nullptr) CGContextRelease(ctx);
+            CGColorSpaceRelease(rgb);
+            for (int i = 0; i < 2; ++i) {   // a hairline each, pixel by pixel out from the edge
+                id rim = shadow_rims_[i];
+                const double px = 1.0 / static_cast<double>(dpi_);
+                round_layer(rim, radius > 0.0f ? radius + static_cast<float>(i + 1) / dpi_ : 0.0f);
+                msg<void>(rim, sel("setMasksToBounds:"), static_cast<BOOL>(NO));
+                msg<void>(rim, sel("setBorderWidth:"), px);
+                border_color(rim, 0.0, WindowShadow::rim[i]);
+            }
+        }
+        // moving the window takes its child along; resizing it does not
+        const CGRect at = msg<CGRect>(window_, sel("frame"));
+        const double m = static_cast<double>(WindowShadow::margin);
+        const CGRect want = mayag_cgrect(at.origin.x - m, at.origin.y - m, at.size.width + 2 * m, at.size.height + 2 * m);
+        const CGRect is = msg<CGRect>(shadow_window_, sel("frame"));
+        if (is.origin.x != want.origin.x || is.origin.y != want.origin.y || is.size.width != want.size.width || is.size.height != want.size.height || redrawn) {
+            msg<void>(shadow_window_, sel("setFrame:display:"), want, static_cast<BOOL>(YES));
+            for (int i = 0; i < 2; ++i) {
+                const double o = (i + 1) / static_cast<double>(dpi_);
+                msg<void>(shadow_rims_[i], sel("setFrame:"), mayag_cgrect(m - o, m - o, at.size.width + 2 * o, at.size.height + 2 * o));
+            }
+        }
+        if (msg<id>(shadow_window_, sel("parentWindow")) == nullptr) {
+            glint(true);
+            msg<void>(window_, sel("setHasShadow:"), static_cast<BOOL>(NO));
+            msg<void>(window_, sel("addChildWindow:ordered:"), shadow_window_, -1l);   // NSWindowBelow
+        }
+    }
+    /// The light line the system's shadow puts inside the window's edge.
+    void glint(bool on) {
+        using namespace objc;
+        id layer = content_layer();
+        if (layer == nullptr) return;
+        border_color(layer, 1.0, WindowShadow::glint);
+        msg<void>(layer, sel("setBorderWidth:"), on ? 1.0 : 0.0);
+    }
+    static void border_color(id layer, double white, float alpha) {
+        using namespace objc;
+        id c = msg_cls<id>(objc_getClass("NSColor"), sel("colorWithWhite:alpha:"), white, static_cast<double>(alpha));
+        msg<void>(layer, sel("setBorderColor:"), msg<void*>(c, sel("CGColor")));
+    }
+    /// For a layer whose changes show at once: nothing of it glides.
+    static id no_actions() {
+        using namespace objc;
+        id still = msg_cls<id>(objc_getClass("NSMutableDictionary"), sel("dictionary"));
+        for (const char* key : {"bounds", "position", "contents", "contentsScale", "hidden", "filters", "cornerRadius", "opaque", "borderWidth", "borderColor"})
+            msg<void>(still, sel("setObject:forKey:"), msg_cls<id>(objc_getClass("NSNull"), sel("null")), nsstring(key));
+        return still;
+    }
+    void drop_shadow() {
+        using namespace objc;
+        if (shadow_window_ == nullptr) return;
+        if (window_ != nullptr) msg<void>(window_, sel("removeChildWindow:"), shadow_window_);
+        msg<void>(shadow_window_, sel("close"));
+        msg<void>(shadow_window_, sel("release"));
+        shadow_window_ = nullptr;
+    }
+
+    /// The layer the frames go to: the view's own, until blur_behind puts
+    /// one around it.
+    [[nodiscard]] id content_layer() const {
+#if MAYAG_GPU_METAL
+        if (gpu_enabled_) return gpu_.layer();
+#endif
+        return objc::msg<id>(view_, objc::sel("layer"));
+    }
+
+    static void round_layer(id layer, float radius) {
+        using namespace objc;
+        msg<void>(layer, sel("setCornerRadius:"), static_cast<double>(radius));
+        msg<void>(layer, sel("setMasksToBounds:"), static_cast<BOOL>(radius > 0.0f ? YES : NO));
+        if (msg<BOOL>(layer, sel("respondsToSelector:"), sel("setCornerCurve:")))
+            msg<void>(layer, sel("setCornerCurve:"), nsstring("continuous"));
+    }
+
+    /// The WindowServer's blur for a whole window: the private call Ghostty,
+    /// kitty and iTerm2 use, looked up at run time.
+    void blur_window(int radius) {
+        using namespace objc;
+        using Conn = std::int32_t (*)();
+        using SetBlur = std::int32_t (*)(std::int32_t, std::int32_t, std::int32_t);
+        static const auto conn = reinterpret_cast<Conn>(dlsym(RTLD_DEFAULT, "CGSMainConnectionID"));
+        static const auto set_blur = reinterpret_cast<SetBlur>(dlsym(RTLD_DEFAULT, "CGSSetWindowBackgroundBlurRadius"));
+        if (conn != nullptr && set_blur != nullptr)
+            (void)set_blur(conn(), static_cast<std::int32_t>(msg<long>(window_, sel("windowNumber"))), radius);
+    }
+
+    /// Blur what is behind the window with a CABackdropLayer under the frame
+    /// (what NSVisualEffectView is made of): a gaussian, `radius` points its
+    /// sigma. False: not to be had here, blur_window() has to do.
+    ///
+    /// blur_window()'s blur is worked out again, all of it, on every frame
+    /// presented: a spinner's one cell cost the WindowServer as much as a
+    /// new screen. On an M1, a 1620x1000 pt window changing 60 times a
+    /// second, the GPU drew 1.3-1.7 W; with this layer 0.6 W, and 0.45 W
+    /// with no blur at all. (Taken at a quarter of the resolution, which a
+    /// blur this wide doesn't show.) MAYAG_BLUR=window: the old way.
+    [[nodiscard]] bool blur_behind(id content, int radius) {
+        using namespace objc;
+        static const bool off = [] { const char* e = std::getenv("MAYAG_BLUR"); return e != nullptr && std::strcmp(e, "window") == 0; }();
+        if (off || !gpu_enabled_ || content == nullptr) return false;
+        if (blur_layer_ == nullptr && radius <= 0) return true;   // never asked for: the frame's layer stays the view's own
+        const Class layer_class = objc_getClass("CABackdropLayer"), filter_class = objc_getClass("CAFilter");
+        const auto number = [](double v) { return msg_cls<id>(objc_getClass("NSNumber"), sel("numberWithDouble:"), v); };
+        id filter = nullptr;
+        if (radius > 0) {
+            if (layer_class == nullptr || filter_class == nullptr ||
+                class_getClassMethod(filter_class, sel("filterWithType:")) == nullptr) return false;
+            filter = msg_cls<id>(filter_class, sel("filterWithType:"), nsstring("gaussianBlur"));
+            if (filter == nullptr) return false;
+            msg<void>(filter, sel("setValue:forKey:"), number(radius), nsstring("inputRadius"));
+            msg<void>(filter, sel("setValue:forKey:"), number(1), nsstring("inputNormalizeEdges"));   // no dark rim
+        }
+        const Class tx = objc_getClass("CATransaction");
+        msg_cls<void>(tx, sel("begin"));
+        msg_cls<void>(tx, sel("setDisableActions:"), static_cast<BOOL>(YES));
+        if (blur_layer_ == nullptr) {
+            // the view's layer holds two now: the blur, and over it the frame
+            id host = msg_cls<id>(objc_getClass("CALayer"), sel("layer"));
+            blur_layer_ = msg_cls<id>(layer_class, sel("layer"));   // the host's, and the host is the view's
+            msg<void>(blur_layer_, sel("setValue:forKey:"), number(1), nsstring("windowServerAware"));
+            msg<void>(blur_layer_, sel("setValue:forKey:"), number(0.25), nsstring("scale"));
+            // resized with the view, at once: nothing here is to glide
+            id still = no_actions();
+            const CGRect all = msg<CGRect>(view_, sel("bounds"));
+            // the host first: setLayer: takes the old layer out of wherever
+            // it is, and the view's was the only hold on it
+            msg<id>(content, sel("retain"));
+            msg<void>(view_, sel("setLayer:"), host);
+            msg<void>(host, sel("setFrame:"), all);
+            for (id l : {blur_layer_, content}) {
+                msg<void>(host, sel("addSublayer:"), l);
+                msg<void>(l, sel("setDelegate:"), static_cast<id>(nullptr));
+                msg<void>(l, sel("setActions:"), still);
+                msg<void>(l, sel("setFrame:"), all);
+                msg<void>(l, sel("setAutoresizingMask:"), 2u | 16u);   // width | height
+            }
+            msg<void>(content, sel("release"));
+            round_layer(blur_layer_, applied_radius_);
+        }
+        msg<void>(blur_layer_, sel("setHidden:"), static_cast<BOOL>(radius > 0 ? NO : YES));
+        if (filter != nullptr)
+            msg<void>(blur_layer_, sel("setFilters:"), msg_cls<id>(objc_getClass("NSArray"), sel("arrayWithObject:"), filter));
+        msg_cls<void>(tx, sel("commit"));
+        return true;
     }
 
     /// Blit the RGBA8 framebuffer into the layer via a CGImage.
@@ -1480,7 +1714,11 @@ class MacWindow {
     WindowBackdrop backdrop_{};      ///< what the app asks for
     bool  translucent_ = false;      ///< window and layer are non-opaque now
     float applied_radius_ = 0.0f;    ///< the layer's corner radius now
-    int   applied_blur_ = 0;         ///< the WindowServer's blur radius now
+    int   applied_blur_ = 0;         ///< the blur's radius now
+    id    blur_layer_ = nullptr;     ///< blur_behind's backdrop, once there is one
+    id    shadow_window_ = nullptr;  ///< sync_shadow's window, while the shadow is ours
+    id    shadow_rims_[2] = {};      ///< the dark lines round the edge, in it
+    float shadow_radius_ = -1.0f, shadow_dpi_ = 0.0f;   ///< what its picture was drawn for
     id    surface_layer_ = nullptr;  ///< the layer those were applied to (the GPU swaps it)
     CGPoint press_at_{};             ///< the last left press, in window points (begin_move)
     double  press_time_ = 0.0;       ///< ... and its timestamp
@@ -1910,6 +2148,19 @@ class MacWindow {
     Color<Srgb> last_clear_{};
     bool        last_had_frame_ = false;
 #endif
+    static constexpr std::chrono::milliseconds kRetryFrame{16};
+    static constexpr std::chrono::milliseconds kRetryBlind{3000};
+    /// May nextDrawable be asked again after it had none? Once the display has
+    /// given one back, or after kRetryBlind in case none ever reports.
+    [[nodiscard]] bool may_ask_again(std::chrono::steady_clock::time_point now) const noexcept {
+#if MAYAG_GPU_METAL
+        return gpu_.drawable_returned() || now >= retry_at_ + kRetryBlind;
+#else
+        (void)now;
+        return true;
+#endif
+    }
+    std::chrono::steady_clock::time_point retry_at_{};   ///< a frame found no drawable: when to ask again
     std::uint64_t frames_skipped_ = 0;   ///< identical frames not resubmitted
 
     /// Cached across frames; rebuilt only when the surface resizes.
@@ -1939,6 +2190,7 @@ static_assert(check_capabilities<MacWindow, caps<cap::replaces_queued_frames, ca
                                                         cap::counts_latch_misses, cap::reports_display_timing, cap::fullscreens,
                                                         cap::manages_itself, cap::shapes_backdrop, cap::uploads_images, cap::patches_images,
                                                         cap::moves_image_rows, cap::shares_event_queue, cap::takes_text_input,
-                                                        cap::measures_photons>>());
+                                                        cap::measures_photons, cap::asks_for_redraw, cap::owes_redraw,
+                                                        cap::times_redraw>>());
 
 }  // namespace mayag::platform

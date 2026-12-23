@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -134,8 +135,10 @@ class Headless {
     /// through the real backend (Metal, offscreen, at the window's pixel
     /// size): the GPU's own time of each run, ms, sorted. What a frame
     /// costs the GPU can't be seen from the software raster this window
-    /// shades with. Empty without a GPU backend here.
-    [[nodiscard]] std::vector<double> gpu_replay(int runs) {
+    /// shades with. Empty without a GPU backend here. `gap`: idle time
+    /// before each run. Back to back the GPU clocks up; paced as a window's
+    /// frames are, it runs at the clocks a window gets.
+    [[nodiscard]] std::vector<double> gpu_replay(int runs, std::chrono::milliseconds gap = {}) {
         std::vector<double> ms;
 #if MAYAG_GPU_METAL
         if (!gpu_) {
@@ -146,6 +149,7 @@ class Headless {
         if (atlas_sync_) atlas_sync_(*gpu_);
         const int w = static_cast<int>(size_.x * dpi_), h = static_cast<int>(size_.y * dpi_);
         for (int i = 0; i < runs + 3; ++i) {   // three to warm up: pipeline, atlas, clocks
+            if (gap.count() > 0) std::this_thread::sleep_for(gap);
             (void)gpu_->render_offscreen(last_, last_clear_, w, h);
             if (i >= 3) ms.push_back(gpu_->last_gpu_ms());
         }
@@ -241,7 +245,7 @@ class Headless {
     [[nodiscard]] std::vector<std::string> clipboard_types() const {
         std::vector<std::string> out;
         for (const auto& it : clip_items_) out.push_back(it.mime);
-        if (!clipboard_.empty() && std::ranges::find(out, "text/plain") == out.end()) out.emplace_back("text/plain");
+        if (!clipboard_.empty() && std::ranges::find(out, std::string_view{"text/plain"}) == out.end()) out.emplace_back("text/plain");
         return out;
     }
     /// The data of one type, now (a headless clipboard is always "ours").

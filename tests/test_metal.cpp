@@ -520,6 +520,135 @@ int main() {
         check(none_after_same, "...and a frame identical to the last re-shades nothing");
     }
 
+    // A partial redraw uploads only the instances that reach the damage.
+    // Leaving one out that does is a hole in the picture, so: a crowded
+    // random screen (text-sized boxes, shadows that reach past their rects,
+    // lines, clips), a little of it changed each frame, against a full draw.
+    section("a partial redraw uploads what it needs, and all of it");
+    {
+        std::uint32_t seed = 4242;
+        const auto rnd = [&](int n) { seed = seed * 1664525u + 1013904223u; return static_cast<float>((seed >> 8) % static_cast<std::uint32_t>(n)); };
+        backend::MetalDevice kept;
+        check(kept.init_offscreen(), "a device for the kept canvas");
+        const auto screen = [&](std::uint32_t s, int changed) {
+            DrawList dl;
+            seed = s;
+            dl.fill_rect(Rect{0, 0, w, h}, rgb<0x101418>);
+            for (int i = 0; i < 900; ++i) {
+                const Vec2 at{rnd(w), rnd(h)};
+                const bool lit = i == changed;
+                switch (static_cast<int>(rnd(8))) {
+                    case 0: dl.shadow(Rect{at, Vec2{24, 12}}, Shadow{.blur = 2.0f + rnd(6), .color = Color<Srgb>{0, 0, 0, lit ? 0.9f : 0.4f}}, Corners{3, 3, 3, 3}); break;
+                    case 1: dl.line(at, Vec2{at.x + rnd(40), at.y + rnd(40)}, 1.0f + rnd(3), lit ? rgb<0xFFFFFF> : rgb<0x7C3AED>); break;
+                    case 2:
+                        dl.push_clip(Rect{at, Vec2{20, 20}});
+                        dl.fill_rect(Rect{at, Vec2{60, 9}}, lit ? rgb<0xFFFFFF> : rgb<0x22C55E>);
+                        dl.pop_clip();
+                        break;
+                    default: dl.fill_rect(Rect{at, Vec2{7, 13}}, lit ? rgb<0xFFFFFF> : rgb<0x3B82F6>, Corners{2, 2, 2, 2}); break;
+                }
+            }
+            return dl;
+        };
+        bool exact = true;
+        int partials = 0;
+        std::uint64_t sent = 0, had = 0;
+        for (std::uint32_t round = 0; round < 8; ++round) {
+            (void)kept.render_offscreen_damaged(screen(round + 1, -1), clear, w, h);
+            for (int k = 0; k < 12; ++k) {
+                const DrawList dl = screen(round + 1, k * 71);
+                Rect drawn{};
+                const auto d = kept.render_offscreen_damaged(dl, clear, w, h, &drawn);
+                if (!drawn.empty() && drawn.size.x * drawn.size.y < static_cast<float>(w * h)) {
+                    ++partials;
+                    sent += kept.last_uploaded();
+                    had += dl.size();
+                }
+                exact = exact && !d.empty() && d == gpu.render_offscreen(dl, clear, w, h);
+            }
+        }
+        std::printf("       %d partial redraws sent %.0f%% of their instances\n", partials,
+                    had > 0 ? 100.0 * static_cast<double>(sent) / static_cast<double>(had) : 0.0);
+        check(exact, "96 changed frames: every pixel equals a full draw");
+        check(partials > 40 && sent < had, "...and the partial ones sent fewer instances than the frame has");
+        // the same full frame again: one pixel is redrawn to copy it out
+        const DrawList still = screen(3, -1);
+        (void)kept.render_offscreen_damaged(still, clear, w, h);
+        (void)kept.render_offscreen_damaged(still, clear, w, h);
+        check(kept.last_uploaded() < 40, "a one-pixel redraw of a crowded frame sends a handful of instances");
+    }
+
+    // The window hands submit() the frame before, and the damage is worked
+    // out from what differs. The keys must be the ones hashing the whole
+    // frame gives, whatever changed: a colour, a thing added or taken away
+    // at any depth, a clip moved, nothing at all.
+    section("damage stepped from the last frame is the damage hashed whole");
+    {
+        std::uint32_t seed = 99;
+        const auto rnd = [&](int n) { seed = seed * 1664525u + 1013904223u; return static_cast<int>((seed >> 8) % static_cast<std::uint32_t>(n)); };
+        struct Item { float x, y; int kind; std::uint32_t tint; };
+        const auto draw = [&](const std::vector<Item>& items) {
+            DrawList dl;
+            dl.fill_rect(Rect{0, 0, 1600, 1000}, rgb<0x101418>);
+            for (const Item& it : items) {
+                const Color<Srgb> c{static_cast<float>(it.tint % 7) / 7.0f, static_cast<float>(it.tint % 5) / 5.0f, 0.5f, it.tint % 3 == 0 ? 0.5f : 1.0f};
+                if (it.kind == 0) { dl.push_clip(Rect{it.x, it.y, 30, 30}); dl.fill_rect(Rect{it.x, it.y, 90, 12}, c); dl.pop_clip(); }
+                else if (it.kind == 1) dl.shadow(Rect{it.x, it.y, 20, 20}, Shadow{.blur = 5.0f, .color = c}, Corners{4});
+                else dl.fill_rect(Rect{it.x, it.y, 8, 15}, c);
+            }
+            return dl;
+        };
+        const auto none = [](std::uint32_t) { return std::uint64_t{0}; };
+        bool same = true;
+        int stepped = 0, frames = 0;
+        for (int round = 0; round < 20; ++round) {
+            std::vector<Item> items;
+            for (int i = 0; i < 1500; ++i)
+                items.push_back({static_cast<float>(rnd(1600)), static_cast<float>(rnd(1000)), rnd(12), static_cast<std::uint32_t>(rnd(1000))});
+            DrawList prev = draw(items);
+            std::vector<std::uint64_t> keys, want;
+            backend::Tiled::DamageScratch scratch;
+            backend::Tiled::damage_keys(prev, 1600, 1000, clear, 1, none, keys, scratch);
+            for (int k = 0; k < 40; ++k) {
+                for (int edits = rnd(4); edits > 0 && !items.empty(); --edits) {
+                    const auto at = static_cast<std::size_t>(rnd(static_cast<int>(items.size())));
+                    switch (rnd(5)) {
+                        case 0: items.erase(items.begin() + static_cast<std::ptrdiff_t>(at)); break;
+                        case 1: items.insert(items.begin() + static_cast<std::ptrdiff_t>(at), Item{static_cast<float>(rnd(1600)), static_cast<float>(rnd(1000)), rnd(4), 5}); break;
+                        case 2: items[at].x += 3; break;
+                        case 3: items.push_back({static_cast<float>(rnd(1600)), 990, 3, static_cast<std::uint32_t>(k)}); break;
+                        default: ++items[at].tint; break;
+                    }
+                }
+                DrawList next = draw(items);
+                backend::Tiled::damage_keys(next, 1600, 1000, clear, 1, none, want, scratch);
+                ++frames;
+                if (backend::Tiled::damage_update(next, prev, 1600, 1000, clear, 1, none, keys, scratch)) { ++stepped; same = same && keys == want; }
+                else keys = want;
+                prev = std::move(next);
+            }
+        }
+        std::printf("       %d of %d frames stepped\n", stepped, frames);
+        check(same, "800 random edits: every tile's key equals the whole frame's hash");
+        check(stepped > frames / 3, "...and a good part of them were stepped, not hashed whole");
+
+        // and the pixels, through the device
+        backend::MetalDevice kept;
+        check(kept.init_offscreen(), "a device for the stepped canvas");
+        DrawList prev = build_scene(w, h);
+        (void)kept.render_offscreen_damaged(prev, clear, w, h);
+        bool exact = true, used = false;
+        for (int k = 0; k < 10; ++k) {
+            DrawList dl = build_scene(w, h);
+            if (k % 3 != 0) dl.fill_rect(Rect{static_cast<float>(20 + 30 * k), 150, 9, 18}, rgb<0xF59E0B>);
+            const auto d = kept.render_offscreen_damaged(dl, clear, w, h, nullptr, &prev);
+            used = used || kept.last_stepped();
+            exact = exact && !d.empty() && d == gpu.render_offscreen(dl, clear, w, h);
+            prev = std::move(dl);
+        }
+        check(exact && used, "a small box coming, moving and going: stepped, and every pixel equals a full draw");
+    }
+
     std::printf("\n%s  %d checks, %d failures\n",
                 failures == 0 ? "PASS" : "FAIL", checks, failures);
     return failures == 0 ? 0 : 1;

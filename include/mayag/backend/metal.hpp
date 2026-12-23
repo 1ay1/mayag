@@ -230,6 +230,13 @@ class PresentSink {
         return std::exchange(done_, {});
     }
 
+    /// Drawables the display has given back so far (shown or replaced). It
+    /// moving is the sign that nextDrawable has one to hand out again.
+    [[nodiscard]] std::uint64_t returned() {
+        std::lock_guard lock{m_};
+        return returned_;
+    }
+
   private:
     struct Descriptor {
         unsigned long reserved;
@@ -258,6 +265,7 @@ class PresentSink {
         const double t   = mtl::msg<double>(drawable, mtl::sel("presentedTime"));
         const auto   did = mtl::msg<unsigned long>(drawable, mtl::sel("drawableID"));
         std::lock_guard lock{s->m_};
+        ++s->returned_;
         for (auto it = s->pending_.begin(); it != s->pending_.end(); ++it) {
             if (it->first != did) continue;
             it->second.presented_s = t;
@@ -271,6 +279,7 @@ class PresentSink {
     std::mutex                                         m_;
     std::vector<std::pair<unsigned long, Presented>>   pending_;
     std::vector<Presented>                             done_;
+    std::uint64_t                                      returned_ = 0;
 };
 
 /// A Metal rendering device bound to a CAMetalLayer.
@@ -394,9 +403,22 @@ class MetalDevice {
         return c != nullptr && mtl::msg<std::uint64_t>(c, mtl::sel("status")) < 4;   // < MTLCommandBufferStatusCompleted
     }
 
+    /// What became of a submitted frame.
+    enum class Submit : std::uint8_t {
+        drawn,         ///< on its way to the screen
+        unchanged,     ///< no pixel would differ: nothing drawn or presented
+        no_drawable,   ///< nothing to draw into: the frame is still OWED, ask again
+    };
+    /// After no_drawable: has the display given one back since? Asking
+    /// nextDrawable before that blocks the caller for up to a second.
+    [[nodiscard]] bool drawable_returned() const { return sink_ == nullptr || sink_->returned() != returned_before_; }
+
     /// Render one frame: one draw call per batch, each with its own scissor.
-    /// Returns false when nothing on screen would change (no tile's inputs
-    /// moved): nothing was drawn or presented.
+    ///
+    /// The drawables come back from ANOTHER PROCESS, the window server. When
+    /// it holds them all (a display asleep or unplugged, a stall) nextDrawable
+    /// gives up after a second and there is none: no_drawable, which is not
+    /// `unchanged` -- taking one for the other left the old picture up.
     ///
     /// The earlier version issued a single draw for the whole list and never
     /// set a scissor rect. That is wrong in a way nothing catches: a scroll
@@ -414,21 +436,30 @@ class MetalDevice {
     /// an M1 at the clocks a light load runs it, 3-8 ms of GPU a frame).
     /// Bit-identical to drawing it all: every pixel is the same function of
     /// the same inputs. MAYAG_GPU_DAMAGE=0 draws every pixel every frame.
-    [[nodiscard]] bool submit(const DrawList& list, Color<Srgb> clear, FrameTag tag = {}) {
+    ///
+    /// `prev`: the list of the last submit that came back drawn or unchanged,
+    /// if the caller still has it: the damage is then found from what differs
+    /// between the two instead of by hashing the whole frame.
+    [[nodiscard]] Submit submit(const DrawList& list, Color<Srgb> clear, FrameTag tag = {}, const DrawList* prev = nullptr) {
         using namespace mtl;
         AutoreleasePool pool;
-        if (!valid_ || list.empty()) { canvas_ok_ = false; present_empty(clear, tag); return true; }
+        if (!valid_) return Submit::unchanged;
+        if (list.empty()) { canvas_ok_ = false; return present_empty(clear, tag) ? Submit::drawn : Submit::no_drawable; }
 
         const double t0 = gpu_timing() ? host_seconds() : 0.0;
         const int pw = static_cast<int>(std::lround(viewport_.x * dpi_)), ph = static_cast<int>(std::lround(viewport_.y * dpi_));
         Rect region{0.0f, 0.0f, static_cast<float>(pw), static_cast<float>(ph)};
         if (damage_on()) {
-            const auto r = damage_region(list, clear, pw, ph);
-            if (!r) return false;   // every tile as it is on screen
+            const auto r = damage_region(list, clear, pw, ph, prev);
+            if (!r) {   // every tile as it is on screen
+                content_changed_ = false;   // the keys saw the textures too: what changed in them doesn't show
+                accept_keys();
+                return Submit::unchanged;
+            }
             region = *r;
         }
-        id drawable = msg<id>(layer_, sel("nextDrawable"));
-        if (drawable == nullptr) return false;   // display disconnected mid-frame
+        id drawable = next_drawable();
+        if (drawable == nullptr) return Submit::no_drawable;
         const double t1 = gpu_timing() ? host_seconds() : 0.0;
         track(drawable, tag);
 
@@ -437,7 +468,7 @@ class MetalDevice {
                                          static_cast<int>(msg<std::uint64_t>(texture, sel("height"))))) {
             if (!canvas_ok_) region = Rect{0.0f, 0.0f, static_cast<float>(pw), static_cast<float>(ph)};
             encode_pass(canvas_, list, clear, viewport_.x * dpi_, viewport_.y * dpi_, drawable, /*wait=*/false, &region, texture);
-            keys_.swap(next_keys_);
+            accept_keys();
             canvas_ok_ = true;
             damage_px_ += static_cast<double>(region.size.x) * region.size.y;
         } else {
@@ -458,7 +489,7 @@ class MetalDevice {
                 damage_px_ = 0.0;
             }
         }
-        return true;
+        return Submit::drawn;
     }
 
     // MAYAG_GPU_TIMING=1: where a frame's time goes, once a second.
@@ -478,12 +509,19 @@ class MetalDevice {
     /// whose keys moved, as one rect (the whole frame when the canvas can't
     /// vouch for anything); nullopt when no tile changed. The new keys wait
     /// in next_keys_ for the frame to be drawn.
-    [[nodiscard]] std::optional<Rect> damage_region(const DrawList& list, Color<Srgb> clear, int pw, int ph) {
+    [[nodiscard]] std::optional<Rect> damage_region(const DrawList& list, Color<Srgb> clear, int pw, int ph, const DrawList* prev = nullptr) {
         const Rect whole{0.0f, 0.0f, static_cast<float>(pw), static_cast<float>(ph)};
-        Tiled::damage_keys(list, pw, ph, clear, atlas_epoch_,
-                           [this](std::uint32_t t) { const auto it = tex_version_.find(t); return it == tex_version_.end() ? std::uint64_t{0} : it->second; },
-                           next_keys_);
-        if (!canvas_ok_ || canvas_w_ != pw || canvas_h_ != ph || keys_.size() != next_keys_.size()) return whole;
+        const auto version = [this](std::uint32_t t) { const auto it = tex_version_.find(t); return it == tex_version_.end() ? std::uint64_t{0} : it->second; };
+        const bool kept = canvas_ok_ && canvas_w_ == pw && canvas_h_ == ph;
+        next_basis_ = KeyBasis{clear, atlas_epoch_, tex_serial_};
+        bool stepped = false;
+        if (kept && prev != nullptr && next_basis_ == basis_) {
+            next_keys_ = keys_;
+            stepped = Tiled::damage_update(list, *prev, pw, ph, clear, atlas_epoch_, version, next_keys_, damage_scratch_);
+        }
+        last_stepped_ = stepped;
+        if (!stepped) Tiled::damage_keys(list, pw, ph, clear, atlas_epoch_, version, next_keys_, damage_scratch_);
+        if (!kept || keys_.size() != next_keys_.size()) return whole;
         const int tiles_x = (pw + tile_size - 1) / tile_size;
         int x0 = 1 << 30, y0 = 1 << 30, x1 = -1, y1 = -1;
         for (std::size_t i = 0; i < next_keys_.size(); ++i)
@@ -500,13 +538,14 @@ class MetalDevice {
     /// render_offscreen through the window's damage path: a canvas kept from
     /// call to call, only the tiles that changed re-shaded, then read back.
     /// What a test holds against a full draw of the same list (they must be
-    /// identical); `drawn` gets the region re-shaded (empty: none).
+    /// identical); `drawn` gets the region re-shaded (empty: none). `prev`:
+    /// the list of the call before, as submit()'s.
     [[nodiscard]] std::vector<std::uint8_t>
-    render_offscreen_damaged(const DrawList& list, Color<Srgb> clear, int w, int h, Rect* drawn = nullptr) {
+    render_offscreen_damaged(const DrawList& list, Color<Srgb> clear, int w, int h, Rect* drawn = nullptr, const DrawList* prev = nullptr) {
         using namespace mtl;
         AutoreleasePool pool;
         if (device_ == nullptr || w <= 0 || h <= 0 || !ensure_canvas(w, h)) return {};
-        const auto r = damage_region(list, clear, w, h);
+        const auto r = damage_region(list, clear, w, h, prev);
         if (drawn != nullptr) *drawn = r ? *r : Rect{};
         id desc = msg_cls<id>(objc_getClass("MTLTextureDescriptor"), sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
                               pixel_format_bgra8_srgb, static_cast<std::uint64_t>(w), static_cast<std::uint64_t>(h), static_cast<BOOL>(NO));
@@ -522,7 +561,7 @@ class MetalDevice {
         // nothing new: a one-pixel redraw of what is there, to copy the canvas out
         Rect region = r ? *r : Rect{0.0f, 0.0f, 1.0f, 1.0f};
         encode_pass(canvas_, list, clear, static_cast<float>(w), static_cast<float>(h), nullptr, /*wait=*/true, &region, out);
-        if (r) keys_.swap(next_keys_);
+        accept_keys();
         canvas_ok_ = true;
         viewport_ = saved_vp;
         dpi_ = saved_dpi;
@@ -547,7 +586,7 @@ class MetalDevice {
                      const Rect* region = nullptr, id copy_to = nullptr) {
         using namespace mtl;
 
-        upload_instances(list);
+        upload_draws(list, vw, vh, region);
 
         id desc = msg_cls<id>(objc_getClass("MTLRenderPassDescriptor"),
                               sel("renderPassDescriptor"));
@@ -628,24 +667,8 @@ class MetalDevice {
                       instance_buffer_, static_cast<std::uint64_t>(0), static_cast<std::uint64_t>(0));
         }
 
-        std::uint32_t draws = 0;
-        for (const Batch& batch : list.batches()) {
-            if (batch.count == 0) continue;
-
-            // Metal validates scissor rects against the drawable and aborts
-            // the process on a violation, so clamping is a hard requirement
-            // rather than defensive tidiness: the draw list's default clip is
-            // an infinite rect, and an unbounded one resizes to garbage.
-            const auto sc = clamp_scissor(batch.clip, vw, vh);
-            if (!sc) continue;    // fully offscreen — nothing to draw
-            ScissorRect cut = *sc;
-            if (region != nullptr) {   // only the damage
-                const std::uint64_t x0 = std::max(cut.x, rx0), y0 = std::max(cut.y, ry0);
-                const std::uint64_t x1 = std::min(cut.x + cut.w, rx1), y1 = std::min(cut.y + cut.h, ry1);
-                if (x1 <= x0 || y1 <= y0) continue;
-                cut = ScissorRect{x0, y0, x1 - x0, y1 - y0};
-            }
-            msg<void>(enc, sel("setScissorRect:"), cut);
+        for (const Draw& batch : draws_) {
+            msg<void>(enc, sel("setScissorRect:"), batch.cut);
             if (batch.texture != 0) {
                 const auto img = images_.find(batch.texture);
                 id want = img != images_.end() ? img->second.texture : fallback_image;
@@ -660,7 +683,6 @@ class MetalDevice {
                       static_cast<std::uint64_t>(0), static_cast<std::uint64_t>(4),
                       static_cast<std::uint64_t>(batch.count),
                       static_cast<std::uint64_t>(batch.first));
-            ++draws;
         }
 
         msg<void>(enc, sel("endEncoding"));
@@ -681,7 +703,7 @@ class MetalDevice {
             last_gpu_ms_ = (msg<double>(cmd, sel("GPUEndTime")) - msg<double>(cmd, sel("GPUStartTime"))) * 1e3;
         }
 
-        last_draw_calls_ = draws;
+        last_draw_calls_ = static_cast<std::uint32_t>(draws_.size());
         last_instances_  = static_cast<std::uint32_t>(list.size());
     }
 
@@ -1143,9 +1165,18 @@ class MetalDevice {
         return pipeline_ != nullptr;
     }
 
-    void upload_instances(const DrawList& list) {
+    /// One draw call: `count` instances from `first` in this frame's buffer.
+    struct Draw { std::uint32_t first, count, texture; ScissorRect cut; };
+
+    /// Write the frame's instances to this frame's buffer and work out its
+    /// draw calls (draws_). When only part of the frame is redrawn, only what
+    /// can reach that part goes over: a blinking cursor uploads, and runs the
+    /// vertex shader for, the few instances around it, not a screen of text.
+    void upload_draws(const DrawList& list, float vw, float vh, const Rect* region) {
         using namespace mtl;
         const std::size_t bytes = list.size() * sizeof(Instance);
+        draws_.clear();
+        last_uploaded_ = 0;
 
         // A RING of instance buffers, one per frame that may be in flight.
         //
@@ -1183,8 +1214,58 @@ class MetalDevice {
         instance_capacity_ = s.capacity;
         if (instance_buffer_ == nullptr) return;
 
-        void* dst = msg<void*>(instance_buffer_, sel("contents"));
-        if (dst != nullptr) std::memcpy(dst, list.instances().data(), bytes);
+        auto* dst = static_cast<std::byte*>(msg<void*>(instance_buffer_, sel("contents")));
+        if (dst == nullptr) return;
+        const auto& insts = list.instances();
+        const bool part = region != nullptr && (region->left() > 0.0f || region->top() > 0.0f ||
+                                                region->right() < vw || region->bottom() < vh);
+        if (!part) {
+            std::memcpy(dst, insts.data(), bytes);
+            last_uploaded_ = static_cast<std::uint32_t>(insts.size());
+        }
+        for (const Batch& batch : list.batches()) {
+            if (batch.count == 0) continue;
+            // Metal validates scissor rects against the drawable and aborts
+            // the process on a violation, so clamping is a hard requirement
+            // rather than defensive tidiness: the draw list's default clip is
+            // an infinite rect, and an unbounded one resizes to garbage.
+            const auto sc = clamp_scissor(batch.clip, vw, vh);
+            if (!sc) continue;    // fully offscreen — nothing to draw
+            ScissorRect cut = *sc;
+            if (region != nullptr) {   // only the damage
+                const auto x0 = std::max(cut.x, static_cast<std::uint64_t>(std::max(region->left(), 0.0f)));
+                const auto y0 = std::max(cut.y, static_cast<std::uint64_t>(std::max(region->top(), 0.0f)));
+                const auto x1 = std::min(cut.x + cut.w, static_cast<std::uint64_t>(std::min(region->right(), vw)));
+                const auto y1 = std::min(cut.y + cut.h, static_cast<std::uint64_t>(std::min(region->bottom(), vh)));
+                if (x1 <= x0 || y1 <= y0) continue;
+                cut = ScissorRect{x0, y0, x1 - x0, y1 - y0};
+            }
+            std::uint32_t first = batch.first, count = batch.count;
+            if (part) {
+                const float l = static_cast<float>(cut.x), t = static_cast<float>(cut.y);
+                const float r = static_cast<float>(cut.x + cut.w), b = static_cast<float>(cut.y + cut.h);
+                first = last_uploaded_;
+                for (std::uint32_t k = batch.first; k < batch.first + batch.count; ++k) {
+                    const Instance& in = insts[k];
+                    // the quad the vertex shader makes of it, and a pixel for rounding
+                    const float pad = kernel::quad_pad(in.kind, in.flags, in.params.x) + 1.0f;
+                    if (in.rect.x - pad >= r || in.rect.x + in.rect.z + pad <= l ||
+                        in.rect.y - pad >= b || in.rect.y + in.rect.w + pad <= t) continue;
+                    std::memcpy(dst + static_cast<std::size_t>(last_uploaded_) * sizeof(Instance), &in, sizeof(Instance));
+                    ++last_uploaded_;
+                }
+                count = last_uploaded_ - first;
+                if (count == 0) continue;
+            }
+            // The same scissor and texture as the call before, and next to it
+            // in the buffer: one call (instances draw in order either way).
+            if (!draws_.empty()) {
+                Draw& d = draws_.back();
+                if (d.texture == batch.texture && d.first + d.count == first && d.cut.x == cut.x && d.cut.y == cut.y &&
+                    d.cut.w == cut.w && d.cut.h == cut.h) { d.count += count; continue; }
+            }
+            draws_.push_back(Draw{first, count, batch.texture, cut});
+        }
     }
 
     /// Remember which command buffer reads the current ring slot.
@@ -1206,6 +1287,8 @@ class MetalDevice {
 
     [[nodiscard]] bool fifo() const noexcept { return fifo_; }
 
+    /// The CAMetalLayer frames go to (the view's, or a sublayer of it).
+    [[nodiscard]] id layer() const noexcept { return layer_; }
     /// Present with per-pixel alpha (a translucent window): the layer stops
     /// claiming every pixel, so Core Animation blends it over what is behind,
     /// and the clear keeps the background's alpha. Opaque is the fast path
@@ -1232,13 +1315,36 @@ class MetalDevice {
     bool transparent_ = false;
 
   public:
+    /// Instances the last frame wrote to the GPU's buffer (of last_instances_).
+    [[nodiscard]] std::uint32_t last_uploaded() const noexcept { return last_uploaded_; }
+    /// Was the last frame's damage found from the one before (`prev`)?
+    [[nodiscard]] bool last_stepped() const noexcept { return last_stepped_; }
 
   private:
-    void present_empty(Color<Srgb> clear, FrameTag tag = {}) {
+    /// The layer's next drawable, or null: the display has none to give.
+    /// MAYAG_METAL_REFUSE=N: every Nth is refused, to see that no frame is lost.
+    [[nodiscard]] id next_drawable() {
+        static const int refuse = [] { const char* e = std::getenv("MAYAG_METAL_REFUSE"); return e != nullptr ? std::atoi(e) : 0; }();
+        returned_before_ = sink_ != nullptr ? sink_->returned() : 0;
+        if (refuse > 0 && ++asked_ % refuse == 0) {
+            ::mayag::diag::say("metal: drawable refused (MAYAG_METAL_REFUSE)\n");
+            returned_before_ = ~std::uint64_t{0};   // none is really out: ask again as if one came back
+            refused_at_ = host_seconds();
+            return nullptr;
+        }
+        if (refused_at_ > 0.0)
+            ::mayag::diag::say("metal: owed frame drawn %.1f ms after its refusal\n", (host_seconds() - std::exchange(refused_at_, 0.0)) * 1e3);
+        return mtl::msg<id>(layer_, mtl::sel("nextDrawable"));
+    }
+    std::uint64_t returned_before_ = 0;   ///< PresentSink::returned() when a drawable was last asked for
+    int           asked_ = 0;             ///< MAYAG_METAL_REFUSE's count
+    double        refused_at_ = 0.0;      ///< ...and when it last refused, until a frame is drawn
+
+    /// False: no drawable, nothing presented.
+    [[nodiscard]] bool present_empty(Color<Srgb> clear, FrameTag tag = {}) {
         using namespace mtl;
-        if (!valid_) return;
-        id drawable = msg<id>(layer_, sel("nextDrawable"));
-        if (drawable == nullptr) return;
+        id drawable = next_drawable();
+        if (drawable == nullptr) return false;
         track(drawable, tag);
 
         id desc = msg_cls<id>(objc_getClass("MTLRenderPassDescriptor"), sel("renderPassDescriptor"));
@@ -1258,6 +1364,7 @@ class MetalDevice {
         content_changed_ = false;
         msg<void>(cmd, sel("commit"));
         flush_core_animation();
+        return true;
     }
 
     /// Hand the presented drawable to the window server now. Core Animation
@@ -1282,9 +1389,19 @@ class MetalDevice {
     int   canvas_w_ = 0, canvas_h_ = 0;
     bool  canvas_ok_ = false;                    ///< canvas_ holds the frame keys_ describe
     std::vector<std::uint64_t> keys_, next_keys_;
+    Tiled::DamageScratch       damage_scratch_;
+    /// What a key depends on besides the list: keys can be stepped from one
+    /// frame to the next only while all of it holds.
+    struct KeyBasis {
+        Color<Srgb> clear{}; std::uint64_t atlas = 0, textures = 0;
+        friend bool operator==(const KeyBasis&, const KeyBasis&) = default;
+    } basis_{}, next_basis_{};
+    void accept_keys() { keys_.swap(next_keys_); basis_ = next_basis_; }
+    bool          last_stepped_ = false;
     std::uint64_t atlas_epoch_ = 1;              ///< bumped when glyphs already drawn may change (atlas realloc)
+    std::uint64_t tex_serial_ = 0;               ///< bumped with any tex_version_
     std::unordered_map<std::uint32_t, std::uint64_t> tex_version_;   ///< image id -> its pixels' version
-    void touch_texture(std::uint32_t key) { ++tex_version_[key]; }
+    void touch_texture(std::uint32_t key) { ++tex_version_[key]; ++tex_serial_; }
     /// A canvas w x h in the drawable's format; a new one holds nothing yet.
     [[nodiscard]] bool ensure_canvas(int w, int h) {
         using namespace mtl;
@@ -1327,6 +1444,8 @@ class MetalDevice {
     bool          content_changed_ = true;   ///< pixels changed since the last present (see needs_present)
     std::uint32_t last_instances_ = 0;
     std::uint32_t last_draw_calls_ = 0;
+    std::uint32_t last_uploaded_ = 0;
+    std::vector<Draw> draws_;        ///< this frame's draw calls (upload_draws)
     PresentSink*  sink_ = nullptr;   // immortal; copies of the device share it
 
     /// Ask to be told when this drawable reaches the display. Must happen

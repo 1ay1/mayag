@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -449,6 +450,17 @@ class Tiled {
         });
     }
 
+  private:
+    struct TileSpan { std::uint16_t x0 = 1, y0 = 1, x1 = 0, y1 = 0; };   // the tiles an instance touches; x0 > x1: none
+  public:
+    /// damage_keys' and damage_update's working memory, the caller's to keep.
+    class DamageScratch {
+        friend class Tiled;
+        std::vector<std::uint32_t> start, at, items, owner;
+        std::vector<TileSpan>      spans;
+        std::vector<std::uint8_t>  dirty;
+    };
+
     /// render()'s damage keys without the shading: one per tile of a w x h
     /// frame, a hash of everything that decides the tile's pixels -- the
     /// clear, `version` (what the glyph atlases hold), the instances from
@@ -459,39 +471,175 @@ class Tiled {
     /// All 0 (vouch for nothing) for a frame with a backdrop, which reads
     /// pixels across tiles. `texture_version` is called from the pool's
     /// threads: it must only read.
+    /// `scratch` is the caller's, kept from frame to frame so that a frame
+    /// allocates nothing.
     template <class TexVersion>
     static void damage_keys(const DrawList& dl, int w, int h, Color<Srgb> clear, std::uint64_t version,
-                            const TexVersion& texture_version, std::vector<std::uint64_t>& keys,
+                            const TexVersion& texture_version, std::vector<std::uint64_t>& keys, DamageScratch& scratch,
                             ThreadPool* pool = &shared_pool()) {
+        const int n_tiles = num::max(((w + tile_size - 1) / tile_size) * ((h + tile_size - 1) / tile_size), 0);
+        keys.assign(static_cast<std::size_t>(n_tiles), 0);
+        if (n_tiles == 0 || dl.has_backdrop()) return;
+        key_tiles(dl, w, h, clear, version, texture_version, keys, nullptr, scratch, pool);
+    }
+
+    /// damage_keys(dl) worked out from the last frame's: `keys` comes in as
+    /// `prev`'s (same size, clear, version and texture contents) and goes out
+    /// as `dl`'s, only the tiles under what differs hashed again. A blinking
+    /// cursor, a spinner or a typed key changes a handful of instances out of
+    /// a screen of thousands; hashing them all took every core's worker each
+    /// frame. False (`keys` untouched): too much changed, or a backdrop -- the
+    /// caller wants damage_keys().
+    template <class TexVersion>
+    [[nodiscard]] static bool damage_update(const DrawList& dl, const DrawList& prev, int w, int h, Color<Srgb> clear,
+                                            std::uint64_t version, const TexVersion& texture_version,
+                                            std::vector<std::uint64_t>& keys, DamageScratch& scratch, ThreadPool* pool = &shared_pool()) {
         const int tiles_x = (w + tile_size - 1) / tile_size;
         const int tiles_y = (h + tile_size - 1) / tile_size;
         const int n_tiles = num::max(tiles_x * tiles_y, 0);
-        keys.assign(static_cast<std::size_t>(n_tiles), 0);
-        if (n_tiles == 0) return;
+        if (n_tiles == 0 || keys.size() != static_cast<std::size_t>(n_tiles) || dl.has_backdrop() || prev.has_backdrop()) return false;
+        const Rect screen{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
+
+        auto& dirty = scratch.dirty;
+        dirty.assign(static_cast<std::size_t>(n_tiles), 0);
+        int n_dirty = 0;
+        const int most = n_tiles / 4;   // past this, hashing everything on the pool is as quick
+        const auto mark = [&](const Instance& inst, const Batch& batch) {
+            const TileSpan s = tiles_under(inst, batch.clip.intersect(screen).pixel_snap_out().intersect(screen), tiles_x, tiles_y);
+            for (int ty = s.y0; ty <= s.y1; ++ty)
+                for (int tx = s.x0; tx <= s.x1; ++tx) {
+                    auto& d = dirty[static_cast<std::size_t>(ty) * tiles_x + tx];
+                    if (d == 0) { d = 1; ++n_dirty; }
+                }
+        };
+        const auto& a = prev.instances();
+        const auto& b = dl.instances();
+        const auto& ab = prev.batches();
+        const auto& bb = dl.batches();
+        const auto same_state = [](const Batch& x, const Batch& y) {
+            return x.texture == y.texture && x.blend == y.blend && x.clip.origin.x == y.clip.origin.x && x.clip.origin.y == y.clip.origin.y &&
+                   x.clip.size.x == y.clip.size.x && x.clip.size.y == y.clip.size.y;
+        };
+        bool in_place = a.size() == b.size() && ab.size() == bb.size();
+        for (std::size_t i = 0; in_place && i < bb.size(); ++i)
+            in_place = ab[i].first == bb[i].first && ab[i].count == bb[i].count && same_state(ab[i], bb[i]);
+        if (in_place) {
+            // the same shapes in the same places in the list: each against its own
+            for (const Batch& batch : bb)
+                for (std::uint32_t k = batch.first; k < batch.first + batch.count; ++k) {
+                    if (std::memcmp(&a[k], &b[k], sizeof(Instance)) == 0) continue;
+                    mark(a[k], batch);
+                    mark(b[k], batch);
+                    if (n_dirty > most) return false;
+                }
+        } else {
+            // some came or went: what lies between the longest common head and
+            // tail, both instances and the state they are drawn with
+            const std::size_t na = a.size(), nb = b.size(), both = num::min(na, nb);
+            std::size_t head = 0, tail = 0;
+            for (std::size_t i = 0, j = 0, ua = 0, ub = 0; i < ab.size() && j < bb.size() && same_state(ab[i], bb[j]);) {
+                const std::size_t n = num::min<std::size_t>(ab[i].count - ua, bb[j].count - ub);
+                head += n; ua += n; ub += n;
+                if (ua == ab[i].count) { ++i; ua = 0; }
+                if (ub == bb[j].count) { ++j; ub = 0; }
+            }
+            for (std::size_t i = ab.size(), j = bb.size(), ua = 0, ub = 0; i > 0 && j > 0 && same_state(ab[i - 1], bb[j - 1]);) {
+                const std::size_t n = num::min<std::size_t>(ab[i - 1].count - ua, bb[j - 1].count - ub);
+                tail += n; ua += n; ub += n;
+                if (ua == ab[i - 1].count) { --i; ua = 0; }
+                if (ub == bb[j - 1].count) { --j; ub = 0; }
+            }
+            head = num::min(head, both);
+            std::size_t p = 0;
+            while (p < head && std::memcmp(&a[p], &b[p], sizeof(Instance)) == 0) ++p;
+            tail = num::min(tail, both - p);
+            std::size_t s = 0;
+            while (s < tail && std::memcmp(&a[na - 1 - s], &b[nb - 1 - s], sizeof(Instance)) == 0) ++s;
+            const auto mark_between = [&](const DrawList& l, std::size_t from, std::size_t to) {
+                for (const Batch& batch : l.batches()) {
+                    const std::size_t lo = num::max<std::size_t>(batch.first, from), hi = num::min<std::size_t>(batch.first + batch.count, to);
+                    for (std::size_t k = lo; k < hi; ++k) {
+                        mark(l.instances()[k], batch);
+                        if (n_dirty > most) return false;
+                    }
+                }
+                return true;
+            };
+            if (!mark_between(prev, p, na - s) || !mark_between(dl, p, nb - s)) return false;
+        }
+        if (n_dirty > 0) key_tiles(dl, w, h, clear, version, texture_version, keys, &dirty, scratch, n_dirty > 32 ? pool : nullptr);
+        return true;
+    }
+
+  private:
+    [[nodiscard]] static TileSpan tiles_under(const Instance& inst, const Rect& scissor, int tiles_x, int tiles_y) {
+        if (scissor.empty()) return {};
+        const Rect bounds = instance_bounds(inst).intersect(scissor);
+        if (bounds.empty()) return {};
+        const int x0 = num::max(static_cast<int>(bounds.left()) / tile_size, 0);
+        const int y0 = num::max(static_cast<int>(bounds.top()) / tile_size, 0);
+        const int x1 = num::min(static_cast<int>(bounds.right()) / tile_size, tiles_x - 1);
+        const int y1 = num::min(static_cast<int>(bounds.bottom()) / tile_size, tiles_y - 1);
+        if (x0 > x1 || y0 > y1) return {};
+        return {static_cast<std::uint16_t>(x0), static_cast<std::uint16_t>(y0), static_cast<std::uint16_t>(x1), static_cast<std::uint16_t>(y1)};
+    }
+
+    /// The keys of `dl`'s tiles (no backdrop in it): all of them, or those
+    /// `only` marks.
+    template <class TexVersion>
+    static void key_tiles(const DrawList& dl, int w, int h, Color<Srgb> clear, std::uint64_t version, const TexVersion& texture_version,
+                          std::vector<std::uint64_t>& keys, const std::vector<std::uint8_t>* only,
+                          DamageScratch& scratch, ThreadPool* pool) {
+        const int tiles_x = (w + tile_size - 1) / tile_size;
+        const int tiles_y = (h + tile_size - 1) / tile_size;
+        const int n_tiles = num::max(tiles_x * tiles_y, 0);
         const Rect screen{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
         const auto scissor_of = [&](const Rect& clip) { return clip.intersect(screen).pixel_snap_out().intersect(screen); };
+        const auto wanted = [&](std::size_t tile) { return only == nullptr || (*only)[tile] != 0; };
+        int wx0 = 0, wy0 = 0, wx1 = tiles_x - 1, wy1 = tiles_y - 1;   // the tiles wanted, bounded
+        if (only != nullptr) {
+            wx0 = tiles_x; wy0 = tiles_y; wx1 = wy1 = -1;
+            for (int i = 0; i < n_tiles; ++i)
+                if (wanted(static_cast<std::size_t>(i))) {
+                    wx0 = num::min(wx0, i % tiles_x); wx1 = num::max(wx1, i % tiles_x);
+                    wy0 = num::min(wy0, i / tiles_x); wy1 = num::max(wy1, i / tiles_x);
+                }
+        }
 
-        std::vector<std::vector<std::uint32_t>> bins(static_cast<std::size_t>(n_tiles));
-        std::vector<std::uint32_t> owner(dl.instances().size(), 0);
+        // Every tile's instances, back to back in one array (tile i's are
+        // items[start[i] .. start[i + 1]]): counted, then placed. A vector
+        // per tile was thousands of allocations a frame on the UI thread.
+        auto& start_ = scratch.start; auto& items = scratch.items; auto& owner = scratch.owner; auto& spans = scratch.spans;
+        const std::size_t n_inst = dl.instances().size();
+        start_.assign(static_cast<std::size_t>(n_tiles) + 1, 0);
+        owner.assign(n_inst, 0);
+        spans.assign(n_inst, TileSpan{});
         for (std::uint32_t b = 0; b < dl.batches().size(); ++b) {
             const Batch& batch = dl.batches()[b];
             const Rect scissor = scissor_of(batch.clip);
             for (std::uint32_t k = 0; k < batch.count; ++k) {
                 const std::uint32_t gi = batch.first + k;
-                if (gi >= dl.instances().size()) break;
+                if (gi >= n_inst) break;
                 owner[gi] = b;
-                const Instance& inst = dl.instances()[gi];
-                if (static_cast<ShapeKind>(inst.kind) == ShapeKind::backdrop) { keys.assign(keys.size(), 0); return; }
-                if (scissor.empty()) continue;
-                const Rect bounds = instance_bounds(inst).intersect(scissor);
-                if (bounds.empty()) continue;
-                const int x0 = num::max(static_cast<int>(bounds.left()) / tile_size, 0);
-                const int y0 = num::max(static_cast<int>(bounds.top()) / tile_size, 0);
-                const int x1 = num::min(static_cast<int>(bounds.right()) / tile_size, tiles_x - 1);
-                const int y1 = num::min(static_cast<int>(bounds.bottom()) / tile_size, tiles_y - 1);
-                for (int ty = y0; ty <= y1; ++ty)
-                    for (int tx = x0; tx <= x1; ++tx) bins[static_cast<std::size_t>(ty) * tiles_x + tx].push_back(gi);
+                TileSpan s = tiles_under(dl.instances()[gi], scissor, tiles_x, tiles_y);
+                if (s.x0 > s.x1 || s.x0 > wx1 || s.x1 < wx0 || s.y0 > wy1 || s.y1 < wy0) continue;
+                s = {static_cast<std::uint16_t>(num::max<int>(s.x0, wx0)), static_cast<std::uint16_t>(num::max<int>(s.y0, wy0)),
+                     static_cast<std::uint16_t>(num::min<int>(s.x1, wx1)), static_cast<std::uint16_t>(num::min<int>(s.y1, wy1))};
+                spans[gi] = s;
+                for (int ty = s.y0; ty <= s.y1; ++ty)
+                    for (int tx = s.x0; tx <= s.x1; ++tx)
+                        if (const std::size_t t = static_cast<std::size_t>(ty) * tiles_x + tx; wanted(t)) ++start_[t + 1];
             }
+        }
+        for (std::size_t i = 1; i < start_.size(); ++i) start_[i] += start_[i - 1];
+        items.resize(start_.back());
+        scratch.at.assign(start_.begin(), start_.end() - 1);
+        for (std::uint32_t gi = 0; gi < n_inst; ++gi) {   // in draw order, as the batches are
+            const TileSpan s = spans[gi];
+            if (s.x0 > s.x1) continue;
+            for (int ty = s.y0; ty <= s.y1; ++ty)
+                for (int tx = s.x0; tx <= s.x1; ++tx)
+                    if (const std::size_t t = static_cast<std::size_t>(ty) * tiles_x + tx; wanted(t)) items[scratch.at[t]++] = gi;
         }
         std::uint64_t frame_seed = 0x9E3779B97F4A7C15ull;
         {
@@ -501,11 +649,12 @@ class Tiled {
             frame_seed = tile_hash::mix(frame_seed, version);
         }
         const auto key_tile = [&](std::size_t index) {
+            if (!wanted(index)) return;
             const int tx = static_cast<int>(index) % tiles_x, ty = static_cast<int>(index) / tiles_x;
             const Rect tile{static_cast<float>(tx * tile_size), static_cast<float>(ty * tile_size),
                             static_cast<float>(num::min(tile_size, w - tx * tile_size)),
                             static_cast<float>(num::min(tile_size, h - ty * tile_size))};
-            const auto& list = bins[index];
+            const std::span<const std::uint32_t> list{items.data() + start_[index], start_[index + 1] - start_[index]};
             std::size_t start = 0;   // what an opaque fill covers whole can't show: as render()
             for (std::size_t k = list.size(); k-- > 0;)
                 if (covers_opaque(dl.instances()[list[k]], tile, dl.batches()[owner[list[k]]])) { start = k; break; }
@@ -535,7 +684,6 @@ class Tiled {
         else for (int i = 0; i < n_tiles; ++i) key_tile(static_cast<std::size_t>(i));
     }
 
-  private:
     [[nodiscard]] static Rect clamp_scissor(const Rect& clip, const Framebuffer& fb) {
         const Rect screen{0.0f, 0.0f, static_cast<float>(fb.width()),
                           static_cast<float>(fb.height())};
