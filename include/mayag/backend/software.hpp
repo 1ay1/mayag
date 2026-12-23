@@ -875,9 +875,27 @@ class Software {
             return;
         }
 
+        // ── a linear gradient along one axis ────────────────────────────
+        //
+        // Its colour is the same all along a row (a vertical ramp) or down a
+        // column (a horizontal one), and an Oklch mix is the dearest thing in
+        // this loop: work it out once per row or column. Every other pixel of
+        // the row had the identical t, so the pixels do not change.
+        const bool linear_ramp = is_gradient && (inst.flags & (instance_flags::gradient_radial | instance_flags::gradient_angular)) == 0;
+        const Vec4& ramp = kind == ShapeKind::quad ? inst.params : inst.axis;
+        const bool by_row = linear_ramp && ramp.x == ramp.z;
+        const bool by_col = linear_ramp && !by_row && ramp.y == ramp.w;
+        std::vector<Vec4> col_colour;
+        if (by_col) {
+            col_colour.reserve(static_cast<std::size_t>(x1 - x0));
+            for (int x = x0; x < x1; ++x)
+                col_colour.push_back(shade(inst, kind, Vec2{static_cast<float>(x) + 0.5f, static_cast<float>(y0) + 0.5f}, shape));
+        }
+
         for (int y = y0; y < y1; ++y) {
             const bool interior_row = has_interior && y >= iy0 && y < iy1;
             const bool hollow_row = y >= hy0 && y < hy1 && hx1 > hx0;
+            const Vec4 row_colour = by_row ? shade(inst, kind, Vec2{static_cast<float>(x0) + 0.5f, static_cast<float>(y) + 0.5f}, shape) : Vec4{};
 
             for (int x = x0; x < x1; ++x) {
                 if (hollow_row && x == hx0) {   // nothing to draw in there
@@ -904,7 +922,7 @@ class Software {
                     continue;
                 }
 
-                Vec4 color = shade(inst, kind, p, shape);
+                Vec4 color = by_row ? row_colour : by_col ? col_colour[static_cast<std::size_t>(x - x0)] : shade(inst, kind, p, shape);
                 if (!simple_blend) color = apply_blend(color, fb.at(x, y), blend);
                 fb.blend(x, y, color, cov);
             }

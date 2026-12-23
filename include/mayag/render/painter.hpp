@@ -186,12 +186,7 @@ class PaintCache {
             const Rect moved{Vec2{e.bounds.origin.x + d.x, e.bounds.origin.y + d.y}, e.bounds.size};
             if (!bounded || e.bounds.size.x <= 0.0f || cur.intersect(moved) == moved) {
                 e.frame = frame_;
-                scratch_ = e.rec;
-                for (auto& r : scratch_) {
-                    translate(r, d);
-                    if (r.outer) r.clip = cur;
-                }
-                dl.replay(scratch_);
+                dl.replay(e.rec, d);
                 ++stats.hits;
                 return;
             }
@@ -204,31 +199,19 @@ class PaintCache {
         Entry& e = entries_[k];
         e.frame = frame_;
         e.origin = whole;
-        dl.record_since(first, e.rec);
+        dl.record_since(first, cur, e.rec);
         e.bounds = Rect{};
         bool any = false;
-        for (auto& r : e.rec) {
-            r.outer = r.clip == cur;
-            const Rect ir{Vec2{r.inst.rect.x, r.inst.rect.y}, Vec2{r.inst.rect.z, r.inst.rect.w}};
+        for (const Instance& i : e.rec.instances) {
+            const Rect ir{Vec2{i.rect.x, i.rect.y}, Vec2{i.rect.z, i.rect.w}};
             e.bounds = any ? e.bounds.unite(ir) : ir;
             any = true;
         }
     }
 
   private:
-    /// Move a recorded instance by whole device pixels: its rect, a line's
-    /// endpoints (the only absolute coordinates an Instance holds; gradient
-    /// axes are local), and the clip it was drawn under.
-    static void translate(DrawList::Recorded& r, Vec2 d) noexcept {
-        r.inst.rect.x += d.x; r.inst.rect.y += d.y;
-        if (r.inst.kind == static_cast<std::uint32_t>(ShapeKind::line)) {
-            r.inst.axis.x += d.x; r.inst.axis.y += d.y; r.inst.axis.z += d.x; r.inst.axis.w += d.y;
-        }
-        if (!r.outer && r.clip.size.x < 1e8f && r.clip.size.y < 1e8f) { r.clip.origin.x += d.x; r.clip.origin.y += d.y; }
-    }
-    struct Entry { std::vector<DrawList::Recorded> rec; Vec2 origin{}; Rect bounds{}; std::uint64_t frame = 0; };
+    struct Entry { DrawList::Recording rec; Vec2 origin{}; Rect bounds{}; std::uint64_t frame = 0; };
     std::unordered_map<std::uint64_t, Entry> entries_;
-    std::vector<DrawList::Recorded> scratch_;
     std::uint64_t frame_ = 0, atlas_epoch_ = ~0ull;
 };
 

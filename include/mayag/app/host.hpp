@@ -2473,7 +2473,8 @@ class window_host {
           // the compositor's part of the window's look (a no-op when unchanged)
           if constexpr (platform::has<W, platform::cap::shapes_backdrop>)
               window_.set_backdrop(platform::WindowBackdrop{theme_.window_blur, theme_.window_radius});
-          window_.present(draws_, theme_.background.fade(theme_.window_opacity));
+          // given away: nothing below reads it, and the next frame starts with clear()
+          window_.present(std::move(draws_), theme_.background.fade(theme_.window_opacity));
           note_main_uploads(cov, col); }
         // child windows follow the model on the same frame
         reconcile_children(model);

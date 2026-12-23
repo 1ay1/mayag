@@ -279,9 +279,13 @@ class VulkanDevice {
 
     // ── the frame ────────────────────────────────────────────────────────
 
-    /// Render and present one frame to the swapchain.
-    void submit(const DrawList& list, Color<Srgb> clear) {
+    /// Render and present one frame to the swapchain. `prev`: the list the
+    /// last submit() was given, if the caller still has it -- then only the
+    /// instances that differ from it are written to the GPU's memory.
+    void submit(const DrawList& list, Color<Srgb> clear, const DrawList* prev = nullptr) {
         if (!valid_ || offscreen_) return;
+        // the buffer holds `prev` only if that submit got as far as uploading it
+        if (!std::exchange(holds_last_submit_, false)) prev = nullptr;
         if (rebuild_swapchain_) { rebuild_swapchain(); rebuild_swapchain_ = false; }
         if (swapchain_ == nullptr) { acquire_failed_ = true; flush_frame_sync(); return; }
 
@@ -311,8 +315,9 @@ class VulkanDevice {
         const auto t2 = tclk::now();
 
         api_->ResetFences(device_, 1, &in_flight_);
-        upload_instances(list);
-        if (list_has_backdrop(list)) {
+        upload_instances(list, prev);
+        holds_last_submit_ = true;
+        if (list.has_backdrop()) {
             ensure_capture_image(static_cast<int>(swap_extent_.width),
                                  static_cast<int>(swap_extent_.height), swap_format_);
         }
@@ -437,7 +442,7 @@ class VulkanDevice {
         // If the frame has frosted-glass panels, size the capture image before
         // recording begins — it issues its own one_shot, which must not nest
         // inside the recording below.
-        if (list_has_backdrop(list)) {
+        if (list.has_backdrop()) {
             ensure_capture_image(w, h, off_format_);
         }
 
@@ -2459,7 +2464,12 @@ class VulkanDevice {
 
     // ── the pass ─────────────────────────────────────────────────────────
 
-    void upload_instances(const DrawList& list) {
+    /// Write the frame's instances. `prev`: what the buffer holds now (null:
+    /// unknown). The buffer is write-combined memory, slow to fill and never
+    /// read here; `prev` is ordinary memory, so blocks equal to it are
+    /// skipped: a blinking cursor or a typed key uploads a few kB, not the
+    /// whole screen's 2 MB.
+    void upload_instances(const DrawList& list, const DrawList* prev = nullptr) {
         const auto& insts = list.instances();
         const std::size_t bytes = insts.size() * sizeof(Instance);
         if (bytes == 0) return;
@@ -2469,15 +2479,21 @@ class VulkanDevice {
             instance_capacity_ = bytes * 2;
             instance_buf_ = make_buffer(instance_capacity_,
                                         vk::VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true);
+            prev = nullptr;   // a new buffer holds nothing
         }
-        std::memcpy(instance_buf_.mapped, insts.data(), bytes);
-    }
-
-    [[nodiscard]] static bool list_has_backdrop(const DrawList& list) {
-        for (const auto& in : list.instances()) {
-            if (static_cast<ShapeKind>(in.kind) == ShapeKind::backdrop) return true;
+        auto* dst = static_cast<std::byte*>(instance_buf_.mapped);
+        const auto* src = reinterpret_cast<const std::byte*>(insts.data());
+        std::size_t at = 0;
+        if (prev != nullptr && !prev->empty()) {
+            constexpr std::size_t block = 16 * sizeof(Instance);   // 2 kB
+            const auto* old = reinterpret_cast<const std::byte*>(prev->instances().data());
+            const std::size_t common = std::min(bytes, prev->size() * sizeof(Instance));
+            for (; at < common; at += std::min(block, common - at)) {
+                const std::size_t n = std::min(block, common - at);
+                if (std::memcmp(src + at, old + at, n) != 0) std::memcpy(dst + at, src + at, n);
+            }
         }
-        return false;
+        std::memcpy(dst + at, src + at, bytes - at);
     }
 
     void record_pass(vk::VkCommandBuffer cb, vk::VkFramebuffer fb, vk::VkImage target,
@@ -2951,6 +2967,7 @@ class VulkanDevice {
 
     // instance + staging
     Buffer instance_buf_{}; std::size_t instance_capacity_ = 0;
+    bool   holds_last_submit_ = false;   // instance_buf_ is the last submit()'s list, whole
     Buffer staging_buf_{}; void* staging_ptr_ = nullptr; std::size_t staging_size_ = 0;
 
     // surface / swapchain

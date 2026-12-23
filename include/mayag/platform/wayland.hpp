@@ -831,8 +831,10 @@ class WaylandWindow {
 
     // ── presentation ────────────────────────────────────────────────────
 
-    /// Render and hand the frame to the compositor.
-    void present(const DrawList& dl, Color<Srgb> clear) {
+    /// Render and hand the frame to the compositor. `give`: `dl` itself, when
+    /// the caller is done with it -- the window keeps the frame by trading
+    /// storage with it instead of copying it.
+    void present(const DrawList& dl, Color<Srgb> clear, DrawList* give = nullptr) {
         if (!open_ || surface_ == nullptr) return;
 
 #if MAYAG_GPU_VULKAN
@@ -855,8 +857,10 @@ class WaylandWindow {
                 return;
             }
             request_feedback();   // before the commit vkQueuePresentKHR makes
-            gpu_->submit(dl, clear);
-            last_list_.assign_from(dl); last_clear_ = clear; last_had_frame_ = true;
+            gpu_->submit(dl, clear, last_had_frame_ ? &last_list_ : nullptr);
+            if (give != nullptr) last_list_.swap_commands(*give);
+            else last_list_.assign_from(dl);
+            last_clear_ = clear; last_had_frame_ = true;
             // Still ask for a frame callback, same as the shm path.
             if (!frame_pending_) {
                 frame_callback_ = wl::request_new(surface_, wl::surface_frame,
@@ -3124,6 +3128,9 @@ class WaylandWindow {
     [[nodiscard]] std::vector<Event> dispatch() { return p_->dispatch(); }
 
     void present(const DrawList& dl, Color<Srgb> clear) { p_->present(dl, clear); }
+    /// The frame given away: `dl` comes back holding an older one's storage,
+    /// to clear() and fill. Saves a copy of the whole list a frame.
+    void present(DrawList&& dl, Color<Srgb> clear) { p_->present(dl, clear, &dl); }
 
     /// The compositor's vsync clock, once a frame has been presented.
     [[nodiscard]] std::optional<DisplayTiming> display_timing() const noexcept {

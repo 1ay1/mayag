@@ -166,17 +166,28 @@ class FramePlanner {
                 // Lowest layer above everything earlier it overlaps. An
                 // entry's class is its layer's parity, so "same class: its
                 // layer, other class: one above" always has i's parity.
+                //
+                // A tile's highest layer of each class bounds what anything in
+                // it can ask for, so a tile that cannot raise `need` is not
+                // scanned, and a scan stops once it reached the bound. In a
+                // screen of text that is nearly every glyph (its card is on 0,
+                // it is on 1): comparing each with all the glyphs around it was
+                // a quarter of a terminal's whole frame.
                 const auto place = [&](bool as_text) {
-                    std::uint16_t need = as_text ? 1 : 0;
+                    int need = as_text ? 1 : 0;
                     for (int ty = ty0; ty <= ty1; ++ty)
-                        for (int tx = tx0; tx <= tx1; ++tx)
-                            for (std::uint32_t e : grid_[static_cast<std::size_t>(ty) * gw_ + tx]) {
-                                const Entry& en = entries_[e];
+                        for (int tx = tx0; tx <= tx1; ++tx) {
+                            const Cell& cell = grid_[static_cast<std::size_t>(ty) * gw_ + tx];
+                            const int bound = as_text ? std::max(cell.top_text, cell.top_shape + 1)
+                                                      : std::max(cell.top_shape, cell.top_text + 1);
+                            for (std::size_t k = cell.ids.size(); k-- > 0 && need < bound;) {   // latest first: the highest, usually
+                                const Entry& en = entries_[cell.ids[k]];
                                 if (en.b.x0 >= r.x1 || en.b.x1 <= r.x0 || en.b.y0 >= r.y1 || en.b.y1 <= r.y0) continue;
                                 const bool same = ((en.layer & 1u) != 0) == as_text;
-                                need = std::max<std::uint16_t>(need, static_cast<std::uint16_t>(en.layer + (same ? 0 : 1)));
+                                need = std::max(need, en.layer + (same ? 0 : 1));
                             }
-                    return need;
+                        }
+                    return static_cast<std::uint16_t>(need);
                 };
                 std::uint16_t L = place(text);
                 if (text && L > max_text_layer) L = place(false);   // draw with the shapes
@@ -187,12 +198,14 @@ class FramePlanner {
                 entries_.push_back(Entry{r, L});
                 for (int ty = ty0; ty <= ty1; ++ty)
                     for (int tx = tx0; tx <= tx1; ++tx) {
-                        auto& cell = grid_[static_cast<std::size_t>(ty) * gw_ + tx];
-                        if (cell.empty()) touched_.push_back(static_cast<std::uint32_t>(ty * gw_ + tx));
-                        cell.push_back(id);
+                        Cell& cell = grid_[static_cast<std::size_t>(ty) * gw_ + tx];
+                        if (cell.ids.empty()) touched_.push_back(static_cast<std::uint32_t>(ty * gw_ + tx));
+                        cell.ids.push_back(id);
+                        int& top_of = (L & 1u) ? cell.top_text : cell.top_shape;
+                        top_of = std::max(top_of, static_cast<int>(L));
                     }
             }
-            for (std::uint32_t t : touched_) grid_[t].clear();
+            for (std::uint32_t t : touched_) grid_[t].clear();   // keeps the storage
             touched_.clear();
         }
 
@@ -224,12 +237,19 @@ class FramePlanner {
     }
 
     struct Entry { Box b; std::uint16_t layer; };
+    /// A tile: the entries that reach it, and the highest layer of each class
+    /// among them (-1: none).
+    struct Cell {
+        std::vector<std::uint32_t> ids;
+        int top_shape = -1, top_text = -1;
+        void clear() noexcept { ids.clear(); top_shape = top_text = -1; }
+    };
 
     FramePlan plan_;
     std::vector<std::uint32_t> batch_of_;
     std::vector<std::uint16_t> layer_;
     std::vector<Entry> entries_;
-    std::vector<std::vector<std::uint32_t>> grid_;
+    std::vector<Cell> grid_;
     std::vector<std::uint32_t> touched_;
     int gw_ = 0, gh_ = 0;
 };

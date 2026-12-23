@@ -17,6 +17,8 @@
 #include <mayag/widget/quad.hpp>
 
 #include <cmath>
+#include <array>
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <string_view>
@@ -477,6 +479,108 @@ int main() {
         bool once = true;
         for (int s : seen) once = once && s == 1;
         check(once, "every instance is drawn exactly once");
+
+        // The pruned overlap scan gives the layers the plain rule does: each
+        // instance above everything earlier it overlaps. Random stacks of
+        // cards, text and covers, checked against every pair.
+        std::uint32_t seed = 12345;
+        const auto rnd = [&](int n) { seed = seed * 1664525u + 1013904223u; return static_cast<float>((seed >> 8) % static_cast<std::uint32_t>(n)); };
+        bool same = true;
+        for (int round = 0; round < 300 && same; ++round) {
+            DrawList dl;
+            const int n = 5 + static_cast<int>(rnd(200));
+            for (int i = 0; i < n; ++i) {
+                if (rnd(3) > 0.5f) glyph_at(dl, rnd(300), rnd(300));
+                else dl.fill_rect(Rect{Vec2{rnd(300), rnd(300)}, Vec2{4 + rnd(120), 4 + rnd(60)}}, rgb<0x313244>);
+            }
+            const auto& in = dl.instances();
+            const auto box = [&](std::size_t i) {
+                const float pad = kernel::quad_pad(in[i].kind, in[i].flags, in[i].params.x);
+                const float x0 = std::max(in[i].rect.x - pad, 0.0f), y0 = std::max(in[i].rect.y - pad, 0.0f);
+                return std::array<float, 4>{x0, y0, std::min(in[i].rect.x + in[i].rect.z + pad, 400.0f), std::min(in[i].rect.y + in[i].rect.w + pad, 400.0f)};
+            };
+            const auto text = [&](std::size_t i) { return in[i].kind == static_cast<std::uint32_t>(ShapeKind::glyph); };
+            std::vector<int> want(in.size(), 0);
+            for (std::size_t i = 0; i < in.size(); ++i) {
+                const auto layer = [&](bool as_text) {
+                    int need = as_text ? 1 : 0;
+                    const auto a = box(i);
+                    for (std::size_t j = 0; j < i; ++j) {
+                        const auto b = box(j);
+                        if (b[0] >= a[2] || b[2] <= a[0] || b[1] >= a[3] || b[3] <= a[1]) continue;
+                        need = std::max(need, want[j] + (((want[j] & 1) != 0) == as_text ? 0 : 1));
+                    }
+                    return need;
+                };
+                want[i] = layer(text(i));
+                if (text(i) && want[i] > render::FramePlanner::max_text_layer) want[i] = layer(false);
+            }
+            const auto& pl = planner.plan(dl, 400, 400, true);
+            std::vector<std::size_t> order, expect;
+            for (const auto& r : pl.runs) for (std::uint32_t k = 0; k < r.count; ++k) order.push_back(r.first + k);
+            for (int L = 0; L <= *std::max_element(want.begin(), want.end()); ++L)
+                for (std::size_t i = 0; i < in.size(); ++i) if (want[i] == L) expect.push_back(i);
+            same = order == expect;
+        }
+        check(same, "the pruned planner draws in the order the plain rule gives (300 random frames)");
+    }
+
+    // ── a recording replayed is the pushes it stands for ───────────────
+    section("draw list recordings");
+    {
+        std::uint32_t seed = 777;
+        const auto rnd = [&](int n) { seed = seed * 1664525u + 1013904223u; return static_cast<float>((seed >> 8) % static_cast<std::uint32_t>(n)); };
+        bool same = true, covers = true;
+        for (int round = 0; round < 400 && same && covers; ++round) {
+            const Vec2 d{rnd(3) - 1.0f, rnd(40) - 20.0f};
+            const std::uint32_t s0 = seed;
+            // the same random drawing at an offset, inside an outer clip
+            const auto draw = [&](DrawList& dl, Vec2 o) {
+                seed = s0;
+                const int n = 1 + static_cast<int>(rnd(30));
+                for (int i = 0; i < n; ++i) {
+                    const Vec2 at{100 + rnd(100) + o.x, 100 + rnd(100) + o.y};
+                    switch (static_cast<int>(rnd(6))) {
+                        case 0: dl.line(at, Vec2{at.x + 9, at.y + 4}, 1.0f, rgb<0xFF0000>); break;
+                        case 1: dl.glyph(Rect{at, Vec2{8, 12}}, Rect{Vec2{0, 0}, Vec2{0.01f, 0.01f}}, rgb<0xFFFFFF>); break;
+                        case 2: dl.push_clip(Rect{at, Vec2{30, 30}}); dl.fill_rect(Rect{at, Vec2{50, 9}}, rgb<0x00FF00>); dl.pop_clip(); break;
+                        case 3: dl.backdrop(Rect{at, Vec2{20, 20}}, 4.0f, 1.0f, 1.0f, {}); break;
+                        case 4: dl.textured(Rect{at, Vec2{10, 10}}, Rect{0, 0, 1, 1}, 3); break;
+                        default: dl.fill_rect(Rect{at, Vec2{12, 7}}, rgb<0x3344FF>); break;
+                    }
+                }
+            };
+            DrawList a, b, first;
+            const Rect clip1{Vec2{0, 0}, Vec2{500, 500}}, clip2{Vec2{0, 0}, Vec2{600, 700}};
+            for (DrawList* l : {&a, &b, &first}) { l->set_text_backdrop(rgb<0x101010>); l->fill_rect(Rect{Vec2{0, 0}, Vec2{9, 9}}, rgb<0x111111>); }
+            first.push_clip(clip1);
+            DrawList::Recording rec;
+            const std::size_t from = first.size();
+            draw(first, Vec2{});
+            first.record_since(from, first.clip(), rec);
+            a.push_clip(clip2);
+            draw(a, d);
+            a.pop_clip();
+            b.push_clip(clip2);
+            b.replay(rec, d);
+            b.pop_clip();
+            same = a.same_as(b);
+            // and what a glyph drawn next is told of its backdrop
+            for (int i = 0; i < 20; ++i) {
+                const Rect g{Vec2{90 + rnd(130), 90 + rnd(130)}, Vec2{8, 12}};
+                a.glyph(g, Rect{}, rgb<0xFFFFFF>);
+                b.glyph(g, Rect{}, rgb<0xFFFFFF>);
+            }
+            covers = a.same_as(b);
+        }
+        check(same, "a replay moved and re-clipped equals drawing it there (400 random recordings)");
+        check(covers, "...and hides the backdrop from the glyphs after it alike");
+        DrawList frost;
+        frost.fill_rect(Rect{Vec2{0, 0}, Vec2{9, 9}}, rgb<0x111111>);
+        const bool none = !frost.has_backdrop();
+        frost.backdrop(Rect{Vec2{0, 0}, Vec2{20, 20}}, 4.0f, 1.0f, 1.0f, {});
+        frost.fill_rect(Rect{Vec2{0, 0}, Vec2{9, 9}}, rgb<0x111111>);
+        check(none && frost.has_backdrop(), "has_backdrop sees frosted glass between other batches");
     }
 
     std::printf("\n%s  %d checks, %d failures\n",

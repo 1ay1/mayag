@@ -197,23 +197,75 @@ class DrawList {
         batches_.assign(o.batches_.begin(), o.batches_.end());
     }
 
-    /// The instances pushed since `first`, with the texture and blend each
-    /// was pushed with (a recording a PaintCache can replay).
-    struct Recorded { Instance inst; Rect clip; std::uint32_t texture; BlendMode blend; bool outer = false; };
-    void record_since(std::size_t first, std::vector<Recorded>& out) const {
-        out.clear();
-        for (const Batch& b : batches_) {
-            const std::size_t hi = static_cast<std::size_t>(b.first) + b.count;
-            for (std::size_t i = std::max<std::size_t>(b.first, first); i < hi; ++i)
-                out.push_back({instances_[i], b.clip, b.texture, b.blend});
+    /// Trade commands with `o`: how a window keeps a frame it was handed (to
+    /// compare the next one with) without copying it -- the list gets last
+    /// frame's storage back, to clear and fill again.
+    void swap_commands(DrawList& o) noexcept {
+        instances_.swap(o.instances_);
+        batches_.swap(o.batches_);
+    }
+
+    /// What was pushed since some point: the instances as they lie in the
+    /// list, and the runs of them that share a clip, texture and blend (a
+    /// recording a PaintCache can replay). A replay is then an append per
+    /// run, not a push per instance.
+    struct Recording {
+        struct Run { std::uint32_t count; Rect clip; std::uint32_t texture; BlendMode blend; bool outer; };
+        std::vector<Instance> instances;
+        std::vector<Run>      runs;
+    };
+    /// `outer`: runs drawn under this clip are marked, so a replay can put
+    /// them under the clip current THEN.
+    void record_since(std::size_t first, const Rect& outer, Recording& out) const {
+        out.instances.assign(instances_.begin() + static_cast<std::ptrdiff_t>(std::min(first, instances_.size())), instances_.end());
+        out.runs.clear();
+        std::size_t b = batches_.size();
+        while (b > 0 && static_cast<std::size_t>(batches_[b - 1].first) + batches_[b - 1].count > first) --b;
+        for (; b < batches_.size(); ++b) {
+            const Batch& t = batches_[b];
+            const std::size_t lo = std::max<std::size_t>(t.first, first);
+            out.runs.push_back({static_cast<std::uint32_t>(t.first + t.count - lo), t.clip, t.texture, t.blend, t.clip == outer});
         }
     }
-    /// Push a recording back: the same instances under the same clips,
-    /// batched as push() would. The clip state afterwards is as before.
-    void replay(const std::vector<Recorded>& rec) {
-        const Rect saved = current_clip_;
-        for (const auto& r : rec) { current_clip_ = r.clip; push(r.inst, r.texture, r.blend); }
-        current_clip_ = saved;
+    /// Append a recording moved by `d` (whole device pixels), its outer runs
+    /// under the current clip: the same instances and batches as pushing
+    /// each again would give.
+    void replay(const Recording& rec, Vec2 d) {
+        const std::size_t base = instances_.size();
+        instances_.insert(instances_.end(), rec.instances.begin(), rec.instances.end());
+        const bool moved = d.x != 0.0f || d.y != 0.0f;
+        std::size_t at = base;
+        for (const auto& r : rec.runs) {
+            Rect clip = r.outer ? current_clip_ : r.clip;
+            if (!r.outer && moved && clip.size.x < 1e8f && clip.size.y < 1e8f) { clip.origin.x += d.x; clip.origin.y += d.y; }
+            for (std::size_t k = at; k < at + r.count; ++k) {
+                Instance& i = instances_[k];
+                if (moved) translate(i, d);
+                note_cover_at(i, k);
+            }
+            // the batching rule of push(), a run at a time
+            const bool joins = !batches_.empty() && !is_backdrop(instances_[at]) && !is_backdrop(instances_[batches_.back().first]) &&
+                               batches_.back().texture == r.texture && batches_.back().blend == r.blend && batches_.back().clip == clip;
+            if (joins) batches_.back().count += r.count;
+            else batches_.push_back(Batch{static_cast<std::uint32_t>(at), r.count, clip, r.texture, r.blend});
+            at += r.count;
+        }
+    }
+    /// Move an instance by whole device pixels: its rect and a line's
+    /// endpoints (the only absolute coordinates it holds; gradient axes are
+    /// local).
+    static void translate(Instance& i, Vec2 d) noexcept {
+        i.rect.x += d.x; i.rect.y += d.y;
+        if (i.kind == static_cast<std::uint32_t>(ShapeKind::line)) {
+            i.axis.x += d.x; i.axis.y += d.y; i.axis.z += d.x; i.axis.w += d.y;
+        }
+    }
+    [[nodiscard]] static bool is_backdrop(const Instance& i) noexcept { return i.kind == static_cast<std::uint32_t>(ShapeKind::backdrop); }
+    /// Any frosted glass? A backdrop is always a batch of its own (push), so
+    /// the batches answer it.
+    [[nodiscard]] bool has_backdrop() const noexcept {
+        for (const Batch& b : batches_) if (b.count > 0 && is_backdrop(instances_[b.first])) return true;
+        return false;
     }
 
     /// Push the instances a text renderer emitted for a run earlier, moved
@@ -681,7 +733,8 @@ class DrawList {
     std::size_t           cover_from_ = 0;
     Rect                  cover_bound_{};   ///< of covers_[cover_from_ ..]
 
-    void note_cover(const Instance& o) {
+    void note_cover(const Instance& o) { note_cover_at(o, instances_.size()); }
+    void note_cover_at(const Instance& o, std::size_t at) {
         // Always kept, even while no backdrop is known: the painter clears
         // the backdrop inside a subtree and restores it after, and skipping
         // here made every restore rescan the list (paint went quadratic:
@@ -690,7 +743,7 @@ class DrawList {
         if (o.kind == static_cast<std::uint32_t>(ShapeKind::glyph)) return;
         const Rect r{o.rect.x, o.rect.y, o.rect.z, o.rect.w};
         cover_bound_ = covers_.size() == cover_from_ ? r : cover_bound_.unite(r);
-        covers_.push_back({instances_.size(), r});
+        covers_.push_back({at, r});
     }
 
     /// The backdrop under a glyph at `dst`, or unknown if any non-glyph
