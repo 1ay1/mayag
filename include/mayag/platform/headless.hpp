@@ -175,8 +175,7 @@ class Headless {
         // MAYAG_DRAW_STATS=N: every N frames, what the frame drew per shape
         // kind -- instances, their pixel area, how many have round corners
         static const int stats_every = [] { const char* v = std::getenv("MAYAG_DRAW_STATS"); return v ? std::atoi(v) : 0; }();
-        static std::uint64_t stats_seen = 0;
-        if (stats_every > 0 && st.tiles - st.tiles_reused > st.tiles / 2 && ++stats_seen % static_cast<std::uint64_t>(stats_every) == 0) {
+        if (stats_every > 0 && st.tiles - st.tiles_reused > st.tiles / 2 && ++stats_seen_ % static_cast<std::uint64_t>(stats_every) == 0) {
             struct K { long n = 0, round = 0; double area = 0; long big = 0, mid = 0, small = 0; double big_a = 0, mid_a = 0; };
             K by[32]{};
             for (const auto& in : dl.instances()) {
@@ -466,6 +465,7 @@ class Headless {
     Vec2        last_pos_{};
     std::uint64_t frames_presented_ = 0;
     std::uint64_t tiles_total_ = 0, tiles_reused_ = 0, damage_mismatches_ = 0;
+    std::uint64_t stats_seen_ = 0;   // MAYAG_DRAW_STATS: the frames that counted
     bool        text_input_ = false;
     Rect        text_caret_{};
 };

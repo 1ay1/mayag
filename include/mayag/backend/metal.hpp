@@ -506,33 +506,72 @@ class MetalDevice {
     }
 
     /// The damage path's region for a pw x ph frame of `list`: the tiles
-    /// whose keys moved, as one rect (the whole frame when the canvas can't
-    /// vouch for anything); nullopt when no tile changed. The new keys wait
-    /// in next_keys_ for the frame to be drawn.
+    /// that changed, as one rect (the whole frame when the canvas can't vouch
+    /// for anything); nullopt when no tile did. The new keys wait in
+    /// next_keys_ for the frame to be drawn.
+    ///
+    /// Given the frame before (`prev`), what differs between the two lists
+    /// already bounds the change. Hashing says it finer -- a list shifted by
+    /// one shape near its start differs all the way down, its tiles don't --
+    /// so a small change steps the keys. But a screen that scrolls changes
+    /// every tile, and hashing them all to learn that was a quarter of a
+    /// scrolling frame's CPU. So when much changed the hash is asked now and then, less
+    /// and less often while it says no more than the lists do; between, the
+    /// keys are left stale and the lists alone answer.
     [[nodiscard]] std::optional<Rect> damage_region(const DrawList& list, Color<Srgb> clear, int pw, int ph, const DrawList* prev = nullptr) {
         const Rect whole{0.0f, 0.0f, static_cast<float>(pw), static_cast<float>(ph)};
         const auto version = [this](std::uint32_t t) { const auto it = tex_version_.find(t); return it == tex_version_.end() ? std::uint64_t{0} : it->second; };
+        const auto hash_all = [&] { last_hashed_ = true; Tiled::damage_keys(list, pw, ph, clear, atlas_epoch_, version, next_keys_, damage_scratch_); };
+        const int tiles_x = (pw + tile_size - 1) / tile_size;
+        const auto rect_of = [&](int x0, int y0, int x1, int y1) -> std::optional<Rect> {   // of tiles, inclusive
+            if (x1 < 0) return std::nullopt;
+            return Rect{static_cast<float>(x0 * tile_size), static_cast<float>(y0 * tile_size),
+                        static_cast<float>(std::min((x1 + 1) * tile_size, pw) - x0 * tile_size),
+                        static_cast<float>(std::min((y1 + 1) * tile_size, ph) - y0 * tile_size)};
+        };
+        const auto moved_keys = [&]() -> std::optional<Rect> {
+            int x0 = 1 << 30, y0 = 1 << 30, x1 = -1, y1 = -1;
+            for (std::size_t i = 0; i < next_keys_.size(); ++i)
+                if (next_keys_[i] == 0 || next_keys_[i] != keys_[i]) {
+                    const int tx = static_cast<int>(i) % tiles_x, ty = static_cast<int>(i) / tiles_x;
+                    x0 = std::min(x0, tx); y0 = std::min(y0, ty); x1 = std::max(x1, tx); y1 = std::max(y1, ty);
+                }
+            return rect_of(x0, y0, x1, y1);
+        };
+        const auto area = [](const std::optional<Rect>& r) { return r ? r->size.x * r->size.y : 0.0f; };
         const bool kept = canvas_ok_ && canvas_w_ == pw && canvas_h_ == ph;
         next_basis_ = KeyBasis{clear, atlas_epoch_, tex_serial_};
-        bool stepped = false;
+        last_stepped_ = last_hashed_ = false;
         if (kept && prev != nullptr && next_basis_ == basis_) {
-            next_keys_ = keys_;
-            stepped = Tiled::damage_update(list, *prev, pw, ph, clear, atlas_epoch_, version, next_keys_, damage_scratch_);
-        }
-        last_stepped_ = stepped;
-        if (!stepped) Tiled::damage_keys(list, pw, ph, clear, atlas_epoch_, version, next_keys_, damage_scratch_);
-        if (!kept || keys_.size() != next_keys_.size()) return whole;
-        const int tiles_x = (pw + tile_size - 1) / tile_size;
-        int x0 = 1 << 30, y0 = 1 << 30, x1 = -1, y1 = -1;
-        for (std::size_t i = 0; i < next_keys_.size(); ++i)
-            if (next_keys_[i] == 0 || next_keys_[i] != keys_[i]) {
-                const int tx = static_cast<int>(i) % tiles_x, ty = static_cast<int>(i) / tiles_x;
-                x0 = std::min(x0, tx); y0 = std::min(y0, ty); x1 = std::max(x1, tx); y1 = std::max(y1, ty);
+            if (const auto diff = Tiled::damage_diff(list, *prev, pw, ph, damage_scratch_); diff.known) {
+                last_stepped_ = true;
+                const auto bound = rect_of(diff.x0, diff.y0, diff.x1, diff.y1);
+                next_fresh_ = false;
+                if (keys_fresh_ && diff.few) {
+                    next_keys_ = keys_;
+                    next_fresh_ = true;
+                    Tiled::damage_step(diff, list, pw, ph, clear, atlas_epoch_, version, next_keys_, damage_scratch_);
+                    return moved_keys();
+                }
+                if (!diff.few && hash_pause_ > 0) { --hash_pause_; calm_ = 0; return bound; }
+                if (keys_fresh_) {   // much changed, and there are keys to compare with: does hashing say more?
+                    hash_all();
+                    next_fresh_ = true;
+                    const auto finer = moved_keys();
+                    hash_wait_ = area(finer) * 2.0f > area(bound) ? std::min(hash_wait_ * 2, 32) : 1;
+                    hash_pause_ = hash_wait_ > 1 ? hash_wait_ : 0;
+                    return finer;
+                }
+                // stale keys: made afresh to ask again next frame, or once
+                // things have settled to small changes
+                if (!diff.few || ++calm_ >= 8) { hash_all(); next_fresh_ = true; calm_ = 0; }
+                return bound;
             }
-        if (x1 < 0) return std::nullopt;
-        return Rect{static_cast<float>(x0 * tile_size), static_cast<float>(y0 * tile_size),
-                    static_cast<float>(std::min((x1 + 1) * tile_size, pw) - x0 * tile_size),
-                    static_cast<float>(std::min((y1 + 1) * tile_size, ph) - y0 * tile_size)};
+        }
+        hash_all();
+        next_fresh_ = true;
+        if (!kept || !keys_fresh_ || keys_.size() != next_keys_.size()) return whole;
+        return moved_keys();
     }
 
     /// render_offscreen through the window's damage path: a canvas kept from
@@ -1319,6 +1358,8 @@ class MetalDevice {
     [[nodiscard]] std::uint32_t last_uploaded() const noexcept { return last_uploaded_; }
     /// Was the last frame's damage found from the one before (`prev`)?
     [[nodiscard]] bool last_stepped() const noexcept { return last_stepped_; }
+    /// Did it hash every tile of the frame?
+    [[nodiscard]] bool last_hashed() const noexcept { return last_hashed_; }
 
   private:
     /// The layer's next drawable, or null: the display has none to give.
@@ -1396,8 +1437,11 @@ class MetalDevice {
         Color<Srgb> clear{}; std::uint64_t atlas = 0, textures = 0;
         friend bool operator==(const KeyBasis&, const KeyBasis&) = default;
     } basis_{}, next_basis_{};
-    void accept_keys() { keys_.swap(next_keys_); basis_ = next_basis_; }
-    bool          last_stepped_ = false;
+    void accept_keys() { keys_.swap(next_keys_); keys_fresh_ = next_fresh_; basis_ = next_basis_; }
+    bool          keys_fresh_ = false, next_fresh_ = false;   ///< keys_ are the canvas's frame's (not left stale by a scroll)
+    int           hash_wait_ = 1, hash_pause_ = 0;            ///< frames of much change between hashes: the backoff, and what is left of it
+    int           calm_ = 0;                                  ///< frames of small change since the keys went stale
+    bool          last_stepped_ = false, last_hashed_ = false;
     std::uint64_t atlas_epoch_ = 1;              ///< bumped when glyphs already drawn may change (atlas realloc)
     std::uint64_t tex_serial_ = 0;               ///< bumped with any tex_version_
     std::unordered_map<std::uint32_t, std::uint64_t> tex_version_;   ///< image id -> its pixels' version

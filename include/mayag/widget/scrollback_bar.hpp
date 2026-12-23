@@ -36,6 +36,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -68,7 +69,7 @@ struct ScrollbackInfo {
     std::vector<ScrollbackMark> marks;
     // the minimap proper (optional): runs per bucket, command spans
     int                          buckets = 0;   ///< rows the runs were binned into (0: no runs)
-    std::vector<ScrollbackRun>   runs;
+    std::span<const ScrollbackRun> runs;        ///< the caller's, read while the bar is built (never kept)
     /// Changes whenever `runs` does (0 = unknown: the run layer is rebuilt
     /// every frame). With it, the hundreds of run bars are built once per
     /// content change, not per frame -- the bar redraws on hover and scroll.
@@ -161,7 +162,7 @@ template <ControlContext C>
         const auto build_runs = [&] {
             struct Bars {
                 float w = 0, h = 0;                         // logical size the bars are laid out in
-                std::vector<std::pair<Rect, Color<Srgb>>> bars;
+                std::vector<DrawList::RectFill> bars;
             };
             auto data = std::make_shared<Bars>();
             data->w = w; data->h = height_px;
@@ -170,7 +171,7 @@ template <ControlContext C>
                 const bool in_view = r.row >= vis0 && r.row <= vis1;
                 const float a = open ? (in_view ? 0.95f : 0.55f) : (in_view ? 0.55f : 0.22f);
                 const float x0 = x_l + r.x0 * (x_r - x_l), x1 = std::max(x_l + r.x1 * (x_r - x_l), x0 + 1.0f);
-                data->bars.emplace_back(Rect{x0, static_cast<float>(r.row) * bh, x1 - x0, row_h}, rgb(r.rgb, a));
+                data->bars.push_back({Rect{x0, static_cast<float>(r.row) * bh, x1 - x0, row_h}, rgb(r.rgb, a)});
             }
             Style st;
             st.layout.width = px(w);
@@ -178,8 +179,7 @@ template <ControlContext C>
             const CanvasFn paint = [](DrawList& dl, const Rect& f, const void* u) {
                 const auto& d = *static_cast<const Bars*>(u);
                 const float sx = d.w > 0 ? f.width() / d.w : 1.0f, sy = d.h > 0 ? f.height() / d.h : 1.0f;
-                for (const auto& [r, col] : d.bars)
-                    dl.fill_rect(Rect{f.left() + r.left() * sx, f.top() + r.top() * sy, r.width() * sx, r.height() * sy}, col);
+                dl.fill_rects(d.bars, f.origin, {sx, sy});
             };
             return (z(Node::make_canvas(paint, std::shared_ptr<const void>(std::move(data)), std::move(st)))
                     | size(w, height_px) | absolute(0.0f, 0.0f)).build();

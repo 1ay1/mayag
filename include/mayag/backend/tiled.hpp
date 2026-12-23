@@ -453,7 +453,7 @@ class Tiled {
   private:
     struct TileSpan { std::uint16_t x0 = 1, y0 = 1, x1 = 0, y1 = 0; };   // the tiles an instance touches; x0 > x1: none
   public:
-    /// damage_keys' and damage_update's working memory, the caller's to keep.
+    /// damage_diff's and the keys' working memory, the caller's to keep.
     class DamageScratch {
         friend class Tiled;
         std::vector<std::uint32_t> start, at, items, owner;
@@ -483,35 +483,43 @@ class Tiled {
         key_tiles(dl, w, h, clear, version, texture_version, keys, nullptr, scratch, pool);
     }
 
-    /// damage_keys(dl) worked out from the last frame's: `keys` comes in as
-    /// `prev`'s (same size, clear, version and texture contents) and goes out
-    /// as `dl`'s, only the tiles under what differs hashed again. A blinking
-    /// cursor, a spinner or a typed key changes a handful of instances out of
-    /// a screen of thousands; hashing them all took every core's worker each
-    /// frame. False (`keys` untouched): too much changed, or a backdrop -- the
-    /// caller wants damage_keys().
-    template <class TexVersion>
-    [[nodiscard]] static bool damage_update(const DrawList& dl, const DrawList& prev, int w, int h, Color<Srgb> clear,
-                                            std::uint64_t version, const TexVersion& texture_version,
-                                            std::vector<std::uint64_t>& keys, DamageScratch& scratch, ThreadPool* pool = &shared_pool()) {
+    /// Where `dl` can differ from `prev` at all: the tiles under every
+    /// instance that is not the same in both, found from the lists alone.
+    /// `known` false: nothing can be said (a backdrop). Never less than what
+    /// damage_keys() would tell apart, sometimes more (a change under an
+    /// opaque card).
+    struct Diff {
+        bool known = false;
+        bool few = false;      ///< at most a quarter of the tiles: scratch marks them, `tiles` of them
+        int  tiles = 0;
+        int  x0 = 1 << 30, y0 = 1 << 30, x1 = -1, y1 = -1;   ///< the tiles touched, bounded (x1 < 0: none)
+    };
+    [[nodiscard]] static Diff damage_diff(const DrawList& dl, const DrawList& prev, int w, int h, DamageScratch& scratch) {
+        Diff out;
         const int tiles_x = (w + tile_size - 1) / tile_size;
         const int tiles_y = (h + tile_size - 1) / tile_size;
         const int n_tiles = num::max(tiles_x * tiles_y, 0);
-        if (n_tiles == 0 || keys.size() != static_cast<std::size_t>(n_tiles) || dl.has_backdrop() || prev.has_backdrop()) return false;
+        if (n_tiles == 0 || dl.has_backdrop() || prev.has_backdrop()) return out;
+        out.known = true;
         const Rect screen{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
 
         auto& dirty = scratch.dirty;
         dirty.assign(static_cast<std::size_t>(n_tiles), 0);
         int n_dirty = 0;
-        const int most = n_tiles / 4;   // past this, hashing everything on the pool is as quick
-        const auto mark = [&](const Instance& inst, const Batch& batch) {
-            const TileSpan s = tiles_under(inst, batch.clip.intersect(screen).pixel_snap_out().intersect(screen), tiles_x, tiles_y);
+        const int most = n_tiles / 4;   // past this only the bounds are kept
+        const auto mark = [&](const Instance& inst, const Rect& scissor) {
+            const TileSpan s = tiles_under(inst, scissor, tiles_x, tiles_y);
+            if (s.x0 > s.x1) return;
+            out.x0 = num::min<int>(out.x0, s.x0); out.y0 = num::min<int>(out.y0, s.y0);
+            out.x1 = num::max<int>(out.x1, s.x1); out.y1 = num::max<int>(out.y1, s.y1);
+            if (n_dirty > most) return;
             for (int ty = s.y0; ty <= s.y1; ++ty)
                 for (int tx = s.x0; tx <= s.x1; ++tx) {
                     auto& d = dirty[static_cast<std::size_t>(ty) * tiles_x + tx];
                     if (d == 0) { d = 1; ++n_dirty; }
                 }
         };
+        const auto scissor_of = [&](const Batch& batch) { return batch.clip.intersect(screen).pixel_snap_out().intersect(screen); };
         const auto& a = prev.instances();
         const auto& b = dl.instances();
         const auto& ab = prev.batches();
@@ -525,13 +533,14 @@ class Tiled {
             in_place = ab[i].first == bb[i].first && ab[i].count == bb[i].count && same_state(ab[i], bb[i]);
         if (in_place) {
             // the same shapes in the same places in the list: each against its own
-            for (const Batch& batch : bb)
+            for (const Batch& batch : bb) {
+                const Rect scissor = scissor_of(batch);
                 for (std::uint32_t k = batch.first; k < batch.first + batch.count; ++k) {
                     if (std::memcmp(&a[k], &b[k], sizeof(Instance)) == 0) continue;
-                    mark(a[k], batch);
-                    mark(b[k], batch);
-                    if (n_dirty > most) return false;
+                    mark(a[k], scissor);
+                    mark(b[k], scissor);
                 }
+            }
         } else {
             // some came or went: what lies between the longest common head and
             // tail, both instances and the state they are drawn with
@@ -558,17 +567,31 @@ class Tiled {
             const auto mark_between = [&](const DrawList& l, std::size_t from, std::size_t to) {
                 for (const Batch& batch : l.batches()) {
                     const std::size_t lo = num::max<std::size_t>(batch.first, from), hi = num::min<std::size_t>(batch.first + batch.count, to);
-                    for (std::size_t k = lo; k < hi; ++k) {
-                        mark(l.instances()[k], batch);
-                        if (n_dirty > most) return false;
-                    }
+                    if (lo >= hi) continue;
+                    const Rect scissor = scissor_of(batch);
+                    for (std::size_t k = lo; k < hi; ++k) mark(l.instances()[k], scissor);
                 }
-                return true;
             };
-            if (!mark_between(prev, p, na - s) || !mark_between(dl, p, nb - s)) return false;
+            mark_between(prev, p, na - s);
+            mark_between(dl, p, nb - s);
         }
-        if (n_dirty > 0) key_tiles(dl, w, h, clear, version, texture_version, keys, &dirty, scratch, n_dirty > 32 ? pool : nullptr);
-        return true;
+        out.few = n_dirty <= most;
+        out.tiles = n_dirty;
+        return out;
+    }
+
+    /// damage_keys(dl) worked out from the last frame's: `keys` comes in as
+    /// `prev`'s (same size, clear, version and texture contents) and goes out
+    /// as `dl`'s, only the tiles `diff` (damage_diff of the two, `few`, just
+    /// made with this scratch) marked hashed again. A blinking cursor, a
+    /// spinner or a typed key changes a handful of instances out of a screen
+    /// of thousands; hashing them all took every core's worker each frame.
+    template <class TexVersion>
+    static void damage_step(const Diff& diff, const DrawList& dl, int w, int h, Color<Srgb> clear, std::uint64_t version,
+                            const TexVersion& texture_version, std::vector<std::uint64_t>& keys, DamageScratch& scratch,
+                            ThreadPool* pool = &shared_pool()) {
+        if (diff.tiles == 0) return;
+        key_tiles(dl, w, h, clear, version, texture_version, keys, &scratch.dirty, scratch, diff.tiles > 32 ? pool : nullptr);
     }
 
   private:

@@ -599,7 +599,7 @@ int main() {
             return dl;
         };
         const auto none = [](std::uint32_t) { return std::uint64_t{0}; };
-        bool same = true;
+        bool same = true, bounded = true;
         int stepped = 0, frames = 0;
         for (int round = 0; round < 20; ++round) {
             std::vector<Item> items;
@@ -623,13 +623,24 @@ int main() {
                 DrawList next = draw(items);
                 backend::Tiled::damage_keys(next, 1600, 1000, clear, 1, none, want, scratch);
                 ++frames;
-                if (backend::Tiled::damage_update(next, prev, 1600, 1000, clear, 1, none, keys, scratch)) { ++stepped; same = same && keys == want; }
-                else keys = want;
+                const auto diff = backend::Tiled::damage_diff(next, prev, 1600, 1000, scratch);
+                {   // no tile the hashes tell apart lies outside the lists' own bounds
+                    const int across = (1600 + backend::tile_size - 1) / backend::tile_size;
+                    for (std::size_t i = 0; i < want.size(); ++i)
+                        if (const int tx = static_cast<int>(i) % across, ty = static_cast<int>(i) / across; want[i] != keys[i])
+                            bounded = bounded && diff.known && tx >= diff.x0 && tx <= diff.x1 && ty >= diff.y0 && ty <= diff.y1;
+                }
+                if (diff.known && diff.few) {
+                    backend::Tiled::damage_step(diff, next, 1600, 1000, clear, 1, none, keys, scratch);
+                    ++stepped;
+                    same = same && keys == want;
+                } else keys = want;
                 prev = std::move(next);
             }
         }
         std::printf("       %d of %d frames stepped\n", stepped, frames);
         check(same, "800 random edits: every tile's key equals the whole frame's hash");
+        check(bounded, "...and no changed tile lies outside what the lists differ in");
         check(stepped > frames / 3, "...and a good part of them were stepped, not hashed whole");
 
         // and the pixels, through the device
@@ -647,6 +658,40 @@ int main() {
             prev = std::move(dl);
         }
         check(exact && used, "a small box coming, moving and going: stepped, and every pixel equals a full draw");
+
+        // a terminal's life: rows scrolling by, then a cursor blinking, a
+        // status line, nothing, another scroll. While every tile moves the
+        // tiles are hardly ever hashed; the pixels are a full draw's always.
+        const auto page = [&](int top, int cursor, int status) {
+            DrawList dl;
+            dl.fill_rect(Rect{0, 0, static_cast<float>(w), static_cast<float>(h)}, rgb<0x101418>);
+            for (int r = 0; r * 14 < h - 20; ++r)
+                for (int c = 0; c < 6 + (top + r) * 7 % 9; ++c)
+                    dl.fill_rect(Rect{static_cast<float>(6 + c * 22), static_cast<float>(4 + r * 14), static_cast<float>(8 + (top + r + c) * 5 % 11), 9},
+                                 rgb8(static_cast<std::uint8_t>((top + r) * 37), static_cast<std::uint8_t>(c * 29), 180));
+            if (cursor >= 0) dl.fill_rect(Rect{static_cast<float>(30 + cursor), 60, 8, 14}, rgb<0xF59E0B>.fade(0.6f));
+            dl.fill_rect(Rect{0, static_cast<float>(h - 16), static_cast<float>(20 + status * 9 % w), 16}, rgb<0x22C55E>);
+            return dl;
+        };
+        backend::MetalDevice term;
+        check(term.init_offscreen(), "a device for the scrolling canvas");
+        DrawList was = page(0, -1, 0);
+        (void)term.render_offscreen_damaged(was, clear, w, h);
+        bool scrolled = true;
+        int moves = 0, hashed = 0, top = 0;
+        for (int k = 0; k < 400; ++k) {
+            const int phase = k % 100;   // 60 of scroll, 20 of blinking, 10 of a status line, 10 of nothing or a line at a time
+            if (phase < 60) ++top;
+            else if (phase >= 90 && k % 2 == 0) ++top;
+            DrawList dl = page(top, phase >= 60 && phase < 80 && k % 2 == 0 ? 0 : -1, phase >= 80 && phase < 90 ? k : 0);
+            const auto d = term.render_offscreen_damaged(dl, clear, w, h, nullptr, &was);
+            if (phase < 60) { ++moves; hashed += term.last_hashed() ? 1 : 0; }
+            if (k % 3 == 0 || phase >= 60) scrolled = scrolled && !d.empty() && d == gpu.render_offscreen(dl, clear, w, h);
+            was = std::move(dl);
+        }
+        std::printf("       %d of %d scrolling frames hashed their tiles\n", hashed, moves);
+        check(scrolled, "scrolling, blinking and still by turns: every pixel equals a full draw");
+        check(hashed * 5 < moves, "...and a scrolling frame seldom hashes its tiles");
     }
 
     std::printf("\n%s  %d checks, %d failures\n",

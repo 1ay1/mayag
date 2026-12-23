@@ -764,9 +764,11 @@ if(MAYAG_BUILD_TESTS)
     add_test(NAME mayag_examples_use_only_mayag
              COMMAND ${CMAKE_COMMAND} -E env sh -c
                      "! grep -rnE 'jaal' '${CMAKE_CURRENT_SOURCE_DIR}/examples'")
+    # The one exception is test_frame_due: it is no app, it drives the window
+    # host itself, on a simulated clock, the way jaal's run loop does.
     add_test(NAME mayag_tests_use_only_mayag
              COMMAND ${CMAKE_COMMAND} -E env sh -c
-                     "! sed 's|//.*||' '${CMAKE_CURRENT_SOURCE_DIR}'/tests/*.cpp | grep -nE 'jaal(::|/)'")
+                     "cd '${CMAKE_CURRENT_SOURCE_DIR}/tests' && ! ls *.cpp | grep -vx test_frame_due.cpp | xargs sed 's|//.*||' | grep -nE 'jaal(::|/)'")
 
     # ... and mayag talks to jaal only through jaal's PUBLIC API: no
     # detail:: namespaces, no kernel keys (pool_access, cap_access), no
@@ -1064,17 +1066,30 @@ function(mayag_pch_variant name)
         DEPENDS mayag_pch_${name} $<TARGET_OBJECTS:mayag_pch_${name}>
         COMMENT "mayag: compiling the shared PCH's code (${name})"
         VERBATIM)
-    add_custom_target(mayag_pch_${name}_code DEPENDS ${code})
+    add_custom_target(mayag_pch_${name}_code DEPENDS ${code} ${code}.1)
+    # ninja starts first what heads the longest chain of steps, a step's time
+    # not counted. One empty step after it puts the longest job of all ahead
+    # of the files that link to it, not last with the other cores waiting.
+    add_custom_command(OUTPUT ${code}.1 COMMAND ${CMAKE_COMMAND} -E touch ${code}.1 DEPENDS ${code} COMMENT "" VERBATIM)
+    # the PCH file itself: depending on an object library orders its
+    # dependencies, not its object
+    add_custom_target(mayag_pch_${name}_ready DEPENDS mayag_pch_${name} $<TARGET_OBJECTS:mayag_pch_${name}>)
 endfunction()
 
 function(mayag_use_pch target name)
-    add_dependencies(${target} mayag_pch_${name}_code)
+    # A file compiles against the PCH alone; only the LINK needs its code. So
+    # the code is a link input, not a dependency of the target: that made
+    # every file wait for the one long optimise, the other cores idle.
+    add_dependencies(${target} mayag_pch_${name}_ready)
     target_compile_options(${target} PRIVATE "SHELL:-include-pch $<TARGET_OBJECTS:mayag_pch_${name}>")
     set(code ${CMAKE_CURRENT_BINARY_DIR}/mayag_pch/${name}_code.o)
-    set_source_files_properties(${code} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
-    target_sources(${target} PRIVATE ${code})
-    # No explicit dependency on the PCH needed: clang's -MD depfile lists the
-    # PCH, so ninja recompiles consumers whenever it is rebuilt.
+    target_link_libraries(${target} PRIVATE ${code})
+    set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS ${code} ${code}.1)   # ninja finds their rules by the file
+    if(NOT CMAKE_GENERATOR MATCHES "Ninja")
+        add_dependencies(${target} mayag_pch_${name}_code)   # make orders by target alone
+    endif()
+    # No explicit dependency on the PCH's contents needed: clang's -MD depfile
+    # lists the PCH, so ninja recompiles consumers whenever it is rebuilt.
 endfunction()
 
 if(MAYAG_PCH_ACTIVE)

@@ -21,9 +21,12 @@
 #include "kernel.hpp"   // KIND_* / FLAG_*: the one definition shader and CPU share
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace mayag {
@@ -213,6 +216,8 @@ class DrawList {
         struct Run { std::uint32_t count; Rect clip; std::uint32_t texture; BlendMode blend; bool outer; };
         std::vector<Instance> instances;
         std::vector<Run>      runs;
+        std::vector<Rect>     covers;   ///< the rects of what isn't a glyph (note_cover)
+        Rect                  bound{};  ///< of them all
     };
     /// `outer`: runs drawn under this clip are marked, so a replay can put
     /// them under the clip current THEN.
@@ -226,6 +231,14 @@ class DrawList {
             const std::size_t lo = std::max<std::size_t>(t.first, first);
             out.runs.push_back({static_cast<std::uint32_t>(t.first + t.count - lo), t.clip, t.texture, t.blend, t.clip == outer});
         }
+        out.covers.clear();
+        out.bound = {};
+        for (const Instance& i : out.instances) {
+            if (i.kind == static_cast<std::uint32_t>(ShapeKind::glyph)) continue;
+            const Rect r{i.rect.x, i.rect.y, i.rect.z, i.rect.w};
+            out.bound = out.covers.empty() ? r : out.bound.unite(r);
+            out.covers.push_back(r);
+        }
     }
     /// Append a recording moved by `d` (whole device pixels), its outer runs
     /// under the current clip: the same instances and batches as pushing
@@ -238,17 +251,20 @@ class DrawList {
         for (const auto& r : rec.runs) {
             Rect clip = r.outer ? current_clip_ : r.clip;
             if (!r.outer && moved && clip.size.x < 1e8f && clip.size.y < 1e8f) { clip.origin.x += d.x; clip.origin.y += d.y; }
-            for (std::size_t k = at; k < at + r.count; ++k) {
-                Instance& i = instances_[k];
-                if (moved) translate(i, d);
-                note_cover_at(i, k);
-            }
+            if (moved) for (std::size_t k = at; k < at + r.count; ++k) translate(instances_[k], d);
             // the batching rule of push(), a run at a time
             const bool joins = !batches_.empty() && !is_backdrop(instances_[at]) && !is_backdrop(instances_[batches_.back().first]) &&
                                batches_.back().texture == r.texture && batches_.back().blend == r.blend && batches_.back().clip == clip;
             if (joins) batches_.back().count += r.count;
             else batches_.push_back(Batch{static_cast<std::uint32_t>(at), r.count, clip, r.texture, r.blend});
             at += r.count;
+        }
+        if (!rec.covers.empty()) {
+            const auto by = [&](Rect r) { r.origin.x += d.x; r.origin.y += d.y; return r; };
+            cover_bound_ = covers_.size() == cover_from_ ? by(rec.bound) : cover_bound_.unite(by(rec.bound));
+            const std::size_t c0 = covers_.size();
+            covers_.insert(covers_.end(), rec.covers.begin(), rec.covers.end());
+            if (moved) for (std::size_t k = c0; k < covers_.size(); ++k) covers_[k] = by(covers_[k]);
         }
     }
     /// Move an instance by whole device pixels: its rect and a line's
@@ -339,7 +355,7 @@ class DrawList {
             cover_from_ = s.cover_from;
             cover_bound_ = s.bound;
             for (std::size_t k = std::max(s.cover_count, s.cover_from); k < covers_.size(); ++k)
-                cover_bound_ = cover_bound_.unite(covers_[k].rect);
+                cover_bound_ = cover_bound_.unite(covers_[k]);
         }
     }
 
@@ -397,6 +413,31 @@ class DrawList {
         i.color = premultiplied(c);
         i.params = {0.0f, 1.0f, 0.0f, 0.0f};
         push(i);
+    }
+
+    /// Many square-cornered rects at once: the instances fill_rect() would
+    /// push for each, laid out from `at` and scaled. A minimap's thousands of
+    /// bars every frame: each push checked the batch and converted its colour.
+    struct RectFill { Rect rect; Color<Srgb> color; };
+    void fill_rects(std::span<const RectFill> rects, Vec2 at, Vec2 scale = {1.0f, 1.0f}) {
+        if (rects.empty()) return;
+        const auto placed = [&](const Rect& r) {
+            return Rect{at.x + r.left() * scale.x, at.y + r.top() * scale.y, r.width() * scale.x, r.height() * scale.y};
+        };
+        fill_rect(placed(rects[0].rect), rects[0].color);   // opens or joins the batch
+        const auto more = rects.subspan(1);
+        const std::size_t base = instances_.size();
+        Instance i = instances_.back();
+        instances_.reserve(std::max(base + more.size(), instances_.capacity()));
+        covers_.reserve(std::max(covers_.size() + more.size(), covers_.capacity()));
+        for (const auto& [rect, color] : more) {
+            const Rect r = placed(rect);
+            i.rect  = {r.origin.x, r.origin.y, r.size.x, r.size.y};
+            i.color = premultiplied(color);
+            note_cover(i);
+            instances_.push_back(i);
+        }
+        batches_.back().count += static_cast<std::uint32_t>(more.size());
     }
 
     void stroke_rect(const Rect& r, float width, Color<Srgb> c, Corners radii = {},
@@ -701,13 +742,34 @@ class DrawList {
     /// Doing this once on the CPU means the shader never has to, and means an
     /// sRGB value can never reach the blender un-linearised.
     [[nodiscard]] Vec4 premultiplied(Color<Srgb> c) noexcept {
-        // Every glyph of a text run converts the same colour; skip the three
-        // pow()s when it repeats.
+        // Every glyph of a text run converts the same colour; skip the
+        // conversion when it repeats.
         if (c == last_srgb_) return last_premul_;
-        const auto l = c.to<Linear>();
         last_srgb_ = c;
-        last_premul_ = {l.c0 * l.a, l.c1 * l.a, l.c2 * l.a, l.a};
+        last_premul_ = {linear(c.c0) * c.a, linear(c.c1) * c.a, linear(c.c2) * c.a, c.a};
         return last_premul_;
+    }
+
+    /// to<Linear>() of one channel. Most colours a frame draws are bytes over
+    /// 255 (a theme's hex, a terminal's palette): those come from a table of
+    /// the very same values, not a pow() each.
+    [[nodiscard]] static float linear(float c) noexcept {
+        static const auto table = byte_table();
+        if (c >= 0.0f && c <= 1.0f) {
+            const auto& [v, l] = table[static_cast<std::size_t>(c * 255.0f + 0.5f)];
+            if (v == c) return l;
+        }
+        return detail::srgb_to_linear(c);
+    }
+    /// A function, not a lambda in place: that would be evaluated by the
+    /// compiler, whose pow() is another one (num::pow), a bit off this one.
+    [[nodiscard]] static std::array<std::pair<float, float>, 256> byte_table() noexcept {
+        std::array<std::pair<float, float>, 256> t{};
+        for (int n = 0; n < 256; ++n) {
+            const float v = static_cast<float>(n) / 255.0f;
+            t[static_cast<std::size_t>(n)] = {v, detail::srgb_to_linear(v)};
+        }
+        return t;
     }
 
     std::vector<Instance> instances_;
@@ -724,17 +786,15 @@ class DrawList {
     // instead of rescanning every instance since the backdrop for every glyph:
     // that scan was O(glyphs x instances), the single largest cost of
     // painting a screen of text (a terminal under a flood: 8 ms a frame).
-    // Append-only for the frame: each non-glyph rect with its instance index,
+    // Append-only for the frame: each non-glyph rect,
     // so any backdrop's covers are the suffix from cover_from_ -- set and
     // restore never rescan (a list of cards, each its own backdrop, stays
     // linear).
-    struct Cover { std::size_t at; Rect rect; };
-    std::vector<Cover>    covers_;
+    std::vector<Rect>     covers_;
     std::size_t           cover_from_ = 0;
     Rect                  cover_bound_{};   ///< of covers_[cover_from_ ..]
 
-    void note_cover(const Instance& o) { note_cover_at(o, instances_.size()); }
-    void note_cover_at(const Instance& o, std::size_t at) {
+    void note_cover(const Instance& o) {
         // Always kept, even while no backdrop is known: the painter clears
         // the backdrop inside a subtree and restores it after, and skipping
         // here made every restore rescan the list (paint went quadratic:
@@ -743,7 +803,7 @@ class DrawList {
         if (o.kind == static_cast<std::uint32_t>(ShapeKind::glyph)) return;
         const Rect r{o.rect.x, o.rect.y, o.rect.z, o.rect.w};
         cover_bound_ = covers_.size() == cover_from_ ? r : cover_bound_.unite(r);
-        covers_.push_back({at, r});
+        covers_.push_back(r);
     }
 
     /// The backdrop under a glyph at `dst`, or unknown if any non-glyph
@@ -754,7 +814,7 @@ class DrawList {
         if (text_backdrop_.w < 0.5f) return Vec4{};
         if (covers_.size() == cover_from_ || !cover_bound_.intersects(dst)) return text_backdrop_;   // the common case: O(1)
         for (std::size_t k = cover_from_; k < covers_.size(); ++k)
-            if (covers_[k].rect.intersects(dst)) return Vec4{};
+            if (covers_[k].intersects(dst)) return Vec4{};
         return text_backdrop_;
     }
 };

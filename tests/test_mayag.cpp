@@ -384,6 +384,43 @@ void test_draw_list() {
     check(dl.batches().size() == 2, "clip change opens a new batch");
     dl.pop_clip();
 
+    // Many rects at once are the instances, batches and covers of each alone.
+    {
+        std::vector<DrawList::RectFill> bars;
+        for (int i = 0; i < 300; ++i)
+            bars.push_back({Rect{0.1f * static_cast<float>(i % 40), 1.7f * static_cast<float>(i), 1.0f + 0.3f * static_cast<float>(i % 7), 1.4f},
+                            rgb8(static_cast<std::uint8_t>(i), static_cast<std::uint8_t>(i * 7), static_cast<std::uint8_t>(255 - i)).fade(i % 3 ? 0.22f : 0.95f)});
+        const Vec2 at{3.3f, 5.1f}, k{1.0f, 0.98f};
+        DrawList one, many;
+        for (DrawList* d : {&one, &many}) {
+            d->fill_rect({0, 0, 400, 400}, colors::black);
+            d->set_text_backdrop(colors::black);
+            d->push_clip({0, 0, 60, 300});
+        }
+        for (const auto& [r, c] : bars) one.fill_rect(Rect{at.x + r.left() * k.x, at.y + r.top() * k.y, r.width() * k.x, r.height() * k.y}, c);
+        many.fill_rects(bars, at, k);
+        many.fill_rects({}, at, k);
+        const auto a = one.text_backdrop(), b = many.text_backdrop();
+        check(one.size() == many.size() && std::memcmp(one.instances().data(), many.instances().data(), one.size() * sizeof(Instance)) == 0,
+              "fill_rects: the instances of fill_rect for each");
+        check(one.batches().size() == many.batches().size() && one.batches().back().count == many.batches().back().count,
+              "fill_rects: the same batches");
+        check(a.cover_count == b.cover_count && a.bound == b.bound, "fill_rects: the same covers");
+
+        // the byte table gives to<Linear>()'s very values, and so does a colour off it
+        bool exact = true;
+        const auto same = [&](Color<Srgb> c) {
+            DrawList d;
+            d.fill_rect({0, 0, 1, 1}, c);
+            const auto l = c.to<Linear>();
+            const Vec4 want{l.c0 * l.a, l.c1 * l.a, l.c2 * l.a, l.a};
+            exact = exact && std::memcmp(&d.instances()[0].color, &want, sizeof want) == 0;
+        };
+        for (int n = 0; n < 256; ++n) same(rgb8(static_cast<std::uint8_t>(n), static_cast<std::uint8_t>(255 - n), 128, 200));
+        for (const float v : {-0.2f, 0.00123f, 0.5f, 0.99999f, 1.0f, 1.3f}) same({v, 1.0f - v, v * 0.7f, 0.6f});
+        check(exact, "colours convert to exactly to<Linear>()'s values");
+    }
+
     // Nested clips intersect rather than replace.
     DrawList d2;
     d2.push_clip({0, 0, 100, 100});

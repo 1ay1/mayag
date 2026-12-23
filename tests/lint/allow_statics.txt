@@ -16,6 +16,8 @@ font/ot_shape.hpp: static ShaperSelector sel = nullptr;
 backend/thread_pool.hpp: static ThreadPool pool{[] {
 # diag's one writer: a magic static too, and a jaal pool (any thread may post).
 core/diag.hpp: static ::jaal::kernel::pool p{1};
+# Hands out ids no two texts share: one atomic add, nothing is read through it.
+editor/buffer.hpp: static std::atomic<std::uint64_t> n{1};
 # Not built on Linux (Windows / macOS platform code).
 font/dwrite_raster.hpp: static Runtime r = [] {
 platform/macos_loop.hpp: static Class cls = [] {
