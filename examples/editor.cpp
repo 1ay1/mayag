@@ -1478,11 +1478,8 @@ struct Editor {
         return Sub::batch(
             when(m.editor_box.animating(), Sub::on_frame([](double dt) -> Msg { return Tick{dt}; })),
             when((m.focus == Focus::editor && m.idle < 15.0) || !m.toast_list.empty(),
-                 Sub::stream("blink", [](mayag::Sink<Msg> out, std::stop_token st) {
-                     while (!st.stop_requested()) {
-                         std::this_thread::sleep_for(530ms);
-                         if (!st.stop_requested()) out.send(Blink{});
-                     }
+                 Sub::stream("blink", [](const mayag::Unlocked& cap, mayag::Sink<Msg> out, std::stop_token st) {
+                     while (!mayag::delay_for(cap, st, 530ms)) out.send(Blink{});
                  })));
     }
 };

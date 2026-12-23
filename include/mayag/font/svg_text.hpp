@@ -14,34 +14,37 @@
 #pragma once
 
 #include "../image/svg.hpp"
+#include "../core/sync.hpp"
 #include "font.hpp"
 #include "system.hpp"
 
 #include <cstdio>
 #include <map>
 #include <memory>
-#include <mutex>
+#include <optional>
 #include <string>
 
 namespace mayag::imageio {
 
 namespace svg_text_detail {
 
-struct Faces {
-    std::mutex m;
-    std::map<std::string, std::shared_ptr<typo::Face>> by_path;
-    std::map<std::string, const typo::system::FontEntry*> by_query;
-
-    std::shared_ptr<typo::Face> open(const typo::system::FontEntry& e) {
-        const std::string key = e.path + "#" + std::to_string(e.face_index);
-        std::lock_guard lock(m);
-        auto& slot = by_path[key];
-        if (!slot) slot = typo::Face::from_file(e.path, e.face_index);
-        return slot;
-    }
-};
-
-inline Faces& faces() { static Faces f; return f; }
+/// The face of `e`, opened once per process; nullopt when it can't be.
+[[nodiscard]] inline std::optional<Frozen<typo::Face>> open_face(const typo::system::FontEntry& e) {
+    using Map = std::map<std::string, Frozen<typo::Face>>;
+    static Cell<Map> by_path;
+    const std::string key = e.path + "#" + std::to_string(e.face_index);
+    if (auto have = by_path.read([](const Map& m, const std::string& k) -> std::optional<Frozen<typo::Face>> {
+            const auto it = m.find(k);
+            return it != m.end() ? std::optional{it->second} : std::nullopt;
+        }, key))
+        return have;
+    // read outside the lock (a file); a racing thread may too, and the first in wins
+    const auto made = typo::Face::from_file(e.path, e.face_index);
+    if (!made) return std::nullopt;
+    using Vals = std::span<const std::pair<std::uint32_t, float>>;
+    return by_path.with([](Map& m, std::string k, Frozen<typo::Face> f) { return std::optional{m.try_emplace(std::move(k), std::move(f)).first->second}; },
+                        key, Frozen<typo::Face>::make(*made, Vals{}));
+}
 
 [[nodiscard]] inline std::string trim_name(std::string_view v) {
     while (!v.empty() && (v.front() == ' ' || v.front() == '"' || v.front() == '\'')) v.remove_prefix(1);
@@ -128,23 +131,23 @@ inline void number(std::string& out, float v) {
     std::vector<SvgGlyph> out;
     const auto* entry = resolve(font.family, font.weight, font.italic);
     if (!entry) return out;
-    auto face = faces().open(*entry);
+    const auto face = open_face(*entry);
     if (!face) return out;
     const auto& db = typo::system::Database::instance();
     const auto cps = decode(utf8);
     std::uint16_t prev = 0;
-    std::shared_ptr<typo::Face> prev_face;
+    std::optional<Frozen<typo::Face>> prev_face;
     for (const auto cp : cps) {
-        std::shared_ptr<typo::Face> f = face;
+        Frozen<typo::Face> f = *face;
         std::uint16_t gid = f->glyph_for(cp);
         if (gid == 0 && cp != ' ' && cp != 0xA0) {
             if (const auto* fb = db.covering(cp)) {
-                if (auto alt = faces().open(*fb)) { const auto g2 = alt->glyph_for(cp); if (g2) { f = alt; gid = g2; } }
+                if (const auto alt = open_face(*fb)) { const auto g2 = (*alt)->glyph_for(cp); if (g2) { f = *alt; gid = g2; } }
             }
         }
         SvgGlyph g;
         g.advance = f->advance(gid, font.size);
-        if (!out.empty() && prev_face == f && f->has_kerning()) out.back().advance += f->kern(prev, gid, font.size);
+        if (!out.empty() && prev_face && &**prev_face == &*f && f->has_kerning()) out.back().advance += f->kern(prev, gid, font.size);
         const auto o = f->outline(gid);
         if (!o.empty()) g.d = outline_path(o, f->scale_for(font.size));
         out.push_back(std::move(g));

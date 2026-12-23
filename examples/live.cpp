@@ -23,7 +23,6 @@
 #include <fstream>
 #include <stop_token>
 #include <string>
-#include <thread>
 #include <variant>
 
 using namespace mayag;
@@ -170,14 +169,11 @@ struct Live {
         // subscription is returned and stops it (via the stop_token) when it
         // vanishes, so "stream while m.streaming" needs no start/stop plumbing.
         return when(m.streaming, Sub::stream("cpu",
-            [](mayag::Sink<Msg> out, std::stop_token st) {
+            [](const mayag::Unlocked& cap, mayag::Sink<Msg> out, std::stop_token st) {
                 CpuSampler sampler;
                 sampler.sample();   // prime the delta
-                while (!st.stop_requested()) {
-                    std::this_thread::sleep_for(100ms);
-                    if (!st.stop_requested())
-                        out.send(Sample{static_cast<float>(sampler.sample())});
-                }
+                while (!mayag::delay_for(cap, st, 100ms))
+                    out.send(Sample{static_cast<float>(sampler.sample())});
             }));
     }
 };
@@ -210,7 +206,7 @@ int main(int argc, char** argv) {
         // exercises the real streaming path: a background thread feeding
         // update() through the inbox, driven by the same loop the window uses.
         for (int i = 0; i < 200 && rt.model().samples < 3; ++i) {
-            std::this_thread::sleep_for(5ms);
+            mayag::pause_for(5ms);
             rt.tick();
         }
 

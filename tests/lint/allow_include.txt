@@ -41,30 +41,11 @@ editor/syntax.hpp: const_cast thread_local
 # mmap/MapViewOfFile take a non-const pointer for a read-only mapping.
 font/mapped_file.hpp: const_cast
 
-# The SVG <text> shaper is a std::function the renderer calls from whatever
-# thread renders the image (it has no capability parameter), and it opens each
-# font file once into a cache. The mutex is a leaf around that map; nothing
-# else runs under it.
-font/svg_text.hpp: mutex
-
-# addPresentedHandler runs on a thread Metal owns. The mutex is a leaf
-# around two small vectors the handler appends to and the render thread
-# drains; nothing else runs under it.
-backend/metal.hpp: mutex
-
-# The run-loop wake is called from jaal's mailbox on any thread (that is its
-# job) and coalesces with one atomic flag; const_cast for a CoreFoundation
-# constant the C API declares non-const.
-platform/macos_loop.hpp: atomic const_cast
+# A CoreFoundation constant the C API declares non-const.
+platform/macos_loop.hpp: const_cast
 
 # libwayland's listener tables are declared non-const in C.
 platform/wayland_protocol.hpp: const_cast
 # render_to_pixels' default FontStack: one per thread, so two threads can never
 # draw through one atlas (the language guarantees it; no lock, no claim).
 mayag.hpp: thread_local
-
-# A process-wide counter naming each buffer's text (EditorState::text_id):
-# one relaxed fetch_add when a buffer is made, copied or given a new text,
-# so a cache made for one text never passes for another's version N. A
-# number, never a synchronisation point; buffers are made on any thread.
-editor/buffer.hpp: atomic

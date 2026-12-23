@@ -34,6 +34,7 @@
 #include "gpu_policy.hpp"
 #include "tiled.hpp"   // Tiled::damage_keys, tile_size
 #include "../core/diag.hpp"
+#include "../core/sync.hpp"
 
 #include <objc/message.h>
 #include <objc/objc.h>
@@ -50,7 +51,6 @@ extern "C" void  objc_autoreleasePoolPop(void*);
 #include <cstring>
 #include <dlfcn.h>
 #include <map>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -208,36 +208,40 @@ class PresentSink {
     [[nodiscard]] id block() noexcept { return reinterpret_cast<id>(&block_); }
 
     void begin(unsigned long drawable_id, FrameTag tag, double submit_s) {
-        std::lock_guard lock{m_};
-        // CAMetalLayer recycles a few drawables, and their ids. An entry whose
-        // handler never fired is stale by the time its id comes round again;
-        // left in place it would take this frame's presentation (and lose
-        // its tag: the input that frame answers would never be measured).
-        for (auto it = pending_.begin(); it != pending_.end(); ++it)
-            if (it->first == drawable_id) {
-                if (done_.size() < 1024) done_.push_back(it->second);  // reported as dropped
-                pending_.erase(it);
-                break;
-            }
-        // A handler that never fires (a layer torn down mid-flight) must not
-        // make this grow without bound.
-        if (pending_.size() >= 64) pending_.erase(pending_.begin());
-        pending_.push_back({drawable_id, Presented{tag, submit_s, 0.0}});
+        frames_.with([](Frames& f, unsigned long did, Presented p) {
+            // CAMetalLayer recycles a few drawables, and their ids. An entry whose
+            // handler never fired is stale by the time its id comes round again;
+            // left in place it would take this frame's presentation (and lose
+            // its tag: the input that frame answers would never be measured).
+            for (auto it = f.pending.begin(); it != f.pending.end(); ++it)
+                if (it->first == did) {
+                    if (f.done.size() < 1024) f.done.push_back(it->second);  // reported as dropped
+                    f.pending.erase(it);
+                    break;
+                }
+            // A handler that never fires (a layer torn down mid-flight) must not
+            // make this grow without bound.
+            if (f.pending.size() >= 64) f.pending.erase(f.pending.begin());
+            f.pending.push_back({did, p});
+        }, drawable_id, Presented{tag, submit_s, 0.0});
     }
 
     [[nodiscard]] std::vector<Presented> take() {
-        std::lock_guard lock{m_};
-        return std::exchange(done_, {});
+        return frames_.with([](Frames& f) { return std::exchange(f.done, {}); });
     }
 
     /// Drawables the display has given back so far (shown or replaced). It
     /// moving is the sign that nextDrawable has one to hand out again.
     [[nodiscard]] std::uint64_t returned() {
-        std::lock_guard lock{m_};
-        return returned_;
+        return frames_.read([](const Frames& f) { return f.returned; });
     }
 
   private:
+    struct Frames {
+        std::vector<std::pair<unsigned long, Presented>> pending;
+        std::vector<Presented>                           done;
+        std::uint64_t                                    returned = 0;
+    };
     struct Descriptor {
         unsigned long reserved;
         unsigned long size;
@@ -264,22 +268,20 @@ class PresentSink {
         PresentSink* s = b->sink;
         const double t   = mtl::msg<double>(drawable, mtl::sel("presentedTime"));
         const auto   did = mtl::msg<unsigned long>(drawable, mtl::sel("drawableID"));
-        std::lock_guard lock{s->m_};
-        ++s->returned_;
-        for (auto it = s->pending_.begin(); it != s->pending_.end(); ++it) {
-            if (it->first != did) continue;
-            it->second.presented_s = t;
-            if (s->done_.size() < 1024) s->done_.push_back(it->second);
-            s->pending_.erase(it);
-            break;
-        }
+        s->frames_.with([](Frames& f, unsigned long shown, double at) {
+            ++f.returned;
+            for (auto it = f.pending.begin(); it != f.pending.end(); ++it) {
+                if (it->first != shown) continue;
+                it->second.presented_s = at;
+                if (f.done.size() < 1024) f.done.push_back(it->second);
+                f.pending.erase(it);
+                break;
+            }
+        }, did, t);
     }
 
-    Block                                              block_{};
-    std::mutex                                         m_;
-    std::vector<std::pair<unsigned long, Presented>>   pending_;
-    std::vector<Presented>                             done_;
-    std::uint64_t                                      returned_ = 0;
+    Block        block_{};
+    Cell<Frames> frames_;   // Apple's thread calls invoke(); the UI thread the rest
 };
 
 /// A Metal rendering device bound to a CAMetalLayer.

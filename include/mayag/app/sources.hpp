@@ -263,22 +263,8 @@ inline constexpr bool jaal::loop_only<mayag::Edit<Model>> = true;
 // (Vec2, Rect and Color are declared Sendable and Frozen in core/sync.hpp,
 // beside the types, so every layer that shares them sees the claim.)
 
-/// Declare that a type of YOURS may travel between threads in a Msg or a
-/// task argument (it owns everything it holds), at global scope:
-///     MAYAG_SENDABLE(my::Handle);
-/// Every use is a claim a human made; keep them rare and say why beside it.
-#define MAYAG_SENDABLE(...) \
-    template <> inline constexpr bool jaal::sendable_opt_in<__VA_ARGS__> = true
-/// Declare a type of yours immutable once built, so it may be shared without
-/// a copy (`Shared<T>`):  MAYAG_FROZEN(my::Glyphs);
-#define MAYAG_FROZEN(...) \
-    template <> inline constexpr bool jaal::frozen_opt_in<__VA_ARGS__> = true
-/// Declare that every member function of a type of yours is safe to call from
-/// several threads at once, so threads may share ONE of it (`CoOwned<T>`):
-///     MAYAG_SYNC(my::Wakeup);   // signal() is one syscall; only its owner waits
-/// The strongest claim of the three: say beside it why it holds.
-#define MAYAG_SYNC(...) \
-    template <> inline constexpr bool jaal::sync_opt_in<__VA_ARGS__> = true
+// (MAYAG_SENDABLE / MAYAG_FROZEN / MAYAG_SYNC: core/sync.hpp)
+
 /// Route a whole message group to ONE `update(Model&, Group)` instead of one
 /// per leaf: the program's own seam, e.g. a root that stamps the step time
 /// into the model and then dispatches. A design decision, so it is said by

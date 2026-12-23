@@ -17,6 +17,7 @@
 // here exercises the actual runtime loop, not a parallel fake one.
 
 #include "../core/event.hpp"
+#include "../core/sync.hpp"   // pause_for
 #include "../backend/software.hpp"
 #include "../backend/tiled.hpp"
 #include "../image/png.hpp"
@@ -149,7 +150,7 @@ class Headless {
         if (atlas_sync_) atlas_sync_(*gpu_);
         const int w = static_cast<int>(size_.x * dpi_), h = static_cast<int>(size_.y * dpi_);
         for (int i = 0; i < runs + 3; ++i) {   // three to warm up: pipeline, atlas, clocks
-            if (gap.count() > 0) std::this_thread::sleep_for(gap);
+            if (gap.count() > 0) pause_for(gap);
             (void)gpu_->render_offscreen(last_, last_clear_, w, h);
             if (i >= 3) ms.push_back(gpu_->last_gpu_ms());
         }

@@ -923,12 +923,10 @@ flips:
 
 ```cpp
 static Sub subscribe(const Model& m) {
-    return when(m.streaming, Sub::stream("cpu", [](mayag::Sink<Msg> out, std::stop_token st) {
+    return when(m.streaming, Sub::stream("cpu", [](const mayag::Unlocked& cap, mayag::Sink<Msg> out, std::stop_token st) {
         CpuSampler s;
-        while (!st.stop_requested()) {
-            std::this_thread::sleep_for(100ms);
+        while (!mayag::delay_for(cap, st, 100ms))   // true once stopped, at once
             out.send(Sample{s.read()});
-        }
     }));
 }
 ```

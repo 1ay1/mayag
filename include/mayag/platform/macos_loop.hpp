@@ -32,7 +32,6 @@
 
 #include <jaal/jaal.hpp>
 
-#include <atomic>
 #include <chrono>
 #include <algorithm>
 #include <cmath>
@@ -187,7 +186,7 @@ class RunLoop {
 
     /// Any thread. Coalesced: one signal per burst until the loop runs it.
     void wake() noexcept {
-        if (pending_.exchange(true, std::memory_order_acq_rel)) return;
+        if (!pending_.raise_first()) return;
         CFRunLoopSourceSignal(wake_);
         CFRunLoopWakeUp(rl_);
     }
@@ -267,8 +266,8 @@ class RunLoop {
     static CFAbsoluteTime far_future() { return CFAbsoluteTimeGetCurrent() + kForever; }
 
     void woken() {
-        pending_.store(false, std::memory_order_release);   // before the turn: a
-        turn();                                             // later wake re-signals
+        pending_.lower();   // before the turn: a later wake re-signals
+        turn();
     }
     void turn() { if (!stopped_ && on_turn) on_turn(); }
 
@@ -501,7 +500,7 @@ class RunLoop {
     CFRunLoopSourceRef       sig_src_ = nullptr;
     id                       target_ = nullptr;
     id                       link_ = nullptr;
-    std::atomic<bool>        pending_{false};
+    jaal::flag               pending_;
     bool                     stopped_ = false;
     std::optional<double>    last_vsync_;
 };

@@ -42,7 +42,6 @@ extern "C" {
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -652,7 +651,7 @@ struct Video {
     /// stops the old one and starts one at the new time.
     static Sub decoder(const Model& m) {
         return Sub::stream("playback:" + std::to_string(m.epoch),
-            [](mayag::Sink<Msg> out, std::stop_token st, double from, int epoch, int max_w) {
+            [](const mayag::Unlocked& cap, mayag::Sink<Msg> out, std::stop_token st, double from, int epoch, int max_w) {
             Decoder d;                       // owned by this thread alone
             if (!d.open(g_path)) { out.send(Ended{}); return; }
             double ignored = 0.0;
@@ -685,10 +684,7 @@ struct Video {
                 const double target = pts - first_pts;
                 const double elapsed =
                     std::chrono::duration<double>(clk::now() - started).count();
-                if (target > elapsed) {
-                    std::this_thread::sleep_for(
-                        std::chrono::duration<double>(target - elapsed));
-                }
+                if (target > elapsed && mayag::delay_for(cap, st, std::chrono::duration<double>(target - elapsed))) return;
                 if (st.stop_requested()) return;
                 out.send(Frame{mayag::Shared<ImageData>::make(std::move(*px)), pts, ms, epoch});
             }
@@ -935,7 +931,7 @@ int main(int argc, char** argv) {
                                   std::chrono::milliseconds(ms);
             while (!pred() && std::chrono::steady_clock::now() < deadline) {
                 rt.tick();
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                mayag::pause_for(std::chrono::milliseconds(2));
             }
         };
 
@@ -1085,7 +1081,7 @@ int main(int argc, char** argv) {
                 // Let a redundant second decode land if one was queued.
                 for (int i = 0; i < 400; ++i) {
                     rt.tick();
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    mayag::pause_for(std::chrono::milliseconds(2));
                 }
                 ok(rt.model().frames - decodes_before == 1,
                    "a single click decodes exactly one frame (" +
@@ -1122,7 +1118,7 @@ int main(int argc, char** argv) {
                                        std::chrono::milliseconds(1200);
                     while (std::chrono::steady_clock::now() < until) {
                         rt.tick();
-                        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+                        mayag::pause_for(std::chrono::milliseconds(3));
                     }
                     // Playing, so at or just after the target -- never back
                     // at the position it was playing from before.
@@ -1226,7 +1222,7 @@ int main(int argc, char** argv) {
                 const int paused_at = rt.model().frames;
                 for (int i = 0; i < 60; ++i) {
                     rt.tick();
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    mayag::pause_for(std::chrono::milliseconds(2));
                 }
                 ok(rt.model().frames == paused_at,
                    "and pausing at the new size stops cleanly");

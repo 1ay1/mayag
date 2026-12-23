@@ -35,7 +35,6 @@
 #include <chrono>
 #include <memory>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -159,7 +158,7 @@ struct Player {
     /// when the stream starts (the key stays "decoder" while playing).
     static Sub decoder(const Model& m) {
         return Sub::stream("decoder",
-            [](mayag::Sink<Msg> out, std::stop_token st, int from) {
+            [](const mayag::Unlocked& cap, mayag::Sink<Msg> out, std::stop_token st, int from) {
                 using clk = std::chrono::steady_clock;
                 for (int i = from; i < kTotalFrames && !st.stop_requested(); ++i) {
                     const auto t0 = clk::now();
@@ -168,7 +167,7 @@ struct Player {
                                          clk::now() - t0).count();
                     if (st.stop_requested()) return;
                     out.send(Frame{std::move(pixels), i, ms});
-                    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                    if (mayag::delay_for(cap, st, std::chrono::milliseconds(16))) return;
                 }
             },
             m.frame);
@@ -270,7 +269,7 @@ int main(int argc, char** argv) {
         while (rt.model().frame < 5 &&
                std::chrono::steady_clock::now() < deadline) {
             rt.tick();
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            mayag::pause_for(std::chrono::milliseconds(1));
         }
         ok(rt.model().playing, "play starts the decoder");
         ok(rt.model().frame >= 5, "frames arrive from the worker thread");
@@ -286,12 +285,12 @@ int main(int argc, char** argv) {
         // still on its way; asserting immediately would test a race.
         for (int i = 0; i < 50; ++i) {
             rt.tick();
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            mayag::pause_for(std::chrono::milliseconds(1));
         }
         const int settled = rt.model().frame;
         for (int i = 0; i < 50; ++i) {
             rt.tick();
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            mayag::pause_for(std::chrono::milliseconds(1));
         }
         ok(rt.model().frame == settled, "and no further frames arrive");
 
@@ -310,7 +309,7 @@ int main(int argc, char** argv) {
         while (rt.model().seeking &&
                std::chrono::steady_clock::now() < seek_deadline) {
             rt.tick();
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            mayag::pause_for(std::chrono::milliseconds(1));
         }
         ok(!rt.model().seeking, "the decoded frame lands and clears the flag");
         ok(rt.model().frame == 120, "and it is the frame that was asked for");

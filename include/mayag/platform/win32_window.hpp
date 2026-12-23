@@ -40,6 +40,7 @@
 #include "../backend/software.hpp"
 #include "../backend/tiled.hpp"
 #include "../core/event.hpp"
+#include "../core/sync.hpp"   // pause_for
 #include "../render/draw_list.hpp"
 #include "types.hpp"
 #include "concepts.hpp"   // check_capabilities
@@ -653,7 +654,7 @@ class Win32Window {
         if (::IsClipboardFormatAvailable(CF_UNICODETEXT) == FALSE) return {};
         bool open = false;
         for (int i = 0; i < tries && !open; ++i) {
-            if (i > 0) ::Sleep(5);   // only with tries > 1: a worker, never the UI thread
+            if (i > 0) pause_for(std::chrono::milliseconds(5));   // only with tries > 1: a worker, never the UI thread
             open = ::OpenClipboard(nullptr) != FALSE;
         }
         if (!open) return {};

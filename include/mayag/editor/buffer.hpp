@@ -28,9 +28,9 @@
 #include "syntax.hpp"
 #include "../core/event.hpp"
 #include "../core/scroll_state.hpp"
+#include "../core/sync.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <climits>
 #include <compare>
 #include <cstdint>
@@ -1463,8 +1463,8 @@ class EditorState {
     std::uint64_t            saved_id_ = 0;
     std::uint64_t            version_ = 1;
     [[nodiscard]] static std::uint64_t next_text_id() noexcept {
-        static std::atomic<std::uint64_t> n{1};
-        return n.fetch_add(1, std::memory_order_relaxed);
+        static IdSource n;
+        return n.next();
     }
     // a copy edits on its own from here: a new id, so a cache made for one
     // never passes for the other at the same version; a move keeps it
