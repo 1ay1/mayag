@@ -228,6 +228,29 @@ enum : std::uint32_t {
     activation_token_commit     = 3,
     activation_token_destroy    = 4,
 
+    // xdg-foreign-unstable-v2: one client's window as the parent of
+    // another's. Each mayag window is a connection of its own, so this is
+    // how a child (Preferences, a dialog) names the main window.
+    exporter_destroy            = 0,
+    exporter_export_toplevel    = 1,
+    exported_destroy            = 0,
+    importer_destroy            = 0,
+    importer_import_toplevel    = 1,
+    imported_destroy            = 0,
+    imported_set_parent_of      = 1,
+
+    // primary-selection-unstable-v1: what is selected is pasted with a
+    // middle click, with no copy in between (the X11 habit, kept by Wayland).
+    prim_mgr_create_source      = 0,
+    prim_mgr_get_device         = 1,
+    prim_mgr_destroy            = 2,
+    prim_device_set_selection   = 0,
+    prim_device_destroy         = 1,
+    prim_offer_receive          = 0,
+    prim_offer_destroy          = 1,
+    prim_source_offer           = 0,
+    prim_source_destroy         = 1,
+
     // xdg-shell
     wm_base_destroy         = 0,
     wm_base_get_xdg_surface = 2,
@@ -479,6 +502,26 @@ struct XdgTables {
     wl_message layer_surface_methods[8]{};
     wl_message layer_surface_events[2]{};
     const wl_interface* activation_get_t[1]{};
+    const wl_interface* export_t[2]{};
+    const wl_interface* import_t[2]{};
+    const wl_interface* imported_parent_t[1]{};
+    wl_message exporter_methods[2]{};
+    wl_message exported_methods[1]{};
+    wl_message exported_events[1]{};
+    wl_message importer_methods[2]{};
+    wl_message imported_methods[2]{};
+    wl_message imported_events[1]{};
+    const wl_interface* prim_source_new_t[1]{};
+    const wl_interface* prim_device_new_t[2]{};
+    const wl_interface* prim_set_sel_t[2]{};
+    const wl_interface* prim_offer_t[1]{};
+    wl_message prim_mgr_methods[3]{};
+    wl_message prim_device_methods[2]{};
+    wl_message prim_device_events[2]{};
+    wl_message prim_offer_methods[2]{};
+    wl_message prim_offer_events[1]{};
+    wl_message prim_source_methods[2]{};
+    wl_message prim_source_events[2]{};
     const wl_interface* activation_activate_t[2]{};
     const wl_interface* activation_serial_t[2]{};
     const wl_interface* activation_surface_t[1]{};
@@ -507,6 +550,14 @@ struct XdgTables {
     wl_interface activation_token{};
     wl_interface layer_shell{};
     wl_interface layer_surface{};
+    wl_interface exporter{};
+    wl_interface exported{};
+    wl_interface importer{};
+    wl_interface imported{};
+    wl_interface prim_mgr{};
+    wl_interface prim_device{};
+    wl_interface prim_offer{};
+    wl_interface prim_source{};
 
     XdgTables() {
         const Lib& L = lib();
@@ -734,6 +785,58 @@ struct XdgTables {
         activation_token_methods[3] = {"commit",      "",   null_types};
         activation_token_methods[4] = {"destroy",     "",   null_types};
         activation_token_events[0] = {"done", "s", null_types};
+
+        // ── zxdg_exporter_v2 / zxdg_importer_v2 ──────────────────────────────
+        //
+        // The parent exports its toplevel and is told a handle (a string);
+        // the child imports the handle and says "that is my parent".
+        export_t[0] = &exported;
+        export_t[1] = L.i_surface;
+        import_t[0] = &imported;
+        import_t[1] = nullptr;                       // the handle: a string
+        imported_parent_t[0] = L.i_surface;
+        exporter_methods[0] = {"destroy",         "",   null_types};
+        exporter_methods[1] = {"export_toplevel", "no", export_t};
+        exporter = wl_interface{"zxdg_exporter_v2", 1, 2, exporter_methods, 0, nullptr};
+        exported_methods[0] = {"destroy", "",  null_types};
+        exported_events[0]  = {"handle",  "s", null_types};
+        exported = wl_interface{"zxdg_exported_v2", 1, 1, exported_methods, 1, exported_events};
+        importer_methods[0] = {"destroy",         "",   null_types};
+        importer_methods[1] = {"import_toplevel", "ns", import_t};
+        importer = wl_interface{"zxdg_importer_v2", 1, 2, importer_methods, 0, nullptr};
+        imported_methods[0] = {"destroy",       "",  null_types};
+        imported_methods[1] = {"set_parent_of", "o", imported_parent_t};
+        imported_events[0]  = {"destroyed",     "",  null_types};
+        imported = wl_interface{"zxdg_imported_v2", 1, 2, imported_methods, 1, imported_events};
+
+        // ── zwp_primary_selection_device_manager_v1 and its objects ───────────
+        //
+        // The clipboard's shape (manager, device, source, offer), for the
+        // selection that needs no Copy.
+        prim_source_new_t[0] = &prim_source;
+        prim_device_new_t[0] = &prim_device;
+        prim_device_new_t[1] = L.i_seat;
+        prim_set_sel_t[0]    = &prim_source;
+        prim_set_sel_t[1]    = nullptr;                // the serial
+        prim_offer_t[0]      = &prim_offer;
+        prim_mgr_methods[0] = {"create_source", "n",  prim_source_new_t};
+        prim_mgr_methods[1] = {"get_device",    "no", prim_device_new_t};
+        prim_mgr_methods[2] = {"destroy",       "",   null_types};
+        prim_mgr = wl_interface{"zwp_primary_selection_device_manager_v1", 1, 3, prim_mgr_methods, 0, nullptr};
+        prim_device_methods[0] = {"set_selection", "?ou", prim_set_sel_t};
+        prim_device_methods[1] = {"destroy",       "",    null_types};
+        prim_device_events[0]  = {"data_offer",    "n",   prim_offer_t};
+        prim_device_events[1]  = {"selection",     "?o",  prim_offer_t};
+        prim_device = wl_interface{"zwp_primary_selection_device_v1", 1, 2, prim_device_methods, 2, prim_device_events};
+        prim_offer_methods[0] = {"receive", "sh", null_types};
+        prim_offer_methods[1] = {"destroy", "",   null_types};
+        prim_offer_events[0]  = {"offer",   "s",  null_types};
+        prim_offer = wl_interface{"zwp_primary_selection_offer_v1", 1, 2, prim_offer_methods, 1, prim_offer_events};
+        prim_source_methods[0] = {"offer",     "s",  null_types};
+        prim_source_methods[1] = {"destroy",   "",   null_types};
+        prim_source_events[0]  = {"send",      "sh", null_types};
+        prim_source_events[1]  = {"cancelled", "",   null_types};
+        prim_source = wl_interface{"zwp_primary_selection_source_v1", 1, 2, prim_source_methods, 2, prim_source_events};
         activation_token = wl_interface{"xdg_activation_token_v1", 1, 5, activation_token_methods, 1, activation_token_events};
     }
 };

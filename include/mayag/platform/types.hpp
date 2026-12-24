@@ -100,6 +100,10 @@ struct WindowConfig {
     /// gets. Opening fails where the desktop has no such thing: ask
     /// platform::has_popovers() first.
     bool        popover     = false;
+    /// A child's parent, as the parent's window gave it (foreign_handle()):
+    /// the child is its dialog -- above it, and floating in a tiling WM.
+    /// Empty, or a platform without one: a window of its own.
+    std::string parent{};
 };
 
 /// Where a popover of `size` goes on an output of `full`, of which bars leave

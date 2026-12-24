@@ -117,6 +117,26 @@ struct read_clipboard {
     }
 };
 
+/// The primary selection (Linux): what is selected is there to paste with
+/// a middle click, with no Copy in between. WritePrimary when the user
+/// finishes a selection, ReadPrimary on a middle click where text goes. A
+/// platform without one (macOS, Windows) sets nothing and reads "".
+struct WritePrimary { std::string text; };
+using write_primary = jaal::pure_fx<WritePrimary, "write_primary">;
+template <class Msg> struct ReadPrimary { std::function<Msg(std::string)> make; };
+struct read_primary {
+    static constexpr std::string_view name = "read_primary";
+    template <class Msg> using type = ReadPrimary<Msg>;
+    template <class F, class M>
+    static auto fmap(F&& f, ReadPrimary<M> e) -> ReadPrimary<std::invoke_result_t<F, M>> {
+        return {[f = std::forward<F>(f), g = std::move(e.make)](std::string s) { return f(g(std::move(s))); }};
+    }
+    template <class Id, class F, class M>
+    static auto fmap_with(const Id& id, F&& f, ReadPrimary<M> e) -> ReadPrimary<std::invoke_result_t<F, const Id&, M>> {
+        return {[id, f = std::forward<F>(f), g = std::move(e.make)](std::string s) { return f(id, g(std::move(s))); }};
+    }
+};
+
 using ClipItem = platform::ClipItem;
 
 /// The clipboard by type: every type it offers now, and the data of the
@@ -355,7 +375,7 @@ using backlog = jaal::pure_fx<SetBacklog, "backlog">;
 template <class Msg>
 using window_cmd = jaal::Cmd<Msg, set_title, write_clipboard, set_fullscreen, set_cursor,
                              focus, upload_image, release_image, patch_image, read_clipboard, read_clipboard_data,
-                             write_clipboard_data, window_action, world>;
+                             write_clipboard_data, write_primary, read_primary, window_action, world>;
 
 }  // namespace mayag
 

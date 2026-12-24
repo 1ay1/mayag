@@ -834,6 +834,30 @@ class window_host {
             return e.make(window_.get_clipboard());
         }
     }
+    /// The primary selection, where the window has one.
+    void handle(const WritePrimary& e) {
+        if constexpr (requires { window_.set_primary(std::string_view{}); }) window_.set_primary(e.text);
+        else (void)e;
+    }
+    /// Read as the clipboard is: the owner asked on this thread, its pipe
+    /// read on the clipboard lane. No primary selection here: "".
+    template <class Msg>
+    std::optional<Msg> handle(ReadPrimary<Msg> e) {
+        if constexpr (requires { { window_.primary_read_fd() } -> std::same_as<int>; } &&
+                      platform::has<W, platform::cap::pipes_clipboard> &&
+                      !platform::has<W, platform::cap::scripted> && std::same_as<Msg, typename P::Msg>) {
+            const int fd = window_.primary_read_fd();
+            if (fd < 0) return e.make(window_.get_primary());
+            if (!clip_lane_) clip_lane_.emplace(1u);
+            pastes_.push_back({std::move(e.make),
+                               clip_lane_->submit(+[](std::stop_token, int f) { return W::read_clipboard_fd(f); }, fd)});
+            return std::nullopt;
+        } else if constexpr (requires { { window_.get_primary() } -> std::convertible_to<std::string>; }) {
+            return e.make(window_.get_primary());
+        } else {
+            return e.make(std::string{});
+        }
+    }
     /// Several types onto the clipboard (an image and its text); a window
     /// that knows only text takes the text.
     void handle(const WriteClipboardData& e) {
@@ -1146,6 +1170,15 @@ class window_host {
     }
 
   private:
+    /// What a child names its parent by, where the platform has such a thing
+    /// (Wayland: an xdg-foreign handle); empty otherwise.
+    [[nodiscard]] std::string parent_handle() {
+        if constexpr (requires { { window_.foreign_handle() } -> std::convertible_to<std::string>; })
+            return window_.foreign_handle();
+        else
+            return {};
+    }
+
     /// Open / retitle / close child windows to match the model.
     void reconcile_children(const typename P::Model& model) {
         if constexpr (has_children) {
@@ -1165,7 +1198,8 @@ class window_host {
                 auto opened = W::open(platform::WindowConfig{.title = w.title, .app_id = cfg_.app_id, .size = w.size, .min_size = w.min_size,
                                                              .resizable = w.resizable,
                                                              .decorated = true, .transparent = false, .vsync = cfg_.vsync,
-                                                             .background = theme_.background, .child = true});
+                                                             .background = theme_.background, .child = true,
+                                                             .parent = parent_handle()});
                 if (!opened) continue;
                 auto s = std::make_unique<Surface>(w, std::move(*opened));
                 // the main window's loop reads the app's event queue and hands
@@ -2052,8 +2086,9 @@ class window_host {
     }
     [[nodiscard]] bool has_handled() const noexcept { return !handled_.empty(); }
 
-    /// Other clients pasting OUR text: the writes go to the clipboard lane
-    /// (a reader that stalls holds a worker, never the frame).
+    /// Other clients pasting OUR text (the clipboard's, the primary
+    /// selection's): the writes go to the clipboard lane -- a reader that
+    /// stalls holds a worker, never the frame.
     void send_clipboard() {
         if constexpr (platform::has<W, platform::cap::pipes_clipboard>) {
             for (auto& s : window_.take_clipboard_sends()) {

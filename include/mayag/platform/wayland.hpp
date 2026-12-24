@@ -706,6 +706,22 @@ class WaylandWindow {
 
         wl::request(toplevel_, wl::toplevel_set_title, cfg.title.c_str());
         wl::request(toplevel_, wl::toplevel_set_app_id, app_id_.c_str());
+        // A child says whose it is before it is first shown: that is when a
+        // tiling WM decides it floats, and a stacking one keeps it above.
+        if (importer_ != nullptr && !cfg.parent.empty()) {
+            imported_ = wl::request_new(importer_, wl::importer_import_toplevel, &wl::xdg().imported,
+                                        wl::version_of(importer_), cfg.parent.c_str());
+            if (imported_ != nullptr) {
+                wl::add_listener(imported_, &imported_listener, this);
+                wl::request(imported_, wl::imported_set_parent_of, surface_);
+            }
+        }
+        // The main window can be named by its children (foreign_handle()).
+        if (exporter_ != nullptr && !cfg.child) {
+            exported_ = wl::request_new(exporter_, wl::exporter_export_toplevel, &wl::xdg().exported,
+                                        wl::version_of(exporter_), surface_);
+            if (exported_ != nullptr) wl::add_listener(exported_, &exported_listener, this);
+        }
         if (!cfg.resizable) {
             const auto iw = static_cast<std::int32_t>(cfg.size.x);
             const auto ih = static_cast<std::int32_t>(cfg.size.y);
@@ -1345,6 +1361,47 @@ class WaylandWindow {
     [[nodiscard]] std::string get_clipboard() {
         const int fd = clipboard_read_fd();
         return fd < 0 ? clipboard_ : read_clipboard_fd(fd);
+    }
+
+    /// The primary selection: what is selected, there to paste with a middle
+    /// click, no Copy in between. The clipboard's dance on its own objects
+    /// (zwp_primary_selection_*): ours is offered as text under the latest
+    /// input serial, another client's middle click arrives as `send` (the
+    /// host writes it with the clipboard's, take_clipboard_sends), and
+    /// primary_read_fd() asks the owner for its text. A compositor without
+    /// the protocol: nothing is set, and nothing is read.
+    void set_primary(std::string_view text) {
+        if (prim_mgr_ == nullptr || prim_device_ == nullptr || last_serial_ == 0 || text.empty()) return;
+        primary_.assign(text);
+        if (prim_source_ != nullptr) wl::request_destroy(prim_source_, wl::prim_source_destroy);
+        prim_source_ = wl::request_new(prim_mgr_, wl::prim_mgr_create_source, &wl::xdg().prim_source, wl::version_of(prim_mgr_));
+        if (prim_source_ == nullptr) return;
+        wl::add_listener(prim_source_, &prim_source_listener, this);
+        for (const char* mime : {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"})
+            wl::request(prim_source_, wl::prim_source_offer, mime);
+        wl::request(prim_device_, wl::prim_device_set_selection, prim_source_, last_serial_);
+        if (display_ != nullptr) wl::lib().display_flush(display_);
+    }
+    /// A pipe the selection's owner writes its text into, or -1 when it is
+    /// ours or there is none (get_primary() answers then).
+    [[nodiscard]] int primary_read_fd() {
+        if (prim_source_ != nullptr || prim_offer_ == nullptr || prim_mime_.empty()) return -1;
+        int fds[2];
+        if (::pipe2(fds, O_CLOEXEC) != 0) return -1;
+        wl::request(prim_offer_, wl::prim_offer_receive, prim_mime_.c_str(), fds[1]);
+        ::close(fds[1]);
+        wl::lib().display_flush(display_);
+        return fds[0];
+    }
+    /// The primary selection, read here and now (tests; a host with no lane).
+    [[nodiscard]] std::string get_primary() {
+        const int fd = primary_read_fd();
+        return fd >= 0 ? read_clipboard_fd(fd) : prim_source_ != nullptr ? primary_ : std::string{};
+    }
+    void make_primary_device() {
+        if (prim_device_ != nullptr || prim_mgr_ == nullptr || seat_ == nullptr) return;
+        prim_device_ = wl::request_new(prim_mgr_, wl::prim_mgr_get_device, &wl::xdg().prim_device, wl::version_of(prim_mgr_), seat_);
+        if (prim_device_ != nullptr) wl::add_listener(prim_device_, &prim_device_listener, this);
     }
 
     /// Read the current frame back as RGBA8, for screenshots and golden tests.
@@ -1988,6 +2045,10 @@ class WaylandWindow {
             w->seat_ = bind(L.i_seat, seat_max < 8 ? seat_max : 8);
             if (w->seat_ != nullptr) wl::add_listener(w->seat_, &seat_listener, w);
             w->make_data_device();
+            w->make_primary_device();
+        } else if (id == "zwp_primary_selection_device_manager_v1") {
+            w->prim_mgr_ = bind(&wl::xdg().prim_mgr, 1);
+            w->make_primary_device();
         } else if (id == "wl_data_device_manager") {
             // drag-and-drop in: files dropped from a file manager (v3: actions)
             if (L.i_ddm != nullptr && L.i_data_device != nullptr && L.i_data_offer != nullptr) {
@@ -2022,6 +2083,10 @@ class WaylandWindow {
         } else if (id == "zwp_text_input_manager_v3") {
             w->text_input_mgr_ = bind(&wl::xdg().text_input_mgr, 1);
             w->make_text_input();
+        } else if (id == "zxdg_exporter_v2") {
+            if (!w->cfg_.child) w->exporter_ = bind(&wl::xdg().exporter, 1);
+        } else if (id == "zxdg_importer_v2") {
+            if (!w->cfg_.parent.empty()) w->importer_ = bind(&wl::xdg().importer, 1);
         }
     }
 
@@ -2362,11 +2427,54 @@ class WaylandWindow {
         void (*release)(void*, wl::proxy*);
     } buffer_listener{&on_buffer_release};
 
+    // ── xdg-foreign: the handle our children name us by ────────────────
+
+    static void on_exported_handle(void* data, wl::proxy*, const char* handle) {
+        self(data)->foreign_handle_ = handle != nullptr ? handle : "";
+    }
+    static inline const struct {
+        void (*handle)(void*, wl::proxy*, const char*);
+    } exported_listener{&on_exported_handle};
+
+    static void on_imported_destroyed(void* data, wl::proxy* imported) {
+        // the parent went first: we are a window of our own now
+        Impl* w = self(data);
+        if (w->imported_ == imported) w->imported_ = nullptr;
+        wl::request_destroy(imported, wl::imported_destroy);
+    }
+    static inline const struct {
+        void (*destroyed)(void*, wl::proxy*);
+    } imported_listener{&on_imported_destroyed};
+
     // ── seat ────────────────────────────────────────────────────────────
 
     static void on_seat_caps(void* data, wl::proxy* seat, std::uint32_t caps) {
         Impl* w = self(data);
         const wl::Lib& L = wl::lib();
+
+        // A capability that went away took its object with it: the last
+        // mouse or keyboard was unplugged (a KVM switch, a Bluetooth keyboard
+        // asleep, a virtual keyboard closed). The old wl_pointer / wl_keyboard
+        // never speaks again, so it is released here -- and asked for anew
+        // below when the device comes back, or the window would stay deaf to
+        // it until the program restarts.
+        if ((caps & wl::seat_cap_pointer) == 0 && w->pointer_ != nullptr) {
+            wl::destroy(w->cursor_device_);
+            w->cursor_device_ = nullptr;
+            if (wl::version_of(w->pointer_) >= 3) wl::request_destroy(w->pointer_, wl::pointer_release);
+            else wl::destroy(w->pointer_);
+            w->pointer_ = nullptr;
+            if (w->raw_) w->raw_(raw::PointerFocus{false});
+            w->pending_.push_back(MouseMove{Vec2{-1.0f, -1.0f}, Vec2{}, w->mods_});   // nothing is hovered
+        }
+        if ((caps & wl::seat_cap_keyboard) == 0 && w->keyboard_ != nullptr) {
+            if (wl::version_of(w->keyboard_) >= 3) wl::request_destroy(w->keyboard_, wl::keyboard_release);
+            else wl::destroy(w->keyboard_);
+            w->keyboard_ = nullptr;
+            w->mods_ = Mods{};          // no key is held on a keyboard that is gone
+            w->repeat_.cancel();
+            if (w->compose_state_ != nullptr && w->xkb_.compose_reset != nullptr) w->xkb_.compose_reset(w->compose_state_);
+        }
 
         if ((caps & wl::seat_cap_pointer) != 0 && w->pointer_ == nullptr) {
             w->pointer_ = wl::request_new(seat, wl::seat_get_pointer, L.i_pointer,
@@ -2546,6 +2654,53 @@ class WaylandWindow {
         void (*drop)(void*, wl::proxy*);
         void (*selection)(void*, wl::proxy*, wl::proxy*);
     } data_device_listener{&on_dd_data_offer, &on_dd_enter, &on_dd_leave, &on_dd_motion, &on_dd_drop, &on_dd_selection};
+
+    // ── the primary selection ──────────────────────────────────────────────
+
+    static void on_prim_offer_mime(void* data, wl::proxy* offer, const char* mime) {
+        // the text an offer has, best first (its types come before `selection`)
+        Impl* w = self(data);
+        const std::string_view m{mime};
+        const int rank = m == "text/plain;charset=utf-8" ? 3 : m == "UTF8_STRING" ? 2 : (m == "text/plain" || m == "TEXT" || m == "STRING") ? 1 : 0;
+        if (rank == 0) return;
+        if (w->prim_new_offer_ != offer) { w->prim_new_offer_ = offer; w->prim_new_rank_ = 0; }
+        if (rank > w->prim_new_rank_) { w->prim_new_rank_ = rank; w->prim_new_mime_ = m; }
+    }
+    static inline const struct {
+        void (*offer)(void*, wl::proxy*, const char*);
+    } prim_offer_listener{&on_prim_offer_mime};
+
+    static void on_prim_data_offer(void* data, wl::proxy*, wl::proxy* offer) {
+        wl::add_listener(offer, &prim_offer_listener, self(data));
+    }
+    static void on_prim_selection(void* data, wl::proxy*, wl::proxy* offer) {
+        // the selection changed hands (null: nothing is selected anywhere)
+        Impl* w = self(data);
+        if (w->prim_offer_ != nullptr && w->prim_offer_ != offer) wl::request_destroy(w->prim_offer_, wl::prim_offer_destroy);
+        w->prim_offer_ = offer;
+        w->prim_mime_ = offer != nullptr && offer == w->prim_new_offer_ ? w->prim_new_mime_ : std::string{};
+        w->prim_new_offer_ = nullptr;
+    }
+    static inline const struct {
+        void (*data_offer)(void*, wl::proxy*, wl::proxy*);
+        void (*selection)(void*, wl::proxy*, wl::proxy*);
+    } prim_device_listener{&on_prim_data_offer, &on_prim_selection};
+
+    static void on_prim_send(void* data, wl::proxy*, const char*, std::int32_t fd) {
+        // a middle click somewhere: written by the host, off the UI thread
+        Impl* w = self(data);
+        w->clip_sends_.push_back(ClipboardSend{fd, w->primary_});
+    }
+    static void on_prim_cancelled(void* data, wl::proxy* source) {
+        // something else is selected now
+        Impl* w = self(data);
+        if (w->prim_source_ == source) { w->prim_source_ = nullptr; w->primary_.clear(); }
+        wl::request_destroy(source, wl::prim_source_destroy);
+    }
+    static inline const struct {
+        void (*send)(void*, wl::proxy*, const char*, std::int32_t);
+        void (*cancelled)(void*, wl::proxy*);
+    } prim_source_listener{&on_prim_send, &on_prim_cancelled};
 
     // ── pointer ─────────────────────────────────────────────────────────
 
@@ -3194,6 +3349,11 @@ class WaylandWindow {
         wl::destroy(viewport_);
         wl::destroy(frac_scale_);
         wl::destroy(decoration_);
+        if (imported_ != nullptr) wl::request_destroy(imported_, wl::imported_destroy);
+        if (exported_ != nullptr) wl::request_destroy(exported_, wl::exported_destroy);
+        if (importer_ != nullptr) wl::request_destroy(importer_, wl::importer_destroy);
+        if (exporter_ != nullptr) wl::request_destroy(exporter_, wl::exporter_destroy);
+        imported_ = exported_ = importer_ = exporter_ = nullptr;
         wl::destroy(toplevel_);
         wl::destroy(xdg_surface_);
         if (popover_role_ != nullptr) wl::request_destroy(popover_role_, wl::layer_surface_destroy);
@@ -3211,6 +3371,11 @@ class WaylandWindow {
         if (data_device_ != nullptr) wl::request_destroy(data_device_, wl::data_device_release);
         wl::destroy(ddm_);
         drag_offer_ = data_device_ = ddm_ = nullptr;
+        if (prim_offer_ != nullptr)  wl::request_destroy(prim_offer_, wl::prim_offer_destroy);
+        if (prim_source_ != nullptr) wl::request_destroy(prim_source_, wl::prim_source_destroy);
+        if (prim_device_ != nullptr) wl::request_destroy(prim_device_, wl::prim_device_destroy);
+        if (prim_mgr_ != nullptr)    wl::request_destroy(prim_mgr_, wl::prim_mgr_destroy);
+        prim_offer_ = prim_new_offer_ = prim_source_ = prim_device_ = prim_mgr_ = nullptr;
 
         // The globals bound off the registry are proxies too, and leak if they
         // are not destroyed. wl_display_disconnect frees the connection but
@@ -3269,6 +3434,15 @@ class WaylandWindow {
     std::vector<ClipItem> clip_items_;      ///< ours, by type (set_clipboard_data)
     wl::proxy* source_         = nullptr;   ///< our wl_data_source while we own the clipboard
     std::vector<ClipboardSend> clip_sends_;  ///< other clients' pastes of our text, for the host to write
+    wl::proxy* prim_mgr_       = nullptr;   ///< zwp_primary_selection_device_manager_v1
+    wl::proxy* prim_device_    = nullptr;
+    wl::proxy* prim_source_    = nullptr;   ///< ours, while what is selected is ours
+    wl::proxy* prim_offer_     = nullptr;   ///< the selection, as offered to us
+    std::string prim_mime_;                 ///< ...and its best text type
+    wl::proxy* prim_new_offer_ = nullptr;   ///< the offer whose types are arriving
+    int        prim_new_rank_  = 0;
+    std::string prim_new_mime_;
+    std::string primary_;                   ///< our selected text
     std::uint32_t last_serial_ = 0;         ///< the latest input event's serial (set_selection needs one)
     Vec2       drag_pos_{};
     wl::proxy* output_         = nullptr;
@@ -3287,6 +3461,11 @@ class WaylandWindow {
     bool       outside_        = false;     ///< the pointer is on the backdrop
     double     popover_since_  = 0.0;
     wl::proxy* decoration_     = nullptr;
+    wl::proxy* exporter_       = nullptr;   ///< xdg-foreign: the main window tells its handle
+    wl::proxy* exported_       = nullptr;
+    wl::proxy* importer_       = nullptr;   ///< ...and a child names its parent by it
+    wl::proxy* imported_       = nullptr;
+    std::string foreign_handle_;
     wl::proxy* deco_manager_   = nullptr;
     wl::proxy* frac_manager_   = nullptr;
     wl::proxy* frac_scale_     = nullptr;
@@ -3482,11 +3661,17 @@ class WaylandWindow {
     [[nodiscard]] double event_seconds(std::uint32_t ms) const noexcept { return p_->event_seconds(ms); }
     void set_photon_sink(std::function<void(double)> f) { p_->set_photon_sink(std::move(f)); }
     void begin_move()                    { p_->begin_move(); }
+    /// What a child window names this one by (WindowConfig::parent); empty
+    /// where the compositor has no xdg-foreign.
+    [[nodiscard]] std::string foreign_handle() const { return p_ ? p_->foreign_handle_ : std::string{}; }
     void minimize()                      { p_->minimize(); }
     void activate(const std::string& token) { p_->activate(token); }
     void toggle_maximize()               { p_->toggle_maximize(); }
     void set_clipboard(std::string_view text) { p_->set_clipboard(text); }
     [[nodiscard]] std::string get_clipboard() { return p_->get_clipboard(); }
+    void set_primary(std::string_view text) { p_->set_primary(text); }
+    [[nodiscard]] std::string get_primary() { return p_->get_primary(); }
+    [[nodiscard]] int primary_read_fd() { return p_->primary_read_fd(); }
     [[nodiscard]] int clipboard_read_fd() { return p_->clipboard_read_fd(); }
     [[nodiscard]] int clipboard_read_fd(std::string_view mime) { return p_->clipboard_read_fd(mime); }
     [[nodiscard]] std::vector<std::string> clipboard_types() const { return p_->clipboard_types(); }

@@ -272,6 +272,9 @@ class Headless {
     [[nodiscard]] int fullscreen_calls() const noexcept { return fullscreen_calls_; }
 
     [[nodiscard]] std::string get_clipboard() { return clipboard_; }
+    /// The primary selection, kept apart from the clipboard as on Linux.
+    void set_primary(std::string_view s) { primary_ = std::string{s}; }
+    [[nodiscard]] std::string get_primary() { return primary_; }
 
     [[nodiscard]] std::vector<std::uint8_t> read_pixels() { return fb_.to_rgba8(); }
 
@@ -457,6 +460,7 @@ class Headless {
 
     std::string title_ = "mayag";
     std::string clipboard_;
+    std::string primary_;
     std::vector<ClipItem> clip_items_;
     bool        fullscreen_ = false;
     int         fullscreen_calls_ = 0;
