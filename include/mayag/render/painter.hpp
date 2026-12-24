@@ -14,6 +14,7 @@
 #include "../scene/node.hpp"
 #include "draw_list.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <string_view>
@@ -199,7 +200,8 @@ class PaintCache {
         Entry& e = entries_[k];
         e.frame = frame_;
         e.origin = whole;
-        dl.record_since(first, cur, e.rec);
+        dl.record_since(first, cur, e.rec, ++last_id_);
+        dl.mark_recorded(first, e.rec);   // next frame's replay of it is these bytes
         e.bounds = Rect{};
         bool any = false;
         for (const Instance& i : e.rec.instances) {
@@ -213,6 +215,9 @@ class PaintCache {
     struct Entry { DrawList::Recording rec; Vec2 origin{}; Rect bounds{}; std::uint64_t frame = 0; };
     std::unordered_map<std::uint64_t, Entry> entries_;
     std::uint64_t frame_ = 0, atlas_epoch_ = ~0ull;
+    /// The names of what this cache recorded (DrawList::Recording::id): each
+    /// its own, and no other cache's -- they start from when it was made.
+    std::uint64_t last_id_ = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) << 20;
 };
 
 

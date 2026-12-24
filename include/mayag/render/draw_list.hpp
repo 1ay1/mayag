@@ -148,13 +148,42 @@ struct Batch {
     BlendMode     blend = BlendMode::normal;
 };
 
+namespace detail {
+/// An allocator whose resize() leaves memory as it is: a DrawList's storage
+/// keeps last frame's instances past its end, and a replay of what already
+/// lies there takes them as they are (DrawList::replay).
+template <class T>
+struct KeepBytes {
+    using value_type = T;
+    KeepBytes() noexcept = default;
+    template <class U> KeepBytes(const KeepBytes<U>&) noexcept {}
+    [[nodiscard]] T* allocate(std::size_t n) { return std::allocator<T>{}.allocate(n); }
+    void deallocate(T* p, std::size_t n) noexcept { std::allocator<T>{}.deallocate(p, n); }
+    template <class U> void construct(U*) noexcept { static_assert(std::is_trivially_copyable_v<U>); }
+    template <class U, class A0, class... A> void construct(U* p, A0&& a0, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A0>(a0), std::forward<A>(a)...); }
+    template <class U> friend bool operator==(const KeepBytes&, const KeepBytes<U>&) noexcept { return true; }
+};
+}  // namespace detail
+
 /// The per-frame command buffer. Cleared and refilled each frame — the
 /// allocation is amortised, so steady-state frames do zero heap work.
 class DrawList {
   public:
+    using Instances = std::vector<Instance, detail::KeepBytes<Instance>>;
+
     void clear() noexcept {
+        // What the storage holds stays in it: a replay of the same recording
+        // at the same place finds its instances lying there (replay()).
+        if (!instances_.empty()) {
+            held_.spans.swap(spans_);
+            held_.data = instances_.data();
+            held_.capacity = instances_.capacity();
+        }
+        held_.at = 0;
         instances_.clear();
         batches_.clear();
+        spans_.clear();
+        groups_.clear();
         clip_stack_.clear();
         current_clip_ = Rect{Vec2{}, Vec2{num::inf, num::inf}};
         text_backdrop_ = Vec4{};
@@ -169,21 +198,54 @@ class DrawList {
         batches_.reserve(n / 8 + 4);
     }
 
-    [[nodiscard]] const std::vector<Instance>& instances() const noexcept { return instances_; }
+    [[nodiscard]] const Instances& instances() const noexcept { return instances_; }
     [[nodiscard]] const std::vector<Batch>& batches() const noexcept { return batches_; }
     [[nodiscard]] std::size_t size() const noexcept { return instances_.size(); }
     [[nodiscard]] bool empty() const noexcept { return instances_.empty(); }
 
-    /// Byte-identical instances and batches: the frame would draw the same
-    /// pixels (given the same textures). Instances and Batch are plain data.
-    [[nodiscard]] bool same_as(const DrawList& o) const noexcept {
-        static_assert(std::is_trivially_copyable_v<Instance>);
-        if (instances_.size() != o.instances_.size() || batches_.size() != o.batches_.size()) return false;
-        // Instances are value-initialised (padding zeroed), so bytes compare.
-        // (Empty: data() may be null, and memcmp on null is UB even for 0 bytes.)
-        if (!instances_.empty() &&
-            std::memcmp(instances_.data(), o.instances_.data(), instances_.size() * sizeof(Instance)) != 0)
-            return false;
+    /// Where a stretch of the list came from: instances [first, first +
+    /// count) are recording `id` moved by `d`, byte for byte. Two lists that
+    /// hold the same span at the same place hold the same bytes there, and
+    /// nobody has to read them to know: a screen of text is megabytes of
+    /// instances, and comparing a frame with the last one (is it the same
+    /// picture? which of it must be sent to the GPU?) was most of what a
+    /// blinking cursor cost.
+    struct Span { std::uint32_t first = 0, count = 0; std::uint64_t id = 0; Vec2 d{}; };
+    /// Instances that lie together in the list and belong together on the
+    /// screen: [first, first + count) are of one batch and one kind -- a line
+    /// of plain glyphs (`text`), or many shapes in a row (a minimap's bars, a
+    /// chart's points) -- inside this box (each one's quad with its skirt). A
+    /// frame planner places the group, not each of its instances.
+    struct Group { std::uint32_t first = 0, count = 0; float x0 = 0, y0 = 0, x1 = 0, y1 = 0; bool text = false; };
+    /// Shapes are grouped from this many on: fewer are placed one by one,
+    /// each by its own box.
+    static constexpr std::uint32_t group_shapes_from = 64;
+    [[nodiscard]] const std::vector<Span>& spans() const noexcept { return spans_; }
+    [[nodiscard]] const std::vector<Group>& groups() const noexcept { return groups_; }
+
+    struct Range { std::uint32_t first = 0, count = 0; };
+    /// Where this list's instances may differ from `prev`'s at the same
+    /// index (those past `prev`'s end included): every instance outside
+    /// `out` is the same bytes in both. Stretches both lists replayed from
+    /// one recording are not read; the rest is compared in blocks.
+    void diff(const DrawList& prev, std::vector<Range>& out) const {
+        out.clear();
+        const auto add = [&](std::size_t a, std::size_t b) {
+            if (!out.empty() && out.back().first + out.back().count == a) out.back().count += static_cast<std::uint32_t>(b - a);
+            else out.push_back({static_cast<std::uint32_t>(a), static_cast<std::uint32_t>(b - a)});
+        };
+        const std::size_t common = unvouched(prev, [&](std::size_t a, std::size_t b) {
+            constexpr std::size_t block = 16;   // 2 kB
+            for (; a < b; a += block) {
+                const std::size_t e = std::min(a + block, b);
+                if (std::memcmp(&instances_[a], &prev.instances_[a], (e - a) * sizeof(Instance)) != 0) add(a, e);
+            }
+            return true;
+        });
+        if (instances_.size() > common) add(common, instances_.size());
+    }
+    [[nodiscard]] bool same_batches(const DrawList& o) const noexcept {
+        if (batches_.size() != o.batches_.size()) return false;
         for (std::size_t i = 0; i < batches_.size(); ++i) {
             const Batch& a = batches_[i];
             const Batch& b = o.batches_[i];
@@ -194,10 +256,26 @@ class DrawList {
         }
         return true;
     }
+
+    /// Byte-identical instances and batches: the frame would draw the same
+    /// pixels (given the same textures). Instances and Batch are plain data.
+    [[nodiscard]] bool same_as(const DrawList& o) const noexcept {
+        static_assert(std::is_trivially_copyable_v<Instance>);
+        if (instances_.size() != o.instances_.size() || !same_batches(o)) return false;
+        // Instances are value-initialised (padding zeroed), so bytes compare.
+        bool same = true;
+        unvouched(o, [&](std::size_t a, std::size_t b) {
+            return same = std::memcmp(&instances_[a], &o.instances_[a], (b - a) * sizeof(Instance)) == 0;
+        });
+        return same;
+    }
     /// Copy `o`'s commands into this list, reusing its storage.
     void assign_from(const DrawList& o) {
         instances_.assign(o.instances_.begin(), o.instances_.end());
         batches_.assign(o.batches_.begin(), o.batches_.end());
+        spans_.assign(o.spans_.begin(), o.spans_.end());
+        groups_.assign(o.groups_.begin(), o.groups_.end());
+        held_ = {};
     }
 
     /// Trade commands with `o`: how a window keeps a frame it was handed (to
@@ -206,6 +284,10 @@ class DrawList {
     void swap_commands(DrawList& o) noexcept {
         instances_.swap(o.instances_);
         batches_.swap(o.batches_);
+        spans_.swap(o.spans_);
+        groups_.swap(o.groups_);
+        held_ = {};     // other storage now: what it holds is told by
+        o.held_ = {};   // its spans, at the next clear()
     }
 
     /// What was pushed since some point: the instances as they lie in the
@@ -218,10 +300,15 @@ class DrawList {
         std::vector<Run>      runs;
         std::vector<Rect>     covers;   ///< the rects of what isn't a glyph (note_cover)
         Rect                  bound{};  ///< of them all
+        std::uint64_t         id = 0;   ///< the recorder's name for these instances (Span); 0: none
+        std::vector<Group>    groups;   ///< its lines of glyphs and rows of shapes, `first` from its own start
     };
     /// `outer`: runs drawn under this clip are marked, so a replay can put
     /// them under the clip current THEN.
-    void record_since(std::size_t first, const Rect& outer, Recording& out) const {
+    /// `id`: the caller's name for what is recorded, another for every
+    /// recording it ever makes (0: none -- a replay of it is then just its
+    /// instances, vouched for by nothing).
+    void record_since(std::size_t first, const Rect& outer, Recording& out, std::uint64_t id = 0) const {
         out.instances.assign(instances_.begin() + static_cast<std::ptrdiff_t>(std::min(first, instances_.size())), instances_.end());
         out.runs.clear();
         std::size_t b = batches_.size();
@@ -239,18 +326,97 @@ class DrawList {
             out.bound = out.covers.empty() ? r : out.bound.unite(r);
             out.covers.push_back(r);
         }
+        out.id = id;
+        out.groups.clear();
+        std::size_t at = 0;
+        for (const auto& r : out.runs) {
+            Group g{};
+            const auto flush = [&] { if (g.count >= (g.text ? 2u : group_shapes_from)) out.groups.push_back(g); g = {}; };
+            for (std::size_t k = at; k < at + r.count; ++k) {
+                const Instance& i = out.instances[k];
+                if (is_backdrop(i)) { flush(); continue; }   // reads what is under it: never one of a group
+                // as a frame planner tells text from shapes (FramePlanner::is_text)
+                const bool text = r.blend == BlendMode::normal && i.kind == static_cast<std::uint32_t>(ShapeKind::glyph) &&
+                                  (i.flags & instance_flags::gradient) == 0;
+                const float pad = kernel::quad_pad(i.kind, i.flags, i.params.x);
+                const float x0 = i.rect.x - pad, y0 = i.rect.y - pad, x1 = i.rect.x + i.rect.z + pad, y1 = i.rect.y + i.rect.w + pad;
+                // text: while it stays on the line so far; shapes: while they follow one another
+                if (g.count != 0 && g.text == text && (!text || (y0 < g.y1 && y1 > g.y0))) {
+                    ++g.count;
+                    g.x0 = std::min(g.x0, x0); g.y0 = std::min(g.y0, y0); g.x1 = std::max(g.x1, x1); g.y1 = std::max(g.y1, y1);
+                    continue;
+                }
+                flush();
+                g = {static_cast<std::uint32_t>(k), 1, x0, y0, x1, y1, text};
+            }
+            flush();
+            at += r.count;
+        }
     }
+    /// The instances from `first` on are `rec`, just recorded from them: say
+    /// so, as a replay of it would.
+    void mark_recorded(std::size_t first, const Recording& rec) {
+        // its groups are those of everything in it, found again: the ones
+        // told while it was drawn go (groups stay in list order, none twice)
+        while (!groups_.empty() && groups_.back().first >= first) groups_.pop_back();
+        note_span(first, rec, Vec2{});
+    }
+
+  private:
+    void note_span(std::size_t base, const Recording& rec, Vec2 d) {
+        if (rec.instances.empty() || rec.id == 0) return;
+        spans_.push_back({static_cast<std::uint32_t>(base), static_cast<std::uint32_t>(rec.instances.size()), rec.id, d});
+        for (const Group& g : rec.groups)
+            groups_.push_back({static_cast<std::uint32_t>(base) + g.first, g.count, g.x0 + d.x, g.y0 + d.y, g.x1 + d.x, g.y1 + d.y, g.text});
+    }
+    /// The storage holds, from `base` on, this very recording moved by `d`:
+    /// what clear() left there, and nothing has been written over it since.
+    [[nodiscard]] bool lies_there(std::size_t base, const Recording& rec, Vec2 d) noexcept {
+        // the very storage, not one that grew since (nor a later one at an address this one had)
+        if (rec.id == 0 || held_.spans.empty() || held_.data != instances_.data() || held_.capacity != instances_.capacity()) return false;
+        while (held_.at < held_.spans.size() && held_.spans[held_.at].first < base) ++held_.at;   // replays come in list order
+        if (held_.at == held_.spans.size()) return false;
+        const Span& h = held_.spans[held_.at];
+        return h.first == base && h.count == rec.instances.size() && h.id == rec.id && h.d.x == d.x && h.d.y == d.y;
+    }
+    /// f(a, b) for each stretch [a, b) below both lists' ends that no span
+    /// they share vouches for, in order, until one returns false. Returns
+    /// how many instances both lists have.
+    template <class F>
+    std::size_t unvouched(const DrawList& o, F&& f) const {
+        const std::size_t common = std::min(instances_.size(), o.instances_.size());
+        std::size_t at = 0, i = 0, j = 0;
+        while (i < spans_.size() && j < o.spans_.size()) {
+            const Span& a = spans_[i];
+            const Span& b = o.spans_[j];
+            if (a.first < b.first) { ++i; continue; }
+            if (b.first < a.first) { ++j; continue; }
+            ++i; ++j;
+            if (a.count != b.count || a.id != b.id || a.d.x != b.d.x || a.d.y != b.d.y || a.first < at) continue;
+            if (a.first > at && !f(at, static_cast<std::size_t>(a.first))) return common;
+            at = static_cast<std::size_t>(a.first) + a.count;
+        }
+        if (at < common) (void)f(at, common);
+        return common;
+    }
+  public:
     /// Append a recording moved by `d` (whole device pixels), its outer runs
     /// under the current clip: the same instances and batches as pushing
     /// each again would give.
     void replay(const Recording& rec, Vec2 d) {
         const std::size_t base = instances_.size();
-        instances_.insert(instances_.end(), rec.instances.begin(), rec.instances.end());
-        const bool moved = d.x != 0.0f || d.y != 0.0f;
+        // A screen of text is megabytes of instances, and most of a frame is
+        // the rows of the frame before, where they were: those are not copied
+        // again, they are found.
+        const bool there = lies_there(base, rec, d);
+        if (there) instances_.resize(base + rec.instances.size());   // KeepBytes: as they lie
+        else instances_.insert(instances_.end(), rec.instances.begin(), rec.instances.end());
+        note_span(base, rec, d);
+        const bool moved = !there && (d.x != 0.0f || d.y != 0.0f);
         std::size_t at = base;
         for (const auto& r : rec.runs) {
             Rect clip = r.outer ? current_clip_ : r.clip;
-            if (!r.outer && moved && clip.size.x < 1e8f && clip.size.y < 1e8f) { clip.origin.x += d.x; clip.origin.y += d.y; }
+            if (!r.outer && (d.x != 0.0f || d.y != 0.0f) && clip.size.x < 1e8f && clip.size.y < 1e8f) { clip.origin.x += d.x; clip.origin.y += d.y; }
             if (moved) for (std::size_t k = at; k < at + r.count; ++k) translate(instances_[k], d);
             // the batching rule of push(), a run at a time
             const bool joins = !batches_.empty() && !is_backdrop(instances_[at]) && !is_backdrop(instances_[batches_.back().first]) &&
@@ -264,7 +430,7 @@ class DrawList {
             cover_bound_ = covers_.size() == cover_from_ ? by(rec.bound) : cover_bound_.unite(by(rec.bound));
             const std::size_t c0 = covers_.size();
             covers_.insert(covers_.end(), rec.covers.begin(), rec.covers.end());
-            if (moved) for (std::size_t k = c0; k < covers_.size(); ++k) covers_[k] = by(covers_[k]);
+            if (d.x != 0.0f || d.y != 0.0f) for (std::size_t k = c0; k < covers_.size(); ++k) covers_[k] = by(covers_[k]);
         }
     }
     /// Move an instance by whole device pixels: its rect and a line's
@@ -430,14 +596,25 @@ class DrawList {
         Instance i = instances_.back();
         instances_.reserve(std::max(base + more.size(), instances_.capacity()));
         covers_.reserve(std::max(covers_.size() + more.size(), covers_.capacity()));
+        Group g{static_cast<std::uint32_t>(base - 1), static_cast<std::uint32_t>(rects.size()),
+                i.rect.x, i.rect.y, i.rect.x + i.rect.z, i.rect.y + i.rect.w, false};
         for (const auto& [rect, color] : more) {
             const Rect r = placed(rect);
             i.rect  = {r.origin.x, r.origin.y, r.size.x, r.size.y};
             i.color = premultiplied(color);
             note_cover(i);
             instances_.push_back(i);
+            g.x0 = std::min(g.x0, i.rect.x); g.y0 = std::min(g.y0, i.rect.y);
+            g.x1 = std::max(g.x1, i.rect.x + i.rect.z); g.y1 = std::max(g.y1, i.rect.y + i.rect.w);
         }
         batches_.back().count += static_cast<std::uint32_t>(more.size());
+        // They are one thing to whoever orders the frame (Group): a strip of
+        // thousands of bars that changes every frame was placed bar by bar.
+        if (g.count >= group_shapes_from) {
+            const float pad = kernel::quad_pad(i.kind, i.flags, i.params.x);
+            g.x0 -= pad; g.y0 -= pad; g.x1 += pad; g.y1 += pad;
+            groups_.push_back(g);
+        }
     }
 
     void stroke_rect(const Rect& r, float width, Color<Srgb> c, Corners radii = {},
@@ -746,7 +923,20 @@ class DrawList {
         // conversion when it repeats.
         if (c == last_srgb_) return last_premul_;
         last_srgb_ = c;
-        last_premul_ = {linear(c.c0) * c.a, linear(c.c1) * c.a, linear(c.c2) * c.a, c.a};
+        // And a frame draws few colours, many times over, in turn (a
+        // minimap's bars: a palette, shaded -- no bytes over 255, so three
+        // pow() each): the last of each of 64 kinds is kept.
+        std::uint32_t bits[4];
+        const float f[4] = {c.c0, c.c1, c.c2, c.a};
+        std::memcpy(bits, f, sizeof bits);
+        const std::uint32_t h = (bits[0] * 0x9E3779B1u) ^ (bits[1] * 0x85EBCA77u) ^ (bits[2] * 0xC2B2AE3Du) ^ (bits[3] * 0x27D4EB2Fu);
+        Premul& slot = premul_[(h ^ (h >> 15)) & (premul_.size() - 1)];
+        if (!slot.used || std::memcmp(slot.srgb, f, sizeof f) != 0) {
+            slot.used = true;
+            std::memcpy(slot.srgb, f, sizeof f);
+            slot.premul = {linear(c.c0) * c.a, linear(c.c1) * c.a, linear(c.c2) * c.a, c.a};
+        }
+        last_premul_ = slot.premul;
         return last_premul_;
     }
 
@@ -772,10 +962,27 @@ class DrawList {
         return t;
     }
 
-    std::vector<Instance> instances_;
+    Instances             instances_;
+    std::vector<Span>     spans_;        // what replay() appended, in order
+    std::vector<Group>    groups_;       // their lines of glyphs and rows of shapes, in order
+    /// What the storage held at clear(): it lies past the list's end until
+    /// written over. True of one storage only, so a copy of the list starts
+    /// without it.
+    struct Held {
+        std::vector<Span> spans;
+        std::size_t       at = 0;
+        const Instance*   data = nullptr;
+        std::size_t       capacity = 0;
+        Held() noexcept = default;
+        Held(const Held&) noexcept {}
+        Held& operator=(const Held&) noexcept { spans.clear(); at = 0; data = nullptr; capacity = 0; return *this; }
+    };
+    Held                  held_;
     const void*           canvas_context_ = nullptr;   // see set_canvas_context
     Color<Srgb>           last_srgb_{0.0f, 0.0f, 0.0f, 0.0f};
     Vec4                  last_premul_{0.0f, 0.0f, 0.0f, 0.0f};
+    struct Premul { float srgb[4]; Vec4 premul; bool used = false; };
+    std::array<Premul, 64> premul_{};
     std::vector<Batch>    batches_;
     std::vector<Rect>     clip_stack_;
     Rect                  current_clip_{Vec2{}, Vec2{num::inf, num::inf}};

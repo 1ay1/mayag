@@ -76,6 +76,7 @@
 // ── render ──────────────────────────────────────────────────────────────
 #include <mayag/render/sdf.hpp>
 #include <mayag/render/draw_list.hpp>
+#include <mayag/render/damage.hpp>
 #include <mayag/render/painter.hpp>
 #include <mayag/render/shader_source.hpp>
 

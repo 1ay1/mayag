@@ -609,6 +609,13 @@ struct VkSwapchainCreateInfoKHR {
     const std::uint32_t* pQueueFamilyIndices; int preTransform; int compositeAlpha; int presentMode;
     Bool32 clipped; VkSwapchainKHR oldSwapchain;
 };
+/// VK_KHR_incremental_present: the boxes of a presented image that changed.
+struct VkRectLayerKHR { VkOffset2D offset; VkExtent2D extent; std::uint32_t layer; };
+struct VkPresentRegionKHR { std::uint32_t rectangleCount; const VkRectLayerKHR* pRectangles; };
+struct VkPresentRegionsKHR {
+    int sType; const void* pNext; std::uint32_t swapchainCount; const VkPresentRegionKHR* pRegions;
+};
+inline constexpr int VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR = 1000084000;
 struct VkPresentInfoKHR {
     int sType; const void* pNext; std::uint32_t waitSemaphoreCount; const VkSemaphore* pWaitSemaphores;
     std::uint32_t swapchainCount; const VkSwapchainKHR* pSwapchains; const std::uint32_t* pImageIndices;

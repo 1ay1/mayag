@@ -525,6 +525,201 @@ int main() {
         check(same, "the pruned planner draws in the order the plain rule gives (300 random frames)");
     }
 
+    // ── a line of glyphs, a row of shapes: placed as one ─────────────────
+    section("frame planner: groups");
+    {
+        render::FramePlanner planner;
+        std::uint32_t seed = 4242;
+        std::uint64_t rec_ids = 0;   // each recording its own name, as a painter gives them
+        const auto rnd = [&](int n) { seed = seed * 1664525u + 1013904223u; return static_cast<float>((seed >> 8) % static_cast<std::uint32_t>(n)); };
+        const auto glyph_at = [](DrawList& dl, float x, float y) {
+            dl.glyph(Rect{Vec2{x, y}, Vec2{8, 12}}, Rect{Vec2{0, 0}, Vec2{0.01f, 0.01f}}, rgb<0xFFFFFF>);
+        };
+        bool once = true, order = true, classes = true;
+        std::size_t grouped = 0, entries = 0;
+        for (int round = 0; round < 300 && once && order && classes; ++round) {
+            // recordings as a painter makes them: rows of text (some on cell
+            // backgrounds), strips of many bars, and a mix
+            std::vector<DrawList::Recording> recs(6);
+            DrawList scratch;
+            for (auto& rec : recs) {
+                const std::size_t from = scratch.size();
+                switch (static_cast<int>(rnd(3))) {
+                    case 0: {
+                        if (rnd(2) > 0.5f) scratch.fill_rect(Rect{Vec2{rnd(60), 0}, Vec2{40 + rnd(80), 14}}, rgb<0x313244>);
+                        const int n = 2 + static_cast<int>(rnd(40));
+                        for (int i = 0; i < n; ++i) glyph_at(scratch, static_cast<float>(i) * 8.0f, rnd(3));
+                        if (rnd(3) < 0.5f) scratch.fill_rect(Rect{Vec2{rnd(60), 12}, Vec2{60, 1}}, rgb<0xFF0000>);   // an underline, over the text
+                    } break;
+                    case 1: {
+                        const int n = 64 + static_cast<int>(rnd(60));
+                        for (int i = 0; i < n; ++i) scratch.fill_rect(Rect{Vec2{rnd(30), rnd(200)}, Vec2{2 + rnd(20), 2}}, rgb<0x45475A>);
+                    } break;
+                    default: {
+                        const int n = 1 + static_cast<int>(rnd(12));
+                        for (int i = 0; i < n; ++i) {
+                            if (rnd(2) > 0.5f) glyph_at(scratch, rnd(120), rnd(40));
+                            else scratch.fill_rect(Rect{Vec2{rnd(120), rnd(40)}, Vec2{4 + rnd(50), 4 + rnd(20)}}, rgb<0x313244>);
+                        }
+                    } break;
+                }
+                scratch.record_since(from, scratch.clip(), rec, ++rec_ids);
+            }
+            DrawList dl;
+            const int n = 4 + static_cast<int>(rnd(30));
+            for (int i = 0; i < n; ++i) {
+                const bool clip = rnd(5) < 0.5f;
+                if (clip) dl.push_clip(Rect{Vec2{rnd(200), rnd(200)}, Vec2{40 + rnd(200), 40 + rnd(200)}});
+                switch (static_cast<int>(rnd(6))) {
+                    case 0: glyph_at(dl, rnd(300), rnd(300)); break;
+                    case 1: dl.fill_rect(Rect{Vec2{rnd(300), rnd(300)}, Vec2{4 + rnd(120), 4 + rnd(60)}}, rgb<0x313244>); break;
+                    case 2: {   // a strip of bars, pushed at once
+                        std::vector<DrawList::RectFill> bars(static_cast<std::size_t>(40 + rnd(80)));
+                        for (auto& bar : bars) bar = {Rect{Vec2{rnd(20), rnd(150)}, Vec2{1 + rnd(12), 2}}, rgb<0x89B4FA>};
+                        dl.fill_rects(bars, Vec2{rnd(300), rnd(200)});
+                    } break;
+                    case 3: if (rnd(4) < 0.5f) dl.backdrop(Rect{Vec2{rnd(300), rnd(300)}, Vec2{60, 40}}, 4.0f, 1.0f, 1.0f, {}); break;
+                    default: dl.replay(recs[static_cast<std::size_t>(rnd(6))], Vec2{rnd(250), rnd(330)}); break;
+                }
+                if (clip) dl.pop_clip();
+            }
+            for (const auto& g : dl.groups()) { grouped += g.count; ++entries; }
+            const auto& in = dl.instances();
+            std::vector<std::uint32_t> batch(in.size(), 0);
+            for (std::uint32_t b = 0; b < dl.batches().size(); ++b)
+                for (std::uint32_t k = 0; k < dl.batches()[b].count; ++k) batch[dl.batches()[b].first + k] = b;
+            const auto box = [&](std::size_t i) {
+                float pad = kernel::quad_pad(in[i].kind, in[i].flags, in[i].params.x);
+                if (in[i].kind == static_cast<std::uint32_t>(ShapeKind::backdrop)) pad = kernel::backdrop_reach(in[i].params.x);
+                std::array<float, 4> r{in[i].rect.x - pad, in[i].rect.y - pad, in[i].rect.x + in[i].rect.z + pad, in[i].rect.y + in[i].rect.w + pad};
+                const Rect& c = dl.batches()[batch[i]].clip;
+                if (c.size.x < 1e8f && c.size.y < 1e8f && c.size.x > 0.0f && c.size.y > 0.0f) {
+                    r[0] = std::max(r[0], c.left()); r[1] = std::max(r[1], c.top());
+                    r[2] = std::min(r[2], c.right()); r[3] = std::min(r[3], c.bottom());
+                }
+                return std::array<float, 4>{std::max(r[0], 0.0f), std::max(r[1], 0.0f), std::min(r[2], 400.0f), std::min(r[3], 400.0f)};
+            };
+            const auto text = [&](std::size_t i) { return in[i].kind == static_cast<std::uint32_t>(ShapeKind::glyph); };
+            const auto& pl = planner.plan(dl, 400, 400, true);
+            std::vector<int> at(in.size(), -1);
+            int pos = 0;
+            for (const auto& st : pl.steps)
+                for (std::uint32_t r = st.runs_begin; r < st.runs_end; ++r)
+                    for (std::uint32_t k = 0; k < pl.runs[r].count; ++k) {
+                        const std::size_t i = pl.runs[r].first + k;
+                        once = once && at[i] < 0;
+                        at[i] = pos++;
+                        // a shape never draws through the text view; a glyph only with the shapes past the last text layer
+                        if (st.kind == render::PassStep::Kind::text) classes = classes && text(i);
+                        else if (text(i)) classes = classes && pl.passes() > render::FramePlanner::max_text_layer;
+                    }
+            // (one its clip hides altogether may be left out)
+            for (std::size_t i = 0; i < in.size(); ++i) {
+                const auto b = box(i);
+                once = once && (at[i] >= 0 || b[2] <= b[0] || b[3] <= b[1]);
+            }
+            // what the picture depends on: of two that overlap, the later one draws later
+            for (std::size_t j = 0; j < in.size() && once && order; ++j) {
+                const auto b = box(j);
+                if (b[2] <= b[0] || b[3] <= b[1]) continue;
+                for (std::size_t i = 0; i < j; ++i) {
+                    const auto a = box(i);
+                    if (a[0] >= b[2] || a[2] <= b[0] || a[1] >= b[3] || a[3] <= b[1] || a[2] <= a[0] || a[3] <= a[1]) continue;
+                    if (at[i] > at[j]) { order = false; break; }
+                }
+            }
+        }
+        check(grouped > 10000 && entries > 500, "replayed rows of text and strips of bars are known as groups");
+        check(once, "with groups: every instance that shows is drawn exactly once");
+        check(order, "with groups: of two instances that overlap, the later draws later (300 random frames)");
+        check(classes, "with groups: glyphs in text passes, shapes in shape passes");
+
+        // a terminal: every row replayed, each its backgrounds then its text -- still two passes
+        std::vector<DrawList::Recording> rows(40);
+        DrawList scratch;
+        for (auto& rec : rows) {
+            const std::size_t from = scratch.size();
+            scratch.fill_rect(Rect{Vec2{40, 0}, Vec2{80, 16}}, rgb<0x313244>);
+            for (int c = 0; c < 100; ++c) glyph_at(scratch, static_cast<float>(c) * 8.0f, 2.0f);
+            scratch.record_since(from, scratch.clip(), rec, ++rec_ids);
+        }
+        DrawList term;
+        term.fill_rect(Rect{Vec2{0, 0}, Vec2{800, 640}}, rgb<0x1E1E2E>);
+        for (int r = 0; r < 40; ++r) term.replay(rows[static_cast<std::size_t>(r)], Vec2{0.0f, static_cast<float>(r) * 16.0f});
+        check(term.groups().size() == 40 && planner.plan(term, 800, 640, true).passes() == 2, "a screen of replayed rows: 40 lines, two passes");
+    }
+
+    // ── what a list knows of itself: spans, and the storage it was in ────
+    section("draw list spans");
+    {
+        std::uint32_t seed = 99;
+        std::uint64_t rec_ids = 0;
+        const auto rnd = [&](int n) { seed = seed * 1664525u + 1013904223u; return static_cast<int>((seed >> 8) % static_cast<std::uint32_t>(n)); };
+        std::vector<DrawList::Recording> rows(40);
+        {
+            DrawList scratch;
+            for (int r = 0; r < 40; ++r) {
+                const std::size_t from = scratch.size();
+                if (r % 5 == 0) scratch.fill_rect(Rect{Vec2{40, 0}, Vec2{80, 16}}, rgb<0x313244>);
+                for (int c = 0; c < 60; ++c)
+                    scratch.glyph(Rect{Vec2{static_cast<float>(c) * 8.0f, 1.0f + static_cast<float>((c + r) % 3)}, Vec2{8, 12}}, Rect{Vec2{0, 0}, Vec2{0.01f, 0.01f}}, rgb<0xFFFFFF>);
+                scratch.record_since(from, scratch.clip(), rows[static_cast<std::size_t>(r)], ++rec_ids);
+            }
+        }
+        // a frame: the rows from `scroll` on, row `loose` pushed instance by instance, a cursor over them
+        const auto frame = [&](DrawList& dl, int scroll, int loose, bool replayed) {
+            dl.clear();
+            dl.fill_rect(Rect{Vec2{0, 0}, Vec2{800, 640}}, rgb<0x000000>);
+            for (int r = 0; r < 40; ++r) {
+                const auto& rec = rows[static_cast<std::size_t>((r + scroll) % 40)];
+                const Vec2 d{0.0f, static_cast<float>(r) * 16.0f};
+                if (replayed && r != loose) dl.replay(rec, d);
+                else dl.push_text_run(rec.instances.data(), rec.instances.size(), d);
+            }
+            dl.fill_rect(Rect{Vec2{100, 100}, Vec2{8, 16}}, rgb<0xFFFFFF>);
+        };
+        const auto bytes_equal = [](const DrawList& a, const DrawList& b) {
+            return a.size() == b.size() && (a.empty() || std::memcmp(a.instances().data(), b.instances().data(), a.size() * sizeof(Instance)) == 0);
+        };
+        DrawList a, b, plain;
+        frame(a, 0, -1, true);
+        frame(b, 0, -1, true);
+        frame(plain, 0, -1, false);
+        std::vector<DrawList::Range> changed;
+        a.diff(b, changed);
+        check(a.same_as(b) && changed.empty() && !a.spans().empty(), "two frames of the same replays: the same, and nothing to send");
+        check(a.same_as(plain) && plain.same_as(a), "...and the same as one pushed instance by instance");
+        frame(b, 1, -1, true);
+        check(!a.same_as(b), "a frame scrolled by a row is another");
+
+        // a list filled frame after frame, trading storage with the window's
+        // as a window does: what it finds lying in its storage is what a
+        // fresh list is given, and diff() misses nothing that changed
+        DrawList dl, last;
+        bool same = true, exact = true;
+        std::size_t found = 0;
+        for (int t = 0; t < 1500 && same && exact; ++t) {
+            const int scroll = rnd(6) == 0 ? rnd(3) : 0, loose = rnd(3) == 0 ? rnd(50) - 5 : -1;
+            const bool replayed = rnd(9) != 0;
+            frame(dl, scroll, loose, replayed);
+            DrawList fresh;
+            frame(fresh, scroll, loose, replayed);
+            same = bytes_equal(dl, fresh) && dl.same_batches(fresh) && dl.same_as(fresh);
+            dl.diff(last, changed);
+            std::vector<char> told(dl.size(), 0);
+            for (const auto& r : changed) for (std::uint32_t k = 0; k < r.count; ++k) told[r.first + k] = 1;
+            for (std::size_t k = 0; k < dl.size() && exact; ++k)
+                exact = told[k] != 0 || (k < last.size() && std::memcmp(&dl.instances()[k], &last.instances()[k], sizeof(Instance)) == 0);
+            exact = exact && dl.same_as(last) == (bytes_equal(dl, last) && dl.same_batches(last));
+            found += dl.spans().size();
+            if (rnd(5) != 0) last.swap_commands(dl);   // presented; else skipped as the same picture, or dropped
+            if (rnd(40) == 0) { DrawList copy = dl; dl = copy; }
+            if (rnd(50) == 0 && dl.instances().capacity() < 100000) dl.reserve(dl.instances().capacity() + 1000);
+        }
+        check(same && found > 0, "a list filled over what its storage held is byte for byte a fresh one (1500 frames)");
+        check(exact, "diff tells every instance that changed, same_as agrees with the bytes");
+    }
+
     // ── a recording replayed is the pushes it stands for ───────────────
     section("draw list recordings");
     {

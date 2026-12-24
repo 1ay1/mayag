@@ -24,6 +24,7 @@
 
 #include "vulkan.hpp"   // namespace vk: the hand-transcribed ABI this is built on
 #include "../render/draw_list.hpp"
+#include "../render/damage.hpp"
 #include "../render/frame_plan.hpp"
 #include "../core/startup.hpp"
 #include <jaal/core/sendable.hpp>   // sendable_opt_in, specialised below
@@ -346,7 +347,14 @@ class VulkanDevice {
     /// instances that differ from it are written to the GPU's memory.
     /// False: the frame will not show (no image, the swapchain is out of
     /// date, the device is lost()); it is still owed.
-    bool submit(const DrawList& list, Color<Srgb> clear, const DrawList* prev = nullptr) {
+    /// `changed`: where `list` differs from `prev` (DrawList::diff), if the
+    /// caller worked it out already.
+    /// `damage`: the boxes of the picture that differ from the last one
+    /// shown (render::damage), told to the compositor where the driver can
+    /// (VK_KHR_incremental_present): it repaints those and not the window.
+    bool submit(const DrawList& list, Color<Srgb> clear, const DrawList* prev = nullptr,
+                const std::vector<DrawList::Range>* changed = nullptr,
+                const std::vector<render::DamageBox>* damage = nullptr) {
         if (!valid_ || offscreen_) return false;
         // the buffer holds `prev` only if that submit got as far as uploading it
         if (!std::exchange(holds_last_submit_, false)) prev = nullptr;
@@ -359,7 +367,7 @@ class VulkanDevice {
         const auto t2 = tclk::now();
 
         api_->ResetFences(device_, 1, &in_flight_);
-        upload_instances(list, prev);
+        upload_instances(list, prev, changed);
         holds_last_submit_ = true;
         if (list.has_backdrop()) {
             ensure_capture_image(static_cast<int>(swap_extent_.width),
@@ -419,6 +427,29 @@ class VulkanDevice {
         pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &render_done_[image_index];
         pi.swapchainCount = 1; pi.pSwapchains = &swapchain_;
         pi.pImageIndices = &image_index;
+        // Only against a picture this swapchain showed: the first frame on a
+        // new one is all new to the compositor.
+        vk::VkPresentRegionsKHR regions{};
+        vk::VkPresentRegionKHR region{};
+        if (incremental_present_ && damage != nullptr && presented_on_swapchain_ && damage_on()) {
+            present_rects_.clear();
+            for (const render::DamageBox& d : *damage) {
+                const std::int32_t x0 = std::clamp<std::int32_t>(d.x0, 0, static_cast<std::int32_t>(swap_extent_.width));
+                const std::int32_t y0 = std::clamp<std::int32_t>(d.y0, 0, static_cast<std::int32_t>(swap_extent_.height));
+                const std::int32_t x1 = std::clamp<std::int32_t>(d.x1, x0, static_cast<std::int32_t>(swap_extent_.width));
+                const std::int32_t y1 = std::clamp<std::int32_t>(d.y1, y0, static_cast<std::int32_t>(swap_extent_.height));
+                if (x1 > x0 && y1 > y0)
+                    present_rects_.push_back({{x0, y0}, {static_cast<std::uint32_t>(x1 - x0), static_cast<std::uint32_t>(y1 - y0)}, 0});
+            }
+            // none: the same picture, shown again all the same (a null list would mean all of it)
+            if (present_rects_.empty()) present_rects_.push_back({{0, 0}, {1, 1}, 0});
+            region.rectangleCount = static_cast<std::uint32_t>(present_rects_.size());
+            region.pRectangles = present_rects_.data();
+            regions.sType = vk::VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR;
+            regions.swapchainCount = 1;
+            regions.pRegions = &region;
+            pi.pNext = &regions;
+        }
         VkResultCheck pr = api_->QueuePresentKHR(queue_, &pi);
         if (pr == vk::VK_ERROR_OUT_OF_DATE_KHR || pr == vk::VK_SUBOPTIMAL_KHR) {
             rebuild_swapchain_ = true;
@@ -427,12 +458,13 @@ class VulkanDevice {
         if (!shown) { (void)works(pr); holds_last_submit_ = false; }
         if (gpu_trace) {
             const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-            ::mayag::diag::say("gpu: fence %.2f  acquire %.2f  record %.2f  submit+present %.2f ms  (%zu inst)\n",
-                         fence_ms_, acquire_ms_, ms(t2, t3), ms(t3, tclk::now()), list.instances().size());
+            ::mayag::diag::say("gpu: fence %.2f  acquire %.2f  record %.2f  submit+present %.2f ms  (%zu inst, changed: %s)\n",
+                         fence_ms_, acquire_ms_, ms(t2, t3), ms(t3, tclk::now()), list.instances().size(),
+                         pi.pNext == nullptr ? "all" : (std::to_string(present_rects_.size()) + " boxes").c_str());
         }
         last_presented_ = image_index;
         ++frames_;
-        if (shown) content_changed_ = false;
+        if (shown) { content_changed_ = false; presented_on_swapchain_ = true; }
         return shown;
     }
 
@@ -1690,6 +1722,14 @@ class VulkanDevice {
             swapchain_mutable_ = true;
         }
 
+        // Telling the compositor which boxes of a frame changed
+        // (submit()'s `damage`). Opportunistic: without it every present
+        // damages the whole surface, as before.
+        if (has_swapchain_ext && has_device_extension("VK_KHR_incremental_present")) {
+            dev_exts.push_back("VK_KHR_incremental_present");
+            incremental_present_ = true;
+        }
+
         vk::VkDeviceCreateInfo dci{};
         dci.sType = vk::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         // Timeline semaphores are a FEATURE, not just an extension: the
@@ -2365,6 +2405,7 @@ class VulkanDevice {
             (void)works(r);   // the old one is retired even so: start over
             return false;
         }
+        presented_on_swapchain_ = false;
         if (swapchain_) {
             destroy_swapchain_objects();
             // Passing it as oldSwapchain only RETIRES it; it must still be
@@ -2544,7 +2585,8 @@ class VulkanDevice {
     /// read here; `prev` is ordinary memory, so blocks equal to it are
     /// skipped: a blinking cursor or a typed key uploads a few kB, not the
     /// whole screen's 2 MB.
-    void upload_instances(const DrawList& list, const DrawList* prev = nullptr) {
+    void upload_instances(const DrawList& list, const DrawList* prev = nullptr,
+                          const std::vector<DrawList::Range>* changed = nullptr) {
         const auto& insts = list.instances();
         const std::size_t bytes = insts.size() * sizeof(Instance);
         if (bytes == 0) return;
@@ -2558,6 +2600,14 @@ class VulkanDevice {
         }
         auto* dst = static_cast<std::byte*>(instance_buf_.mapped);
         const auto* src = reinterpret_cast<const std::byte*>(insts.data());
+        if (prev != nullptr && changed != nullptr) {   // compared already: nothing is read twice
+            for (const DrawList::Range& r : *changed) {
+                const std::size_t a = std::min<std::size_t>(r.first, insts.size());
+                const std::size_t n = std::min<std::size_t>(r.count, insts.size() - a);
+                std::memcpy(dst + a * sizeof(Instance), src + a * sizeof(Instance), n * sizeof(Instance));
+            }
+            return;
+        }
         std::size_t at = 0;
         if (prev != nullptr && !prev->empty()) {
             constexpr std::size_t block = 16 * sizeof(Instance);   // 2 kB
@@ -3011,6 +3061,14 @@ class VulkanDevice {
     vk::VkRenderPass text_render_pass_last_ = nullptr;
     vk::VkPipeline text_pipeline_ = nullptr;
     bool swapchain_mutable_ = false;
+    bool incremental_present_ = false;      ///< VK_KHR_incremental_present is on
+    bool presented_on_swapchain_ = false;   ///< this swapchain has shown a frame: the next one's damage means something
+    std::vector<vk::VkRectLayerKHR> present_rects_;
+    /// MAYAG_GPU_DAMAGE=0: every present damages the whole surface (to check it changes nothing).
+    static bool damage_on() {
+        static const bool on = [] { const char* e = std::getenv("MAYAG_GPU_DAMAGE"); return e == nullptr || *e != '0'; }();
+        return on;
+    }
     bool dual_src_ = false;    ///< dualSrcBlend was enabled on the device
     bool text_dual_ = false;   ///< the text pipeline blends with source 1 (subpixel text)
     std::vector<vk::VkImageView> text_views_;

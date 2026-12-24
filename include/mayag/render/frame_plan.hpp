@@ -83,10 +83,7 @@ class FramePlanner {
         const std::size_t n = insts.size();
         if (n == 0 || batches.empty()) return plan_;
 
-        batch_of_.assign(n, no_batch);
-        for (std::uint32_t b = 0; b < batches.size(); ++b)
-            for (std::uint32_t k = 0; k < batches[b].count && batches[b].first + k < n; ++k)
-                batch_of_[batches[b].first + k] = b;
+        seg_batch_ = 0;
 
         // Segments split at each backdrop batch (a backdrop never merges, so
         // its batch is that one instance).
@@ -118,7 +115,9 @@ class FramePlanner {
         const auto kind = static_cast<ShapeKind>(in.kind);
         float pad = kernel::quad_pad(in.kind, in.flags, in.params.x);
         if (kind == ShapeKind::backdrop) pad = kernel::backdrop_reach(in.params.x);
-        Box r{in.rect.x - pad, in.rect.y - pad, in.rect.x + in.rect.z + pad, in.rect.y + in.rect.w + pad};
+        return clipped(Box{in.rect.x - pad, in.rect.y - pad, in.rect.x + in.rect.z + pad, in.rect.y + in.rect.w + pad}, b, vw, vh);
+    }
+    [[nodiscard]] static Box clipped(Box r, const Batch& b, std::uint32_t vw, std::uint32_t vh) noexcept {
         const Rect& c = b.clip;
         if (c.size.x < 1e8f && c.size.y < 1e8f && c.size.x > 0.0f && c.size.y > 0.0f) {
             r.x0 = std::max(r.x0, c.left());  r.y0 = std::max(r.y0, c.top());
@@ -140,15 +139,70 @@ class FramePlanner {
         const auto& insts = dl.instances();
         const auto& batches = dl.batches();
 
+        // Instances are asked about in list order, and so are their batches:
+        // the one an instance is in is the one the search stands at, or none.
+        const auto batch_of = [&](std::uint32_t i, std::uint32_t& at) {
+            while (at < batches.size() && batches[at].first + batches[at].count <= i) ++at;
+            return at < batches.size() && batches[at].first <= i ? at : no_batch;
+        };
+        (void)batch_of(begin, seg_batch_);
+        // A group the list knows of (DrawList::Group: a line of glyphs, a row
+        // of shapes) starting at `i`, whole inside this segment and batch `b`.
+        const auto& groups = dl.groups();
+        const auto first_group = std::lower_bound(groups.begin(), groups.end(), begin,
+                                                  [](const DrawList::Group& g, std::uint32_t at) { return g.first < at; });
+        const auto group_at = [&](auto& g, std::uint32_t i, std::uint32_t b) -> const DrawList::Group* {
+            while (g != groups.end() && g->first < i) ++g;
+            if (g == groups.end() || g->first != i || g->count == 0 || g->count > end - i) return nullptr;
+            return i + g->count <= batches[b].first + batches[b].count ? &*g : nullptr;
+        };
+        const auto close_step = [&](PassStep::Kind kind, std::uint32_t runs_begin) {
+            const auto runs_end = static_cast<std::uint32_t>(plan_.runs.size());
+            if (runs_end == runs_begin) return;
+            if (!plan_.steps.empty() && plan_.steps.back().kind == kind && plan_.steps.back().runs_end == runs_begin) {
+                plan_.steps.back().runs_end = runs_end;
+            } else {
+                PassStep s;
+                s.kind = kind; s.runs_begin = runs_begin; s.runs_end = runs_end;
+                plan_.steps.push_back(s);
+            }
+        };
+
+        // Nothing here reads every instance: a group says what it is, and a
+        // screen of text or a strip of bars is groups. (Reading 40k instances
+        // of 128 bytes to learn each one's kind was most of planning a frame
+        // whose plan is: the shapes, then the text.)
         bool any_text = false;
         if (encoded_text) {
-            for (std::uint32_t i = begin; i < end && !any_text; ++i)
-                any_text = batch_of_[i] != no_batch && is_text(insts[i], batches[batch_of_[i]]);
+            auto g = first_group;
+            std::uint32_t at = seg_batch_;
+            for (std::uint32_t i = begin; i < end && !any_text;) {
+                const std::uint32_t b = batch_of(i, at);
+                if (b == no_batch) { ++i; continue; }
+                if (const DrawList::Group* grp = group_at(g, i, b)) {
+                    any_text = grp->text && batches[b].blend == BlendMode::normal;   // under another blend its glyphs draw as shapes
+                    i += grp->count;
+                    continue;
+                }
+                any_text = is_text(insts[i], batches[b]);
+                ++i;
+            }
         }
-        layer_.assign(end - begin, 0);
-        std::uint16_t top = 0;
 
-        if (any_text) {
+        if (!any_text) {   // one layer: the list's own batches, in order
+            const auto runs_begin = static_cast<std::uint32_t>(plan_.runs.size());
+            for (std::uint32_t b = seg_batch_; b < batches.size() && batches[b].first < end; ++b) {
+                const std::uint32_t lo = std::max(batches[b].first, begin);
+                const std::uint32_t hi = std::min({batches[b].first + batches[b].count, end, static_cast<std::uint32_t>(insts.size())});
+                if (hi > lo) plan_.runs.push_back(DrawRun{lo, hi - lo, b});
+            }
+            close_step(PassStep::Kind::shapes, runs_begin);
+            return;
+        }
+
+        std::uint16_t top = 0;
+        pieces_.clear();
+        {
             gw_ = static_cast<int>((vw + tile - 1) / tile);
             gh_ = static_cast<int>((vh + tile - 1) / tile);
             if (grid_.size() < static_cast<std::size_t>(gw_) * gh_) grid_.resize(static_cast<std::size_t>(gw_) * gh_);
@@ -160,14 +214,36 @@ class FramePlanner {
             Box pane{};
             float pane_area = 0;
             std::uint16_t pane_layer = 0;
-            for (std::uint32_t i = begin; i < end; ++i) {
-                if (batch_of_[i] == no_batch) continue;
-                const Batch& bt = batches[batch_of_[i]];
-                const Box r = bounds(insts[i], bt, vw, vh);
-                const bool text = is_text(insts[i], bt);
-                if (r.x1 <= r.x0 || r.y1 <= r.y0) { layer_[i - begin] = text ? 1 : 0; continue; }
+            // A group is placed as one: its box holds every member's, so
+            // whatever must be above or below one of them is above or below
+            // them all, and among themselves they keep list order on one
+            // layer. A screen of text is then its lines and a minimap one
+            // strip, not tens of thousands of instances: reading and placing
+            // each was a quarter of a terminal's frame.
+            auto g = first_group;
+            std::uint32_t at = seg_batch_;
+            std::uint32_t count = 1;
+            for (std::uint32_t i = begin; i < end; i += count) {
+                count = 1;
+                const std::uint32_t b = batch_of(i, at);
+                if (b == no_batch) continue;
+                const Batch& bt = batches[b];
+                const DrawList::Group* grp = group_at(g, i, b);
+                if (grp != nullptr && grp->text && bt.blend != BlendMode::normal) grp = nullptr;   // glyphs that draw as shapes: one by one
+                if (grp != nullptr) count = grp->count;
+                const Box r = grp != nullptr ? clipped(Box{grp->x0, grp->y0, grp->x1, grp->y1}, bt, vw, vh) : bounds(insts[i], bt, vw, vh);
+                const bool text = grp != nullptr ? grp->text : is_text(insts[i], bt);
+                // what was placed, in list order: neighbours on one layer of one batch are one piece
+                const auto put = [&](std::uint16_t l) {
+                    if (!pieces_.empty()) {
+                        Piece& p = pieces_.back();
+                        if (p.layer == l && p.batch == b && p.first + p.count == i) { p.count += count; return; }
+                    }
+                    pieces_.push_back(Piece{i, count, b, l});
+                };
+                if (r.x1 <= r.x0 || r.y1 <= r.y0) { put(text ? 1 : 0); continue; }
                 if (!text && pane_area > 0 && r.x0 >= pane.x0 && r.y0 >= pane.y0 && r.x1 <= pane.x1 && r.y1 <= pane.y1) {
-                    layer_[i - begin] = pane_layer;
+                    put(pane_layer);
                     continue;
                 }
                 const int tx0 = static_cast<int>(r.x0) / tile, ty0 = static_cast<int>(r.y0) / tile;
@@ -209,7 +285,7 @@ class FramePlanner {
                 std::uint16_t L = place(text);
                 if (text && L > max_text_layer) L = place(false);   // draw with the shapes
 
-                layer_[i - begin] = L;
+                put(L);
                 top = std::max(top, L);
                 if (pane_area > 0 && L > pane_layer && r.x0 < pane.x1 && r.x1 > pane.x0 && r.y0 < pane.y1 && r.y1 > pane.y0) pane_area = 0;
                 if (const float area = (r.x1 - r.x0) * (r.y1 - r.y0); !text && area > pane_area) { pane = r; pane_area = area; pane_layer = L; }
@@ -236,29 +312,21 @@ class FramePlanner {
         // instances of one batch. Adjacent layers of the same kind (an empty
         // layer between them) share a pass.
         for (std::uint16_t L = 0; L <= top; ++L) {
-            const auto kind = (L & 1u) ? PassStep::Kind::text : PassStep::Kind::shapes;
             const auto runs_begin = static_cast<std::uint32_t>(plan_.runs.size());
-            for (std::uint32_t i = begin; i < end; ++i) {
-                if (layer_[i - begin] != L || batch_of_[i] == no_batch) continue;
+            for (const Piece& p : pieces_) {
+                if (p.layer != L) continue;
                 if (plan_.runs.size() > runs_begin) {
                     DrawRun& last = plan_.runs.back();
-                    if (last.batch == batch_of_[i] && last.first + last.count == i) { ++last.count; continue; }
+                    if (last.batch == p.batch && last.first + last.count == p.first) { last.count += p.count; continue; }
                 }
-                plan_.runs.push_back(DrawRun{i, 1, batch_of_[i]});
+                plan_.runs.push_back(DrawRun{p.first, p.count, p.batch});
             }
-            const auto runs_end = static_cast<std::uint32_t>(plan_.runs.size());
-            if (runs_end == runs_begin) continue;
-            if (!plan_.steps.empty() && plan_.steps.back().kind == kind &&
-                plan_.steps.back().runs_end == runs_begin) {
-                plan_.steps.back().runs_end = runs_end;
-            } else {
-                PassStep s;
-                s.kind = kind; s.runs_begin = runs_begin; s.runs_end = runs_end;
-                plan_.steps.push_back(s);
-            }
+            close_step((L & 1u) ? PassStep::Kind::text : PassStep::Kind::shapes, runs_begin);
         }
     }
 
+    /// Instances placed together: [first, first + count) of one batch, on one layer.
+    struct Piece { std::uint32_t first, count, batch; std::uint16_t layer; };
     struct Entry { Box b; std::uint16_t layer; };
     /// A tile: the entries that reach it, the layer of the last that covered
     /// it whole (-1: none; the entries are those since), and the highest layer
@@ -270,8 +338,8 @@ class FramePlanner {
     };
 
     FramePlan plan_;
-    std::vector<std::uint32_t> batch_of_;
-    std::vector<std::uint16_t> layer_;
+    std::vector<Piece> pieces_;
+    std::uint32_t seg_batch_ = 0;   // the batch the segment being planned starts in
     std::vector<Entry> entries_;
     std::vector<Cell> grid_;
     std::vector<std::uint32_t> touched_;

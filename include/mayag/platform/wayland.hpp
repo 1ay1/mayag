@@ -999,7 +999,10 @@ class WaylandWindow {
             // Same pixels as what's on screen: don't wake the GPU and the
             // compositor for it (a hover or model change that didn't change
             // the picture). Texture and atlas uploads count as changes.
-            if (last_had_frame_ && clear == last_clear_ && dl.same_as(last_list_) && !gpu_->needs_present()) {
+            // One comparison answers both that and what to upload.
+            if (last_had_frame_) dl.diff(last_list_, changed_);
+            if (last_had_frame_ && clear == last_clear_ && changed_.empty() && dl.size() == last_list_.size() &&
+                dl.same_batches(last_list_) && !gpu_->needs_present()) {
                 ++frames_skipped_;
                 return;
             }
@@ -1014,7 +1017,13 @@ class WaylandWindow {
             }
             request_feedback();   // before the commit vkQueuePresentKHR makes
             request_frame();
-            if (!gpu_->submit(dl, clear, last_had_frame_ ? &last_list_ : nullptr)) {
+            // What of the picture changed, for the compositor: unless more
+            // than the list did (the clear; a texture's pixels, an atlas).
+            const Vec2 px = gpu_->swapchain_extent();   // (pixel_w_ is the shm path's: unset while the GPU draws)
+            const bool boxes = last_had_frame_ && clear == last_clear_ && !gpu_->needs_present() &&
+                               render::damage(dl, last_list_, changed_, static_cast<int>(px.x), static_cast<int>(px.y), damage_);
+            if (!gpu_->submit(dl, clear, last_had_frame_ ? &last_list_ : nullptr, last_had_frame_ ? &changed_ : nullptr,
+                              boxes ? &damage_ : nullptr)) {
                 if (gpu_->lost()) { lose_gpu(); return draw(dl, clear, give); }
                 ++frames_dropped_;
                 retry_at_ = std::chrono::steady_clock::now() + kRetryFrame;
@@ -3582,6 +3591,8 @@ class WaylandWindow {
     // path, plus the last frame it should reproduce.
     backend::VulkanDevice readback_gpu_{};
     DrawList last_list_{};
+    std::vector<DrawList::Range> changed_;   // the frame being drawn against last_list_
+    std::vector<render::DamageBox> damage_;  // and the pixels that differ
     Color<Srgb> last_clear_{};
     bool last_had_frame_ = false;
 #endif

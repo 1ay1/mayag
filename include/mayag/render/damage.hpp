@@ -1,0 +1,234 @@
+#pragma once
+// mayag::render::damage — which pixels a frame changes, from the two draw
+// lists alone.
+//
+// A window that draws on the GPU draws the whole frame: the swapchain's
+// image is not last frame's. But the COMPOSITOR keeps what it showed, and a
+// present that says "only these boxes changed" (VK_KHR_incremental_present,
+// wl_surface.damage_buffer) lets it repaint those boxes and nothing else --
+// not the window, its shadow and the blur behind a translucent one, sixty
+// times a second, for a cursor that blinked.
+//
+// The boxes come from the lists: instances that are the same bytes at the
+// same place in the order, under the same clip, blend and texture, draw the
+// same pixels. Never fewer pixels than differ; often a few more (a change
+// under an opaque card still counts).
+
+#include "draw_list.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <span>
+#include <vector>
+
+namespace mayag::render {
+
+/// Pixels [x0, x1) x [y0, y1) of the target.
+struct DamageBox {
+    std::int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+};
+
+/// The pixels where `dl` drawn can differ from `prev` drawn into a `w` x `h`
+/// target (the same clear, the same textures), as at most `most` boxes.
+/// `changed` is dl.diff(prev). `out` empty: the same picture.
+///
+/// False: no telling short of the whole target -- so much changed that
+/// boxes are not worth making.
+[[nodiscard]] inline bool damage(const DrawList& dl, const DrawList& prev, std::span<const DrawList::Range> changed,
+                                 int w, int h, std::vector<DamageBox>& out, std::size_t most = 8) {
+    out.clear();
+    if (w <= 0 || h <= 0 || most == 0) return false;
+    constexpr std::size_t worth = 4096;   // instances read to bound the change: past it most of the frame is new
+    const Rect screen{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
+    const auto scissor_of = [&](const Batch& batch) { return batch.clip.intersect(screen).pixel_snap_out().intersect(screen); };
+    const auto add_rect = [&](const Rect& r) {
+        if (r.empty()) return;
+        DamageBox box{std::max(static_cast<std::int32_t>(std::floor(r.left())), 0), std::max(static_cast<std::int32_t>(std::floor(r.top())), 0),
+                      std::min(static_cast<std::int32_t>(std::ceil(r.right())), w), std::min(static_cast<std::int32_t>(std::ceil(r.bottom())), h)};
+        if (box.x1 <= box.x0 || box.y1 <= box.y0) return;
+        // boxes that touch are one
+        for (std::size_t i = 0; i < out.size();) {
+            const DamageBox& o = out[i];
+            if (o.x0 > box.x1 || o.x1 < box.x0 || o.y0 > box.y1 || o.y1 < box.y0) { ++i; continue; }
+            box = {std::min(box.x0, o.x0), std::min(box.y0, o.y0), std::max(box.x1, o.x1), std::max(box.y1, o.y1)};
+            out.erase(out.begin() + static_cast<std::ptrdiff_t>(i));
+            i = 0;
+        }
+        out.push_back(box);
+        if (out.size() > most) {
+            for (const DamageBox& o : out) box = {std::min(box.x0, o.x0), std::min(box.y0, o.y0), std::max(box.x1, o.x1), std::max(box.y1, o.y1)};
+            out.assign(1, box);
+        }
+    };
+    const auto add = [&](const Instance& in, const Rect& scissor) {
+        if (scissor.empty()) return;
+        // the quad the vertex shader emits: the shape, its antialiasing skirt, a shadow's reach
+        const Rect shape{in.rect.x, in.rect.y, in.rect.z, in.rect.w};
+        add_rect(shape.expand(kernel::quad_pad(in.kind, in.flags, in.params.x)).intersect(scissor));
+    };
+    const auto& a = prev.instances();
+    const auto& b = dl.instances();
+    const auto& ab = prev.batches();
+    const auto& bb = dl.batches();
+    const auto same = [&](std::size_t i, std::size_t j) { return std::memcmp(&a[i], &b[j], sizeof(Instance)) == 0; };
+    // Frosted glass shows the pixels under and around it, blurred: one that
+    // reads a box that changed has changed too, all of it -- and the glass
+    // over that one in turn (they come in list order, each after what it reads).
+    const auto through_glass = [&] {
+        if (out.empty()) return;
+        for (const Batch& batch : bb) {
+            if (batch.count == 0 || batch.first >= b.size()) continue;
+            const Instance& in = b[batch.first];
+            if (static_cast<ShapeKind>(in.kind) != ShapeKind::backdrop) continue;   // a backdrop never shares a batch
+            const Rect reads = Rect{in.rect.x, in.rect.y, in.rect.z, in.rect.w}.expand(kernel::backdrop_reach(in.params.x));
+            bool hit = false;
+            for (const DamageBox& o : out)
+                hit = hit || (static_cast<float>(o.x0) < reads.right() && static_cast<float>(o.x1) > reads.left() &&
+                              static_cast<float>(o.y0) < reads.bottom() && static_cast<float>(o.y1) > reads.top());
+            if (hit) add(in, scissor_of(batch));
+        }
+    };
+
+    if (a.size() == b.size() && dl.same_batches(prev)) {
+        // the same shapes in the same places in the list: each against its own
+        std::size_t at = 0, read = 0;
+        for (const DrawList::Range& r : changed)
+            for (std::size_t k = r.first; k < static_cast<std::size_t>(r.first) + r.count && k < b.size(); ++k) {
+                if (same(k, k)) continue;
+                if (++read > worth) return false;
+                while (at < bb.size() && bb[at].first + bb[at].count <= k) ++at;
+                if (at == bb.size() || bb[at].first > k) continue;   // in no batch: never drawn
+                const Rect scissor = scissor_of(bb[at]);
+                add(a[k], scissor);
+                add(b[k], scissor);
+            }
+        through_glass();
+        return true;
+    }
+
+    // Some came or went. Both lists are the same as far as `head`. Past it,
+    // what both replayed from one recording at one place (a span) is the same
+    // pixels wherever it lies in the list: those are anchors, taken in order,
+    // and each stretch between two anchors is compared on its own -- what is
+    // left of it once its common head and tail are taken off is what changed.
+    // (A key typed into a row moves every instance after it one place on:
+    // the rows below and the minimap are anchors, and only the row is read.)
+    const auto same_state = [](const Batch& x, const Batch& y) {
+        return x.texture == y.texture && x.blend == y.blend && x.clip.origin.x == y.clip.origin.x && x.clip.origin.y == y.clip.origin.y &&
+               x.clip.size.x == y.clip.size.x && x.clip.size.y == y.clip.size.y;
+    };
+    // the batch an instance is drawn in (null: none), from where the last one asked for was
+    struct Finder {
+        const std::vector<Batch>* batches;
+        std::size_t at = 0;
+        [[nodiscard]] const Batch* operator()(std::size_t i) noexcept {
+            const auto& v = *batches;
+            if (at >= v.size() || v[at].first > i || static_cast<std::size_t>(v[at].first) + v[at].count <= i) {
+                const auto it = std::upper_bound(v.begin(), v.end(), i, [](std::size_t k, const Batch& x) { return k < x.first; });
+                if (it == v.begin()) return nullptr;
+                at = static_cast<std::size_t>(it - v.begin()) - 1;
+                // (an empty batch may sit at the same place: the one that holds it is the last before it)
+                while (at > 0 && v[at].count == 0) --at;
+            }
+            return static_cast<std::size_t>(v[at].first) <= i && i < static_cast<std::size_t>(v[at].first) + v[at].count ? &v[at] : nullptr;
+        }
+    };
+    Finder in_a{&ab}, in_b{&bb};
+    const std::size_t na = a.size(), nb = b.size(), both = std::min(na, nb);
+    std::size_t compared = 0, read = 0;
+    constexpr std::size_t patience = 32768;   // instances compared to find what did not change
+    const auto alike = [&](std::size_t i, std::size_t j) {
+        const Batch* x = in_a(i);
+        const Batch* y = in_b(j);
+        if (x == nullptr || y == nullptr) return x == y && same(i, j);
+        return same_state(*x, *y) && same(i, j);
+    };
+    // the first instance that differs, or is drawn another way: diff() told the block it is in
+    std::size_t head = changed.empty() ? both : std::min<std::size_t>(changed.front().first, both);
+    {
+        // the batches agree as far as they are the same batches
+        std::size_t agree = 0;
+        for (std::size_t i = 0, j = 0, ua = 0, ub = 0; i < ab.size() && j < bb.size() && same_state(ab[i], bb[j]);) {
+            const std::size_t n = std::min<std::size_t>(ab[i].count - ua, bb[j].count - ub);
+            agree += n; ua += n; ub += n;
+            if (ua == ab[i].count) { ++i; ua = 0; }
+            if (ub == bb[j].count) { ++j; ub = 0; }
+        }
+        head = std::min(head, agree);
+    }
+    // a stretch of one list: its groups by their boxes, the rest instance by instance
+    const auto add_stretch = [&](const DrawList& l, Finder& in, std::size_t from, std::size_t to) {
+        const auto& groups = l.groups();
+        auto g = std::lower_bound(groups.begin(), groups.end(), from,
+                                  [](const DrawList::Group& x, std::size_t at) { return static_cast<std::size_t>(x.first) + x.count <= at; });
+        for (std::size_t k = from; k < to;) {
+            const Batch* batch = in(k);
+            if (batch == nullptr) { ++k; continue; }
+            const Rect scissor = scissor_of(*batch);
+            while (g != groups.end() && static_cast<std::size_t>(g->first) + g->count <= k) ++g;
+            if (g != groups.end() && g->first <= k) {   // in a line of text or a strip of bars: their box holds it
+                if (!scissor.empty()) add_rect(Rect{g->x0, g->y0, g->x1 - g->x0, g->y1 - g->y0}.intersect(scissor));
+                k = std::min<std::size_t>(static_cast<std::size_t>(g->first) + g->count,
+                                          static_cast<std::size_t>(batch->first) + batch->count);
+                continue;
+            }
+            if (++read > worth) return false;
+            add(l.instances()[k], scissor);
+            ++k;
+        }
+        return true;
+    };
+    const auto gap = [&](std::size_t a0, std::size_t a1, std::size_t b0, std::size_t b1) {
+        while (a0 < a1 && b0 < b1 && compared < patience && alike(a0, b0)) { ++a0; ++b0; ++compared; }
+        while (a0 < a1 && b0 < b1 && compared < patience && alike(a1 - 1, b1 - 1)) { --a1; --b1; ++compared; }
+        return add_stretch(prev, in_a, a0, a1) && add_stretch(dl, in_b, b0, b1);
+    };
+    // The anchors: spans past `head`, none inside another, in list order.
+    struct Anchor { std::uint32_t first, count; std::uint64_t id; Vec2 d; };
+    const auto anchors_of = [&](const DrawList& l, std::vector<Anchor>& into) {
+        into.clear();
+        for (const DrawList::Span& sp : l.spans())
+            if (sp.first >= head && sp.count != 0) into.push_back({sp.first, sp.count, sp.id, sp.d});
+        std::sort(into.begin(), into.end(), [](const Anchor& x, const Anchor& y) { return x.first != y.first ? x.first < y.first : x.count > y.count; });
+        std::size_t kept = 0, end = 0;
+        for (const Anchor& x : into)
+            if (x.first >= end) { into[kept++] = x; end = static_cast<std::size_t>(x.first) + x.count; }
+        into.resize(kept);
+    };
+    std::vector<Anchor> sa, sb;
+    anchors_of(prev, sa);
+    anchors_of(dl, sb);
+    // each of prev's against the next of dl's that is the same replay (they keep their order)
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> by_id;   // dl's anchors: id, index
+    by_id.reserve(sb.size());
+    for (std::uint32_t j = 0; j < sb.size(); ++j) by_id.emplace_back(sb[j].id, j);
+    std::sort(by_id.begin(), by_id.end());
+    std::size_t pa = head, pb = head, next = 0;
+    for (const Anchor& x : sa) {
+        if (x.first < pa) continue;
+        const Anchor* y = nullptr;
+        for (auto it = std::lower_bound(by_id.begin(), by_id.end(), std::pair<std::uint64_t, std::uint32_t>{x.id, static_cast<std::uint32_t>(next)});
+             it != by_id.end() && it->first == x.id; ++it) {
+            const Anchor& c = sb[it->second];
+            if (c.first >= pb && c.count == x.count && c.d.x == x.d.x && c.d.y == x.d.y) { y = &c; next = it->second + 1; break; }
+        }
+        if (y == nullptr) continue;
+        // the same pixels only if drawn the same way, all of it in one batch on each side
+        const Batch* bx = in_a(x.first);
+        const Batch* by = in_b(y->first);
+        if (bx == nullptr || by == nullptr || !same_state(*bx, *by) ||
+            static_cast<std::size_t>(x.first) + x.count > static_cast<std::size_t>(bx->first) + bx->count ||
+            static_cast<std::size_t>(y->first) + y->count > static_cast<std::size_t>(by->first) + by->count)
+            continue;
+        if (!gap(pa, x.first, pb, y->first)) return false;
+        pa = static_cast<std::size_t>(x.first) + x.count;
+        pb = static_cast<std::size_t>(y->first) + y->count;
+    }
+    if (!gap(pa, na, pb, nb)) return false;
+    through_glass();
+    return true;
+}
+
+}  // namespace mayag::render

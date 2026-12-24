@@ -762,6 +762,131 @@ void test_batching() {
           std::to_string(dl.batches().size()) + ")");
 }
 
+/// The boxes a present tells the compositor (render::damage) hold every
+/// pixel that differs between two frames: both drawn whole by the reference
+/// rasteriser, compared outside the boxes. The lists are made as a window
+/// makes them -- recordings replayed, storage traded with the frame before.
+void test_present_damage() {
+    section("present damage");
+    std::uint32_t seed = 31337;
+    std::uint64_t rec_ids = 0;   // each recording its own name, as a painter gives them
+    const auto rnd = [&](int n) { seed = seed * 1664525u + 1013904223u; return static_cast<int>((seed >> 8) % static_cast<std::uint32_t>(n)); };
+    const int W = 200, H = 140;
+    const Color<Srgb> tints[] = {rgb<0xF38BA8>, rgb<0xA6E3A1>, rgb<0x89B4FA>, rgb<0xF9E2AF>, rgba<0xCBA6F780>};
+    struct Item { int kind; float x, y, w, h; int tint; };
+    const auto draw_item = [&](DrawList& dl, const Item& it, Vec2 o) {
+        const Rect r{it.x + o.x, it.y + o.y, it.w, it.h};
+        const Color<Srgb> c = tints[it.tint % 5];
+        switch (it.kind) {
+            case 0: dl.fill_rect(r, c); break;
+            case 1: dl.fill_rect(r, c, Corners{4.0f}); break;
+            case 2: dl.shadow(r, Shadow{.offset = {1.0f, 2.0f}, .blur = 6.0f, .spread = 1.0f, .color = rgba<0x00000080>}, Corners{3.0f}); break;
+            case 3: dl.line(r.origin, Vec2{r.origin.x + it.w, r.origin.y + it.h}, 1.5f, c); break;
+            case 4: dl.stroke_rect(r, 1.0f, c, Corners{2.0f}); break;
+            case 5: dl.backdrop(Rect{r.origin.x, r.origin.y, it.w + 20.0f, it.h + 16.0f}, 4.0f, 1.0f, 1.0f, {}); break;   // frosted glass
+            default: {   // a strip of bars, pushed at once: a group
+                std::vector<DrawList::RectFill> bars;
+                for (int i = 0; i < 70; ++i)
+                    bars.push_back({Rect{static_cast<float>((i * 7 + it.tint) % 30), static_cast<float>((i * 2) % 60), 3.0f + static_cast<float>(i % 5), 2.0f}, tints[(it.tint + i) % 5]});
+                dl.fill_rects(bars, r.origin);
+            } break;
+        }
+    };
+    const auto item = [&] { return Item{rnd(5), static_cast<float>(rnd(W)) - 10.0f, static_cast<float>(rnd(H)) - 10.0f, 4.0f + static_cast<float>(rnd(40)), 3.0f + static_cast<float>(rnd(20)), rnd(5)}; };
+    // rows: recordings replayed, as a painter's memo gives them
+    std::vector<DrawList::Recording> rows(6);
+    const auto record = [&](DrawList::Recording& rec) {
+        DrawList scratch;
+        const int n = rnd(4) == 0 ? 64 + rnd(20) : 2 + rnd(6);   // some long enough to be a group of shapes
+        for (int i = 0; i < n; ++i) {
+            Item it = item();
+            it.y = static_cast<float>(rnd(12));
+            draw_item(scratch, it, Vec2{});
+        }
+        scratch.record_since(0, scratch.clip(), rec, ++rec_ids);
+    };
+    for (auto& r : rows) record(r);
+    struct Part { bool replay; int row; Vec2 d; Item it; bool clip; Rect clip_rect; };
+    const auto part = [&] {
+        Part p{};
+        p.replay = rnd(2) == 0;
+        p.row = rnd(6);
+        p.d = Vec2{static_cast<float>(rnd(60)), static_cast<float>(rnd(H))};
+        p.it = item();
+        if (rnd(10) == 0) p.it.kind = 5;
+        else if (rnd(8) == 0) p.it.kind = 6;
+        p.clip = rnd(6) == 0;
+        p.clip_rect = Rect{static_cast<float>(rnd(100)), static_cast<float>(rnd(70)), 30.0f + static_cast<float>(rnd(100)), 20.0f + static_cast<float>(rnd(80))};
+        return p;
+    };
+    std::vector<Part> scene;
+    for (int i = 0; i < 30; ++i) scene.push_back(part());
+    const auto draw = [&](DrawList& dl) {
+        dl.clear();
+        dl.fill_rect(Rect{0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H)}, rgb<0x1E1E2E>);
+        for (const Part& p : scene) {
+            if (p.clip) dl.push_clip(p.clip_rect);
+            if (p.replay) dl.replay(rows[static_cast<std::size_t>(p.row)], p.d);
+            else draw_item(dl, p.it, Vec2{});
+            if (p.clip) dl.pop_clip();
+        }
+    };
+    DrawList dl, last;
+    draw(last);
+    bool held = true, same_none = true;
+    int told = 0, small = 0, frames = 0;
+    long outside_bad = 0;
+    std::vector<DrawList::Range> changed;
+    std::vector<render::DamageBox> boxes;
+    for (int t = 0; t < 400 && held; ++t) {
+        for (int edits = rnd(3); edits > 0 && !scene.empty(); --edits) {
+            const auto at = static_cast<std::size_t>(rnd(static_cast<int>(scene.size())));
+            switch (rnd(8)) {
+                case 0: scene[at].it.tint += 1; break;                                      // in place: a colour
+                case 1: scene[at].it.x += 3.0f; scene[at].d.y += 2.0f; break;               // in place: it moved
+                case 2: scene.erase(scene.begin() + static_cast<std::ptrdiff_t>(at)); break;   // one went
+                case 3: scene.insert(scene.begin() + static_cast<std::ptrdiff_t>(at), part()); break;   // one came
+                case 4: record(rows[static_cast<std::size_t>(rnd(6))]); break;              // a row drawn afresh
+                case 5: scene[at].clip = !scene[at].clip; break;                            // its clip
+                case 6: if (rnd(4) == 0) for (Part& p : scene) p.d.y -= 2.0f; break;        // a scroll
+                default: scene.push_back(part()); break;
+            }
+        }
+        draw(dl);
+        dl.diff(last, changed);
+        const bool known = render::damage(dl, last, changed, W, H, boxes);
+        backend::Framebuffer was{W, H}, now{W, H};
+        was.clear(rgb<0x000000>);
+        now.clear(rgb<0x000000>);
+        backend::Software::render(last, was);
+        backend::Software::render(dl, now);
+        ++frames;
+        if (known) {
+            ++told;
+            long area = 0;
+            for (const auto& b : boxes) area += static_cast<long>(b.x1 - b.x0) * (b.y1 - b.y0);
+            if (area * 4 < static_cast<long>(W) * H) ++small;
+            bool any = false;
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    const Vec4 p = was.at(x, y), q = now.at(x, y);
+                    if (p.x == q.x && p.y == q.y && p.z == q.z && p.w == q.w) continue;
+                    any = true;
+                    bool in = false;
+                    for (const auto& b : boxes) in = in || (x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1);
+                    if (!in) ++outside_bad;
+                }
+            held = outside_bad == 0;
+            if (boxes.empty() && any) same_none = false;
+        }
+        if (rnd(6) != 0) last.swap_commands(dl);   // shown; else dropped, and the next frame is against the one before
+    }
+    std::printf("       %d of %d frames told in boxes, %d of them under a quarter of the target\n", told, frames, small);
+    check(held, "no pixel differs outside the boxes (400 frames of edits, against the reference rasteriser)");
+    check(same_none, "no boxes only for the same picture");
+    check(told > frames / 2 && small > frames / 8, "and most frames are told in boxes, many of them small");
+}
+
 /// A text run drawn again with nothing changed but where it is comes back
 /// from the renderer's run cache. Replayed quads must be exactly what a
 /// fresh renderer draws there, and any change to what the quads depend on
@@ -773,7 +898,7 @@ void test_text_run_replay() {
     TextStyle st; st.size = 15; st.color = colors::white;
     const auto quads = [&](const typo::StackGlyphRenderer& r, std::string_view s, Rect box, const TextStyle& ts) {
         DrawList dl; r.draw_text(dl, s, box, ts);
-        return dl.instances();
+        return std::vector<Instance>(dl.instances().begin(), dl.instances().end());
     };
     const auto same = [](const std::vector<Instance>& a, const std::vector<Instance>& b) {
         return a.size() == b.size() && !a.empty() && std::memcmp(a.data(), b.data(), a.size() * sizeof(Instance)) == 0;
@@ -1538,6 +1663,7 @@ int main() {
     test_determinism();
     test_png();
     test_batching();
+    test_present_damage();
     test_text_run_replay();
     test_tiled_equivalence();
     test_layout_guarantees();
