@@ -500,6 +500,13 @@ struct Style {
     /// order, a page with vi keys): while focus is in it -- or nowhere -- Tab
     /// and Enter are its keys, never focus traversal or activation.
     bool          owns_keys = false;
+    /// Tab doesn't stop in this subtree: it has keys of its own to move in
+    /// (a list walked with the arrows), and a stop at each of its rows would
+    /// put the rest of the window dozens of presses away.
+    bool          skip_tab = false;
+    /// While this subtree is shown, Tab moves inside it and not out of it: a
+    /// drawer or a panel that has the keyboard, the way an overlay has.
+    bool          focus_scope = false;
     /// Eight app-defined states, matched by `st::flag<N>`.
     std::uint8_t  flags = 0;
     Transition    transition{};

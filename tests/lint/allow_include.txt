@@ -68,3 +68,9 @@ mayag.hpp: thread_local
 # so a cache made for one text never passes for another's version N. A
 # number, never a synchronisation point; buffers are made on any thread.
 editor/buffer.hpp: atomic
+
+# bare_window() and on_cpu(): two facts about the main window that the Wayland
+# backend stores when they change and a program reads from whatever thread
+# builds its view. One relaxed load or store of a bool each; nothing waits on
+# them and nothing else is read through them.
+platform/types.hpp: atomic

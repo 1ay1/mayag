@@ -153,12 +153,23 @@ class FramePlanner {
             gh_ = static_cast<int>((vh + tile - 1) / tile);
             if (grid_.size() < static_cast<std::size_t>(gw_) * gh_) grid_.resize(static_cast<std::size_t>(gw_) * gh_);
             entries_.clear();
+            // The largest shape nothing has yet been placed above: another shape
+            // wholly inside it goes on its layer, and stands for nothing it
+            // doesn't already stand for. A chart's or a picture's thousands of
+            // shapes on their card never touch the grid.
+            Box pane{};
+            float pane_area = 0;
+            std::uint16_t pane_layer = 0;
             for (std::uint32_t i = begin; i < end; ++i) {
                 if (batch_of_[i] == no_batch) continue;
                 const Batch& bt = batches[batch_of_[i]];
                 const Box r = bounds(insts[i], bt, vw, vh);
                 const bool text = is_text(insts[i], bt);
                 if (r.x1 <= r.x0 || r.y1 <= r.y0) { layer_[i - begin] = text ? 1 : 0; continue; }
+                if (!text && pane_area > 0 && r.x0 >= pane.x0 && r.y0 >= pane.y0 && r.x1 <= pane.x1 && r.y1 <= pane.y1) {
+                    layer_[i - begin] = pane_layer;
+                    continue;
+                }
                 const int tx0 = static_cast<int>(r.x0) / tile, ty0 = static_cast<int>(r.y0) / tile;
                 const int tx1 = std::min(gw_ - 1, static_cast<int>(r.x1) / tile);
                 const int ty1 = std::min(gh_ - 1, static_cast<int>(r.y1) / tile);
@@ -173,6 +184,10 @@ class FramePlanner {
                 // screen of text that is nearly every glyph (its card is on 0,
                 // it is on 1): comparing each with all the glyphs around it was
                 // a quarter of a terminal's whole frame.
+                //
+                // And what covers a whole tile is above all that was there, so
+                // it alone counts from then on: the tile's floor. Thousands of
+                // small shapes on one card don't each search for the card.
                 const auto place = [&](bool as_text) {
                     int need = as_text ? 1 : 0;
                     for (int ty = ty0; ty <= ty1; ++ty)
@@ -180,6 +195,8 @@ class FramePlanner {
                             const Cell& cell = grid_[static_cast<std::size_t>(ty) * gw_ + tx];
                             const int bound = as_text ? std::max(cell.top_text, cell.top_shape + 1)
                                                       : std::max(cell.top_shape, cell.top_text + 1);
+                            if (cell.floor >= 0 && r.x1 > static_cast<float>(tx * tile) && r.y1 > static_cast<float>(ty * tile))
+                                need = std::max(need, cell.floor + (((cell.floor & 1) != 0) == as_text ? 0 : 1));
                             for (std::size_t k = cell.ids.size(); k-- > 0 && need < bound;) {   // latest first: the highest, usually
                                 const Entry& en = entries_[cell.ids[k]];
                                 if (en.b.x0 >= r.x1 || en.b.x1 <= r.x0 || en.b.y0 >= r.y1 || en.b.y1 <= r.y0) continue;
@@ -194,13 +211,19 @@ class FramePlanner {
 
                 layer_[i - begin] = L;
                 top = std::max(top, L);
+                if (pane_area > 0 && L > pane_layer && r.x0 < pane.x1 && r.x1 > pane.x0 && r.y0 < pane.y1 && r.y1 > pane.y0) pane_area = 0;
+                if (const float area = (r.x1 - r.x0) * (r.y1 - r.y0); !text && area > pane_area) { pane = r; pane_area = area; pane_layer = L; }
                 const auto id = static_cast<std::uint32_t>(entries_.size());
                 entries_.push_back(Entry{r, L});
                 for (int ty = ty0; ty <= ty1; ++ty)
                     for (int tx = tx0; tx <= tx1; ++tx) {
                         Cell& cell = grid_[static_cast<std::size_t>(ty) * gw_ + tx];
-                        if (cell.ids.empty()) touched_.push_back(static_cast<std::uint32_t>(ty * gw_ + tx));
-                        cell.ids.push_back(id);
+                        if (cell.top_shape < 0 && cell.top_text < 0) touched_.push_back(static_cast<std::uint32_t>(ty * gw_ + tx));
+                        const bool covers = r.x0 <= static_cast<float>(tx * tile) && r.y0 <= static_cast<float>(ty * tile) &&
+                                            r.x1 >= static_cast<float>(std::min((tx + 1) * tile, static_cast<int>(vw))) &&
+                                            r.y1 >= static_cast<float>(std::min((ty + 1) * tile, static_cast<int>(vh)));
+                        if (covers) { cell.ids.clear(); cell.floor = L; }
+                        else cell.ids.push_back(id);
                         int& top_of = (L & 1u) ? cell.top_text : cell.top_shape;
                         top_of = std::max(top_of, static_cast<int>(L));
                     }
@@ -237,12 +260,13 @@ class FramePlanner {
     }
 
     struct Entry { Box b; std::uint16_t layer; };
-    /// A tile: the entries that reach it, and the highest layer of each class
-    /// among them (-1: none).
+    /// A tile: the entries that reach it, the layer of the last that covered
+    /// it whole (-1: none; the entries are those since), and the highest layer
+    /// of each class among them all (-1: none).
     struct Cell {
         std::vector<std::uint32_t> ids;
-        int top_shape = -1, top_text = -1;
-        void clear() noexcept { ids.clear(); top_shape = top_text = -1; }
+        int floor = -1, top_shape = -1, top_text = -1;
+        void clear() noexcept { ids.clear(); floor = top_shape = top_text = -1; }
     };
 
     FramePlan plan_;

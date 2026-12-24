@@ -149,6 +149,12 @@ struct AppConfig {
     /// macOS: ⌥ is Alt for the app instead of typing characters (see
     /// platform::WindowConfig::option_as_alt).
     bool        option_as_alt = false;
+    /// Wayland: the name of the application's .desktop file, without the
+    /// ending (see platform::WindowConfig::app_id).
+    std::string app_id = "mayag";
+    /// A panel beside the pointer instead of a window (see
+    /// platform::WindowConfig::popover).
+    bool        popover   = false;
     Theme       theme     = themes::midnight;
     /// Animate theme changes: when `P::theme(model)` changes, the WHOLE UI
     /// morphs from the old theme to the new one -- colours in Oklab, radii,
@@ -189,6 +195,17 @@ struct AppConfig {
     /// which otherwise flags a frame subscription that never stops. An
     /// ordinary UI should leave this off and idle at 0% CPU.
     bool continuous_animation = false;
+
+    /// The whole window by keyboard, for a program whose controls say what a
+    /// press does (`| on_click(...)`):
+    ///   - Tab stops at those and at text fields, not at every named node;
+    ///   - it stays inside the topmost overlay that takes input, or a subtree
+    ///     marked `focus_scope`, and passes by one marked `skip_tab`;
+    ///   - a control it lands on that is scrolled out of sight is scrolled in;
+    ///   - the focused control gets the theme's focus ring, unless it has a
+    ///     look of its own for focus.
+    /// Off: Tab walks every named node of the main tree, as it always did.
+    bool keyboard_navigation = false;
 };
 
 // ── the host ────────────────────────────────────────────────────────────
@@ -998,9 +1015,20 @@ class window_host {
             case K::toggle_maximize:
                 if constexpr (platform::has<W, platform::cap::manages_itself>) window_.toggle_maximize();
                 break;
+            case K::activate:
+                if constexpr (requires { window_.activate(e.token); }) window_.activate(e.token);
+                break;
         }
     }
-    void handle(const FocusNode& e) { input_.set_focus_visible(e.node_id); dirty_ = true; }
+    void handle(const FocusNode& e) {
+        if (e.step != 0) {
+            input_.focus_next(focus_scope(), e.step < 0, cfg_.keyboard_navigation);
+            reveal_focus();
+        } else {
+            input_.set_focus_visible(e.node_id);
+        }
+        dirty_ = true;
+    }
     void handle(const PatchImage& e) {
         const auto& p = e.patch.get();
         bool done = false;
@@ -1130,7 +1158,7 @@ class window_host {
                     if ((*it)->spec.title != w.title) { (*it)->win.set_title(w.title); (*it)->spec.title = w.title; }
                     continue;
                 }
-                auto opened = W::open(platform::WindowConfig{.title = w.title, .size = w.size, .min_size = w.min_size,
+                auto opened = W::open(platform::WindowConfig{.title = w.title, .app_id = cfg_.app_id, .size = w.size, .min_size = w.min_size,
                                                              .resizable = w.resizable,
                                                              .decorated = true, .transparent = false, .vsync = cfg_.vsync,
                                                              .background = theme_.background, .child = true});
@@ -1680,11 +1708,15 @@ class window_host {
             const bool text_entry = (fnode != nullptr && fnode->style().a11y_role == a11y::Role::text_field)
                                  || ((k->key == Key::tab || k->key == Key::enter || k->key == Key::space) && owned());
             if (k->key == Key::tab && !k->mods.ctrl && !k->mods.super && !text_entry) {
-                input_.focus_next(tree_, k->mods.shift);
+                input_.focus_next(focus_scope(), k->mods.shift, cfg_.keyboard_navigation);
+                reveal_focus();
                 dirty_ = true;
             }
+            // (what has focus but lies under a sheet that has since opened is
+            // not pressed: Enter is then the sheet's)
             if ((k->key == Key::enter || k->key == Key::space) &&
-                input_.focused() != 0 && k->mods.none() && !text_entry) {
+                input_.focused() != 0 && k->mods.none() && !text_entry &&
+                (!cfg_.keyboard_navigation || focus_scope().find(input_.focused()) != nullptr)) {
                 // An inline on_click on the focused node answers first: an
                 // element that says what a click does needs no on(Activated).
                 const auto before = handled_.size();
@@ -1827,6 +1859,89 @@ class window_host {
                 case K::scroll:   (void)emit(cx, Scrolled{g.node_id, g.local, g.delta}); break;
             }
         }
+    }
+
+    // ── the keyboard's way around (AppConfig::keyboard_navigation) ─────
+
+    /// Where Tab moves: the topmost overlay that takes input, else a subtree
+    /// that claims it (`focus_scope`), else the whole tree.
+    [[nodiscard]] const Node& focus_scope() const {
+        if (!cfg_.keyboard_navigation) return tree_;
+        const Overlay* top = nullptr;
+        for (const auto& o : overlays_.items())
+            if (!o.passthrough && o.dismiss != Dismiss::never && (top == nullptr || o.layer >= top->layer)) top = &o;
+        if (top != nullptr) return top->content;
+        const auto claimed = [](const auto& self, const Node& n) -> const Node* {
+            if (n.style().focus_scope) return &n;
+            for (const auto& k : n.children()) if (const Node* got = self(self, k)) return got;
+            return nullptr;
+        };
+        const Node* scope = claimed(claimed, tree_);
+        return scope != nullptr ? *scope : tree_;
+    }
+
+    /// The nodes from the scope's root down to the focused one; empty if it
+    /// isn't in there.
+    [[nodiscard]] std::vector<const Node*> focus_path() const {
+        std::vector<const Node*> path;
+        const std::uint64_t id = input_.focused();
+        if (id == 0) return path;
+        const auto walk = [&](const auto& self, const Node& n) -> bool {
+            path.push_back(&n);
+            if (n.style().id == id) return true;
+            for (const auto& k : n.children()) if (self(self, k)) return true;
+            path.pop_back();
+            return false;
+        };
+        (void)walk(walk, focus_scope());
+        return path;
+    }
+
+    /// Focus came by key to a control that is scrolled out of sight: scroll
+    /// the nearest scroller around it so that it shows, with a little air. The
+    /// scroller is asked the way a wheel asks it, so the program's own state
+    /// moves and nothing here needs to know whose it is.
+    void reveal_focus() {
+        if (!cfg_.keyboard_navigation) return;
+        const auto path = focus_path();
+        if (path.size() < 2) return;
+        const Rect f = path.back()->frame();
+        for (std::size_t i = path.size() - 1; i-- > 0;) {
+            const Node& around = *path[i];
+            const ScrollState* s = around.style().layout.scroll;
+            if (s == nullptr || around.style().id == 0) continue;
+            const Rect v = around.frame();
+            constexpr float air = 12.0f;
+            float by = 0.0f;
+            if (f.top() < v.top() + air) by = f.top() - v.top() - air;
+            else if (f.bottom() > v.bottom() - air) by = num::min(f.bottom() - v.bottom() + air, f.top() - v.top() - air);
+            by = num::clamp(by, -s->offset.y, num::max(0.0f, s->max_offset.y - s->offset.y));   // not past its ends
+            if (by != 0.0f && s->speed > 0.0f)
+                collect_handlers(Gesture{Gesture::Kind::scroll, around.style().id, v.center(), v.half(), Vec2{0.0f, -by / s->speed}});
+            return;
+        }
+    }
+
+    /// The theme's ring around the control that has focus by keyboard, when
+    /// it shows focus in no way of its own. Over everything, clipped to what
+    /// clips the control.
+    void paint_focus_ring() {
+        const auto path = focus_path();
+        if (path.empty()) return;
+        const Node& n = *path.back();
+        if (n.cascade() != nullptr && (n.cascade()->uses & (state::bit::focus | state::bit::focus_visible)) != 0) return;
+        Rect clip{Vec2{}, size_};
+        for (std::size_t i = 0; i + 1 < path.size(); ++i)
+            if (path[i]->style().clip || path[i]->style().layout.scroll != nullptr) clip = clip.intersect(path[i]->frame());
+        constexpr float out = 2.0f;
+        const Rect r = n.frame().expand(out);
+        if (clip.empty() || !clip.intersects(r)) return;
+        const Corners own = n.style().corners.clamp_to(n.frame().size);
+        const auto grown = [&](float c) { return (c + out) * dpi_; };
+        draws_.push_clip(clip.scale(dpi_));
+        draws_.stroke_rect(r.scale(dpi_), num::max(1.0f, theme_.line_focus * dpi_), theme_.focus_ring,
+                           Corners{grown(own.tl), grown(own.tr), grown(own.br), grown(own.bl)});
+        draws_.pop_clip();
     }
 
     // ── inline handlers (`| on_click(Save{})`) ─────────────────────────
@@ -2409,6 +2524,7 @@ class window_host {
                     render::paint(o.content, draws_, po);
                 }
             }
+            if (cfg_.keyboard_navigation && input_.focus_visible()) paint_focus_ring();
         }
         frame.widget_cpu_ms = platform::thread_cpu_ms() - cpu0;
 

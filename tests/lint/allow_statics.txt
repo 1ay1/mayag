@@ -18,6 +18,11 @@ backend/thread_pool.hpp: static ThreadPool pool{[] {
 core/diag.hpp: static ::jaal::kernel::pool p{1};
 # Hands out ids no two texts share: one atomic add, nothing is read through it.
 editor/buffer.hpp: static std::atomic<std::uint64_t> n{1};
+# Two facts about the main window (it has no title bar; it is drawn on the
+# CPU), stored by the Wayland backend and read by the program: an atomic bool
+# each, nothing is read through them.
+platform/types.hpp: static std::atomic<bool> bare{false};
+platform/types.hpp: static std::atomic<bool> cpu{false};
 # Not built on Linux (Windows / macOS platform code).
 font/dwrite_raster.hpp: static Runtime r = [] {
 platform/macos_loop.hpp: static Class cls = [] {

@@ -65,10 +65,10 @@ namespace detail {
 
 [[nodiscard]] inline platform::WindowConfig window_config(const AppConfig& cfg) {
     return platform::WindowConfig{
-        .title = cfg.title, .size = cfg.size, .screen_position = cfg.screen_position, .min_size = cfg.min_size,
+        .title = cfg.title, .app_id = cfg.app_id, .size = cfg.size, .screen_position = cfg.screen_position, .min_size = cfg.min_size,
         .resizable = cfg.resizable, .decorated = cfg.decorated,
         .transparent = cfg.transparent, .vsync = cfg.vsync,
-        .background = cfg.theme.background, .option_as_alt = cfg.option_as_alt,
+        .background = cfg.theme.background, .option_as_alt = cfg.option_as_alt, .popover = cfg.popover,
     };
 }
 

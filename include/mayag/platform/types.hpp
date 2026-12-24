@@ -8,12 +8,29 @@
 #include "../core/geometry.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
 
 namespace mayag::platform {
+
+/// Wayland: the main window asked for a title bar and the desktop draws none
+/// (GNOME). The window can then be resized by its edges, which the backend sees
+/// to; a program that wants buttons and something to drag draws them itself.
+[[nodiscard]] inline std::atomic<bool>& bare_window() noexcept {
+    static std::atomic<bool> bare{false};
+    return bare;
+}
+
+/// Whether the main window's frames are drawn by the CPU, because there is no
+/// GPU to be had or it was asked for: worth fewer and simpler ones. Kept by the
+/// Wayland backend; the others always have one.
+[[nodiscard]] inline std::atomic<bool>& on_cpu() noexcept {
+    static std::atomic<bool> cpu{false};
+    return cpu;
+}
 
 /// Another client asked for our clipboard (Wayland: wl_data_source.send):
 /// the text to write into `fd`, then close it. The window only records it;
@@ -56,6 +73,9 @@ struct PhotonStats {
 
 struct WindowConfig {
     std::string title = "mayag";
+    /// Wayland: which application this is, the name of its .desktop file. The
+    /// desktop takes the icon and name from there, and window rules match it.
+    std::string app_id = "mayag";
     Vec2        size{1024, 640};
     /// Optional outer-frame origin in physical screen pixels; ignored when unsupported.
     std::optional<Vec2> screen_position;
@@ -74,7 +94,40 @@ struct WindowConfig {
     /// terminals offer it for readline/emacs. ⌥ with keys that type nothing
     /// (arrows, Delete) is Alt either way.
     bool        option_as_alt = false;
+    /// Wayland (wlr-layer-shell): not a window but a panel beside the pointer,
+    /// as an icon in a bar opens. It lies over everything, has the keyboard,
+    /// and a press anywhere else is a CloseRequest. `size` is the most it
+    /// gets. Opening fails where the desktop has no such thing: ask
+    /// platform::has_popovers() first.
+    bool        popover     = false;
 };
+
+/// Where a popover of `size` goes on an output of `full`, of which bars leave
+/// `usable`: beside the bar the pointer is on, centred on the pointer, and
+/// inside the output. With the pointer elsewhere (a key opened it), or unknown,
+/// the top right corner.
+[[nodiscard]] constexpr Rect place_popover(Vec2 full, Vec2 usable, std::optional<Vec2> pointer, Vec2 size) noexcept {
+    const auto least = [](float a, float b) { return a < b ? a : b; };
+    const auto most  = [](float a, float b) { return a > b ? a : b; };
+    const Vec2 bars{most(0.0f, full.x - usable.x), most(0.0f, full.y - usable.y)};
+    const Vec2 p = pointer.value_or(Vec2{full.x * 0.5f, full.y * 0.5f});
+    const float top = p.y, bottom = full.y - p.y, left = p.x, right = full.x - p.x;
+    // Whether the bar runs along the top or the bottom: by where room is kept
+    // for one, since in a corner two edges are near.
+    const bool upright = (bars.y > 0.0f) != (bars.x > 0.0f) ? bars.y > 0.0f : least(top, bottom) <= least(left, right);
+    const float near = upright ? least(top, bottom) : least(left, right);
+    // A bar that reserves no room (it hides, or floats) is taken to be as
+    // deep on the far side of the pointer as on the near one.
+    const float reserved = upright ? bars.y : bars.x;
+    const float bar = reserved > 0.0f ? reserved : least(most(24.0f, near * 2.0f), 64.0f);
+    const bool on_bar = pointer.has_value() && near <= bar;
+    size.x = least(size.x, full.x - (on_bar && !upright ? bar : 0.0f));
+    size.y = least(size.y, full.y - (on_bar && !upright ? 0.0f : on_bar ? bar : bars.y));
+    const auto within = [&](float v, float room) { return most(0.0f, least(v, room)); };
+    if (!on_bar) return Rect{full.x - size.x, within(bars.y, full.y - size.y), size.x, size.y};
+    if (upright) return Rect{within(p.x - size.x * 0.5f, full.x - size.x), near == top ? bar : full.y - bar - size.y, size.x, size.y};
+    return Rect{near == left ? bar : full.x - bar - size.x, within(p.y - size.y * 0.5f, full.y - size.y), size.x, size.y};
+}
 
 /// How a window meets the desktop behind it, beyond its pixels' alpha:
 ///   blur    what shows through its translucent pixels is blurred by this
