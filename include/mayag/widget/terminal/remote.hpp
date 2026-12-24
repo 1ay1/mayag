@@ -112,6 +112,9 @@ struct TakenElsewhereProps {
     bool        free = false;  ///< that computer let go since (it slept, closed the tab's window): any key carries on here
     std::string where;         ///< where it is shown now, after "open ": "on laptop", "in a window there" ("": "on another computer")
     std::string all_key;       ///< the chord that lists every tab ("ctrl+shift+L"): said under the button ("": not said)
+    bool        live = false;  ///< the pane follows the tab as it changes there: one line at the foot of it, the screen left to read
+    std::string sized;         ///< live: the size the tab has there when this pane shows a part of it ("212×58"; "": all of it)
+    bool        type_takes = false;   ///< typing here takes it back too (said, so a key is not a surprise)
 };
 
 /// A tab that runs on (here, or kept on another machine) and that another
@@ -134,6 +137,26 @@ template <ControlContext C>
     std::vector<Node> lines;
     const std::string where = p.where.empty() ? std::string{"on another computer"} : p.where;
     const std::string runs = p.alias.empty() ? std::string{"here"} : "on " + p.alias;
+    if (p.live && !p.free) {
+        // live: the screen is the point. One line at its foot says whose it is and takes it back.
+        std::vector<Node> bar;
+        bar.push_back(mono("\u25CF", t.type_at(b.font_size, Tier::fine), t.readable(t.success)).build());
+        bar.push_back((mono("live", t.type_at(b.font_size, Tier::small), ink) | semibold).build());
+        bar.push_back((mono((p.alias.empty() ? std::string{} : p.alias + " \u00B7 ") + "open " + where + (p.sized.empty() ? std::string{} : " \u00B7 " + p.sized + " there") +
+                                (p.type_takes ? " \u00B7 type to have it here" : ""),
+                            t.type_at(b.font_size, Tier::small), dim) | ellipsis | min_size(0, 0) | grow()).build());
+        bar.push_back(std::move(take));
+        const float bw = std::min(620.0f, b.size.x - 24.0f);
+        const float be = std::clamp(static_cast<float>(p.since) * 5.0f, 0.0f, 1.0f);
+        std::vector<Node> foot;
+        foot.push_back(spacer().build());
+        foot.push_back((h(std::move(bar))
+                        | gap(9.0f) | align(Align::center) | pad(7.0f, 8.0f, 7.0f, 14.0f) | width(bw)
+                        | bg(mix(paper, ink, 0.06f)) | border(1.0f, mix(paper, tone, 0.55f))
+                        | shadow(22.0f, colors::black.fade(0.45f), {0.0f, 8.0f}) | role(a11y::Role::dialog) | label("live, open " + where)
+                        | opacity(p.motion ? be : 1.0f)).build());
+        return (v(std::move(foot)) | align(Align::center) | pad(0.0f, 0.0f, 14.0f, 0.0f) | size(b.size.x, b.size.y) | absolute(0.0f, 0.0f)).build();
+    }
     lines.push_back((h(mono("\u25EB", t.type_at(b.font_size, Tier::fine), tone),
                        mono(p.free ? std::string{"the other computer let go of this tab"}
                             : p.alias.empty() ? "this tab is open " + where : p.alias + " \u00B7 open " + where, fs, ink) | semibold | ellipsis | min_size(0, 0))
