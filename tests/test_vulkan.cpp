@@ -482,7 +482,9 @@ int main() {
 
         // The pruned overlap scan gives the layers the plain rule does: each
         // instance above everything earlier it overlaps. Random stacks of
-        // cards, text and covers, checked against every pair.
+        // cards, text and covers, checked against every pair -- and of strips
+        // across the target, on the lines between its bands of tiles and off
+        // them (a wide box is kept by the band, and one over a whole band is its floor).
         std::uint32_t seed = 12345;
         const auto rnd = [&](int n) { seed = seed * 1664525u + 1013904223u; return static_cast<float>((seed >> 8) % static_cast<std::uint32_t>(n)); };
         bool same = true;
@@ -490,7 +492,12 @@ int main() {
             DrawList dl;
             const int n = 5 + static_cast<int>(rnd(200));
             for (int i = 0; i < n; ++i) {
-                if (rnd(3) > 0.5f) glyph_at(dl, rnd(300), rnd(300));
+                if (round % 2 == 1 && rnd(8) < 0.5f) {
+                    const float x = rnd(3) < 0.5f ? rnd(60) : 0.0f, y = rnd(12) * 32.0f + (rnd(3) < 0.5f ? rnd(9) : 0.0f);
+                    dl.fill_rect(Rect{Vec2{x, y}, Vec2{rnd(3) < 0.5f ? 280 + rnd(120) : 400.0f, 32.0f * (1 + rnd(3)) + (rnd(3) < 0.5f ? rnd(7) : 0.0f)}},
+                                 rgb<0x181825>);
+                }
+                else if (rnd(3) > 0.5f) glyph_at(dl, rnd(300), rnd(300));
                 else dl.fill_rect(Rect{Vec2{rnd(300), rnd(300)}, Vec2{4 + rnd(120), 4 + rnd(60)}}, rgb<0x313244>);
             }
             const auto& in = dl.instances();

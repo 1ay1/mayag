@@ -153,6 +153,37 @@ int main() {
         }
         check(cache.stats.hits == 4, "a memo at the root is reused every frame after the first");
     }
+    {   // where a subtree sits among its siblings is its hit ids' business alone: one with no id in it
+        // (a terminal's row) is reused as it is wherever a scroll puts it, one with an id only where it sat
+        MemoCache cache;
+        Ctx c{};
+        c.memos = &cache;
+        CascadeInput in{};
+        in.memos = &cache;
+        const auto plain = [] { return (box() | size(60, 24) | bg(colors::blue)).build(); };
+        const auto hot = [] { return (box() | size(60, 24) | bg(colors::blue) | when(state::hover, bg(colors::red))).build(); };
+        int still = 0, moved_plain = 0, moved_hot = 0;
+        Node tree;
+        for (std::uint64_t f = 1; f <= 6; ++f) {
+            cache.begin_frame(f);
+            std::vector<Node> kids;
+            kids.push_back(c.memoize(31, hot));                               // always first
+            if (f % 2 == 0) kids.push_back((box() | size(10, 10)).build());   // every other frame the two below stand one place on
+            kids.push_back(c.memoize(32, plain));
+            kids.push_back(c.memoize(33, hot));
+            tree = v(std::move(kids)).build();
+            assign_hit_ids(tree, 0x51ED);
+            (void)cascade(tree, in);
+            const auto& k = tree.children();
+            still += k[0].memo_reused() ? 1 : 0;
+            moved_plain += k[k.size() - 2].memo_reused() ? 1 : 0;
+            moved_hot += k[k.size() - 1].memo_reused() ? 1 : 0;
+            cache.end_frame();
+        }
+        check(still == 5 && moved_plain == 5 && moved_hot == 0,
+              "a memo with no id in it is reused wherever it sits; one with a structural id only where it sat (" + std::to_string(still) + ", " +
+                  std::to_string(moved_plain) + ", " + std::to_string(moved_hot) + " of 5)");
+    }
     std::printf("mayag memo()\n============\n");
     g_memo = false;
     const auto plain = run_script();

@@ -125,7 +125,7 @@ int main() {
         // two renderers on ONE atlas: refused at once, with the reason
         const pid_t pid = ::fork();
         if (pid == 0) {
-            std::freopen("/dev/null", "w", stderr);
+            if (std::freopen("/dev/null", "w", stderr) == nullptr) {}   // quiet if it can be: refused all the same
             const typo::FontStack::DrawLease first{stack};
             const typo::FontStack::DrawLease second{stack};
             std::_Exit(0);

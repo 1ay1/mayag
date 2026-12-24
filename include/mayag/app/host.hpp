@@ -2220,15 +2220,19 @@ class window_host {
     bool          tip_shown_ = false, tip_blocked_ = false, tip_waiting_ = false;
 
     /// The nearest node on the path to `id` (inclusive) carrying a tooltip.
+    /// The tree is searched for `id` alone, and a tooltip is asked of the
+    /// nodes on the way back up from it: this runs every frame the pointer
+    /// is over anything, and asking each node of the tree for its tooltip
+    /// as well was a second cache line of every node's style.
     [[nodiscard]] static const Node* tooltip_owner(const Node& root, std::uint64_t id) {
         const Node* best = nullptr;
-        const auto walk = [&](const auto& self, const Node& n, const Node* inherited) -> bool {
-            const Node* here = n.style().tooltip.empty() ? inherited : &n;
-            if (n.style().id == id) { best = here; return true; }
-            for (const auto& k : n.children()) if (self(self, k, here)) return true;
-            return false;
+        const auto walk = [&](const auto& self, const Node& n) -> bool {
+            bool found = n.style().id == id;
+            for (auto k = n.children().begin(); !found && k != n.children().end(); ++k) found = self(self, *k);
+            if (found && best == nullptr && !n.style().tooltip.empty()) best = &n;
+            return found;
         };
-        (void)walk(walk, root, nullptr);
+        (void)walk(walk, root);
         return best;
     }
 

@@ -102,12 +102,19 @@ class MemoCache {
         Node                       laid_out;
         bool                       has_cascaded = false;
         bool                       has_laid_out = false;
-        bool                       taken = false;      ///< handed out this frame
+        std::uint64_t              taken = 0;          ///< the begin_frame() it was handed out after (0: none)
         std::uint64_t              frame = 0;          ///< last frame it was used
         std::uint64_t              path = 0;           ///< hit-id path, once known
         bool                       has_path = false;
         Env                        env{};
         std::vector<std::uint64_t> ids;                ///< every node id inside, sorted
+        /// No node inside has an id, given or structural: where the subtree
+        /// sits in the tree (Env::path, which only ever becomes ids) is nothing
+        /// to it, and it is reused wherever it lands. A terminal's row is such
+        /// a subtree, and a line of output moves every row one place up: with
+        /// the path compared, each was cascaded, laid out and painted afresh
+        /// on every line that scrolled.
+        bool                       pathless = false;
         std::vector<std::uint64_t> starting_ids;       ///< ids with `starting` rules
         bool                       animating = false;  ///< a spring under it moved last frame
         bool                       reads_interaction = false;   ///< build() asked about hover etc.
@@ -120,6 +127,7 @@ class MemoCache {
     /// the old tree, which view() is about to replace.
     void begin_frame(std::uint64_t frame) {
         frame_ = frame;
+        ++turn_;   // nothing is taken yet (no pass over the entries to say so)
         for (const auto& [ptr, key] : live_) {
             if (ptr->memo_key() != key) continue;
             auto it = entries_.find(key);
@@ -128,7 +136,6 @@ class MemoCache {
             it->second.has_laid_out = true;
         }
         live_.clear();
-        for (auto& [k, e] : entries_) e.taken = false;
     }
 
     /// After paint: forget subtrees nobody asked for this frame.
@@ -146,8 +153,8 @@ class MemoCache {
         auto it = entries_.find(key);
         if (it == entries_.end()) { ++stats.miss_new; return std::nullopt; }
         Entry& e = it->second;
-        if (e.taken) { ++stats.miss_taken; return std::nullopt; }   // the same key twice in a frame
-        e.taken = true;
+        if (e.taken == turn_) { ++stats.miss_taken; return std::nullopt; }   // the same key twice in a frame
+        e.taken = turn_;
         e.frame = frame_;
         if (!e.has_laid_out || !e.has_cascaded) { ++stats.miss_unready; return std::nullopt; }
         if (e.reads_interaction && e.interaction != interaction) { ++stats.miss_interaction; return std::nullopt; }
@@ -165,11 +172,11 @@ class MemoCache {
     bool store_built(std::uint64_t key, const Node& built, bool reads_interaction, std::uint64_t interaction) {
         auto [it, fresh] = entries_.try_emplace(key);
         Entry& e = it->second;
-        if (!fresh && e.taken && e.frame == frame_ && e.has_cascaded && !e.has_laid_out) {
+        if (!fresh && e.taken == turn_ && e.frame == frame_ && e.has_cascaded && !e.has_laid_out) {
             // take() already handed this key out this frame.
             return false;
         }
-        e.taken = true;
+        e.taken = turn_;
         e.frame = frame_;
         e.built = built;
         e.reads_interaction = reads_interaction;
@@ -241,6 +248,8 @@ class MemoCache {
         collect_ids(n, e->ids, e->starting_ids);
         std::sort(e->ids.begin(), e->ids.end());
         interaction_inside(e->ids, hovered, pressed, focused, press_inside, focus_visible, env);
+        e->pathless = e->ids.empty();
+        if (e->pathless) env.path = 0;
         e->cascaded = n;
         e->cascaded.set_memo_reused(false);
         e->has_cascaded = true;
@@ -303,6 +312,7 @@ class MemoCache {
     std::unordered_map<std::uint64_t, Site> sites_;
     std::vector<std::pair<Node*, std::uint64_t>> live_;
     std::uint64_t frame_ = 0;
+    std::uint64_t turn_ = 0;   ///< begin_frame()s so far: what Entry::taken is told by
     struct ThemeId { Theme theme; std::uint64_t id = 0, frame = 0; };
     static constexpr std::size_t kThemes = 8;   // a frame rarely draws more than two or three
     std::vector<ThemeId> themes_;

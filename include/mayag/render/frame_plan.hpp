@@ -206,7 +206,21 @@ class FramePlanner {
             gw_ = static_cast<int>((vw + tile - 1) / tile);
             gh_ = static_cast<int>((vh + tile - 1) / tile);
             if (grid_.size() < static_cast<std::size_t>(gw_) * gh_) grid_.resize(static_cast<std::size_t>(gw_) * gh_);
+            if (bands_.size() < static_cast<std::size_t>(gh_)) bands_.resize(static_cast<std::size_t>(gh_));
             entries_.clear();
+            // A tile or a band is this segment's when it carries its stamp:
+            // no pass over them to empty them, before or after.
+            links_.clear();
+            if (++stamp_ == 0) {
+                for (Cell& c : grid_) c = Cell{};
+                for (Band& b : bands_) b = Band{};
+                stamp_ = 1;
+            }
+            const Cell none{};
+            const Band no_band{};
+            const auto raise = [](int need, int layer, bool as_text) {
+                return std::max(need, layer + ((((layer & 1) != 0) == as_text) ? 0 : 1));
+            };
             // The largest shape nothing has yet been placed above: another shape
             // wholly inside it goes on its layer, and stands for nothing it
             // doesn't already stand for. A chart's or a picture's thousands of
@@ -264,22 +278,41 @@ class FramePlanner {
                 // And what covers a whole tile is above all that was there, so
                 // it alone counts from then on: the tile's floor. Thousands of
                 // small shapes on one card don't each search for the card.
+                //
+                // A WIDE box (a line of text, a pane, the window's paper) is
+                // not kept in each of the tiles it crosses but once in each
+                // band -- a row of tiles -- it reaches, and a band knows the
+                // highest layer of each class among its wide boxes and among
+                // all its tiles hold: a line of text asks its two bands, not
+                // its ninety tiles (see Band).
                 const auto place = [&](bool as_text) {
                     int need = as_text ? 1 : 0;
-                    for (int ty = ty0; ty <= ty1; ++ty)
+                    for (int ty = ty0; ty <= ty1; ++ty) {
+                        const Band& mine = bands_[static_cast<std::size_t>(ty)];
+                        const Band& band = mine.stamp == stamp_ ? mine : no_band;
+                        if (band.floor >= 0 && r.y1 > static_cast<float>(ty * tile)) need = raise(need, band.floor, as_text);
+                        const int wide_bound = as_text ? std::max(band.top_text, band.top_shape + 1) : std::max(band.top_shape, band.top_text + 1);
+                        for (std::uint32_t k = band.head; k != no_link && need < wide_bound; k = links_[k].next) {
+                            const Entry& en = entries_[links_[k].id];
+                            if (en.b.x0 >= r.x1 || en.b.x1 <= r.x0 || en.b.y0 >= r.y1 || en.b.y1 <= r.y0) continue;
+                            need = raise(need, en.layer, as_text);
+                        }
+                        // nothing its tiles hold can ask for more: none of them is read
+                        if (need >= (as_text ? std::max(band.tile_text, band.tile_shape + 1) : std::max(band.tile_shape, band.tile_text + 1))) continue;
                         for (int tx = tx0; tx <= tx1; ++tx) {
-                            const Cell& cell = grid_[static_cast<std::size_t>(ty) * gw_ + tx];
+                            const Cell& here = grid_[static_cast<std::size_t>(ty) * gw_ + tx];
+                            const Cell& cell = here.stamp == stamp_ && here.gen == band.gen ? here : none;
                             const int bound = as_text ? std::max(cell.top_text, cell.top_shape + 1)
                                                       : std::max(cell.top_shape, cell.top_text + 1);
                             if (cell.floor >= 0 && r.x1 > static_cast<float>(tx * tile) && r.y1 > static_cast<float>(ty * tile))
-                                need = std::max(need, cell.floor + (((cell.floor & 1) != 0) == as_text ? 0 : 1));
-                            for (std::size_t k = cell.ids.size(); k-- > 0 && need < bound;) {   // latest first: the highest, usually
-                                const Entry& en = entries_[cell.ids[k]];
+                                need = raise(need, cell.floor, as_text);
+                            for (std::uint32_t k = cell.head; k != no_link && need < bound; k = links_[k].next) {   // latest first: the highest, usually
+                                const Entry& en = entries_[links_[k].id];
                                 if (en.b.x0 >= r.x1 || en.b.x1 <= r.x0 || en.b.y0 >= r.y1 || en.b.y1 <= r.y0) continue;
-                                const bool same = ((en.layer & 1u) != 0) == as_text;
-                                need = std::max(need, en.layer + (same ? 0 : 1));
+                                need = raise(need, en.layer, as_text);
                             }
                         }
+                    }
                     return static_cast<std::uint16_t>(need);
                 };
                 std::uint16_t L = place(text);
@@ -291,21 +324,43 @@ class FramePlanner {
                 if (const float area = (r.x1 - r.x0) * (r.y1 - r.y0); !text && area > pane_area) { pane = r; pane_area = area; pane_layer = L; }
                 const auto id = static_cast<std::uint32_t>(entries_.size());
                 entries_.push_back(Entry{r, L});
-                for (int ty = ty0; ty <= ty1; ++ty)
+                const bool wide = tx1 - tx0 + 1 >= wide_from;
+                for (int ty = ty0; ty <= ty1; ++ty) {
+                    Band& band = bands_[static_cast<std::size_t>(ty)];
+                    if (band.stamp != stamp_) { band = Band{}; band.stamp = stamp_; }
+                    if (wide) {
+                        const bool covers = r.x0 <= 0.0f && r.x1 >= static_cast<float>(vw) && r.y0 <= static_cast<float>(ty * tile) &&
+                                            r.y1 >= static_cast<float>(std::min((ty + 1) * tile, static_cast<int>(vh)));
+                        if (covers) {   // above all the band held, its tiles too: they are none of this gen
+                            const std::uint32_t gen = band.gen + 1;
+                            band = Band{};
+                            band.stamp = stamp_; band.gen = gen; band.floor = L;
+                        } else {
+                            links_.push_back({id, band.head});
+                            band.head = static_cast<std::uint32_t>(links_.size() - 1);
+                            int& top_of = (L & 1u) ? band.top_text : band.top_shape;
+                            top_of = std::max(top_of, static_cast<int>(L));
+                        }
+                        continue;
+                    }
+                    int& band_top = (L & 1u) ? band.tile_text : band.tile_shape;
+                    band_top = std::max(band_top, static_cast<int>(L));
                     for (int tx = tx0; tx <= tx1; ++tx) {
                         Cell& cell = grid_[static_cast<std::size_t>(ty) * gw_ + tx];
-                        if (cell.top_shape < 0 && cell.top_text < 0) touched_.push_back(static_cast<std::uint32_t>(ty * gw_ + tx));
+                        if (cell.stamp != stamp_ || cell.gen != band.gen) { cell = Cell{}; cell.stamp = stamp_; cell.gen = band.gen; }
                         const bool covers = r.x0 <= static_cast<float>(tx * tile) && r.y0 <= static_cast<float>(ty * tile) &&
                                             r.x1 >= static_cast<float>(std::min((tx + 1) * tile, static_cast<int>(vw))) &&
                                             r.y1 >= static_cast<float>(std::min((ty + 1) * tile, static_cast<int>(vh)));
-                        if (covers) { cell.ids.clear(); cell.floor = L; }
-                        else cell.ids.push_back(id);
+                        if (covers) { cell.head = no_link; cell.floor = L; }
+                        else {
+                            links_.push_back({id, cell.head});
+                            cell.head = static_cast<std::uint32_t>(links_.size() - 1);
+                        }
                         int& top_of = (L & 1u) ? cell.top_text : cell.top_shape;
                         top_of = std::max(top_of, static_cast<int>(L));
                     }
+                }
             }
-            for (std::uint32_t t : touched_) grid_[t].clear();   // keeps the storage
-            touched_.clear();
         }
 
         // Emit layers bottom-up, each in list order, as runs of consecutive
@@ -328,13 +383,32 @@ class FramePlanner {
     /// Instances placed together: [first, first + count) of one batch, on one layer.
     struct Piece { std::uint32_t first, count, batch; std::uint16_t layer; };
     struct Entry { Box b; std::uint16_t layer; };
-    /// A tile: the entries that reach it, the layer of the last that covered
-    /// it whole (-1: none; the entries are those since), and the highest layer
-    /// of each class among them all (-1: none).
+    /// A tile: the entries that reach it (a chain through links_, the latest
+    /// first), the layer of the last that covered it whole (-1: none; the
+    /// entries are those since), and the highest layer of each class among
+    /// them all (-1: none). It says so of the segment whose stamp it carries
+    /// and of its band's `gen`, and of no other.
+    static constexpr std::uint32_t no_link = 0xFFFFFFFFu;
     struct Cell {
-        std::vector<std::uint32_t> ids;
+        std::uint32_t head = no_link, stamp = 0, gen = 0;
         int floor = -1, top_shape = -1, top_text = -1;
-        void clear() noexcept { ids.clear(); floor = top_shape = top_text = -1; }
+    };
+    struct Link { std::uint32_t id, next; };
+    /// A band: one row of tiles, and the boxes at least `wide_from` tiles
+    /// wide that reach it -- its own chain, floor (a box across the whole
+    /// target and the whole band) and tops, as a tile's. Such a box is in no
+    /// tile: a screen of text is fifty lines of ninety tiles each, and the
+    /// paper under it every tile there is, and reading and writing each of
+    /// those for every line was all that planning a terminal's frame did
+    /// (37 us of it at 1600x1000; 2 us now). `tile_shape` / `tile_text`: the
+    /// highest layer of each class its tiles hold, so that a box no tile can
+    /// raise reads none; `gen`: its tiles are those that carry it (a box
+    /// that covers the band is above all they held).
+    static constexpr int wide_from = 8;
+    struct Band {
+        std::uint32_t head = no_link, stamp = 0, gen = 0;
+        int floor = -1, top_shape = -1, top_text = -1;
+        int tile_shape = -1, tile_text = -1;
     };
 
     FramePlan plan_;
@@ -342,7 +416,9 @@ class FramePlanner {
     std::uint32_t seg_batch_ = 0;   // the batch the segment being planned starts in
     std::vector<Entry> entries_;
     std::vector<Cell> grid_;
-    std::vector<std::uint32_t> touched_;
+    std::vector<Band> bands_;
+    std::vector<Link> links_;
+    std::uint32_t stamp_ = 0;
     int gw_ = 0, gh_ = 0;
 };
 

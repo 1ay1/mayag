@@ -458,8 +458,14 @@ class VulkanDevice {
         if (!shown) { (void)works(pr); holds_last_submit_ = false; }
         if (gpu_trace) {
             const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-            ::mayag::diag::say("gpu: fence %.2f  acquire %.2f  record %.2f  submit+present %.2f ms  (%zu inst, changed: %s)\n",
+            // how the list is made up: what a planner places as one (groups),
+            // and what was found where it lay or known by name (spans)
+            std::size_t grouped = 0, spanned = 0;
+            for (const DrawList::Group& g : list.groups()) grouped += g.count;
+            for (const DrawList::Span& s : list.spans()) spanned += s.count;
+            ::mayag::diag::say("gpu: fence %.2f  acquire %.2f  record %.2f  submit+present %.2f ms  (%zu inst: %zu in %zu groups, %zu in %zu spans; changed: %s)\n",
                          fence_ms_, acquire_ms_, ms(t2, t3), ms(t3, tclk::now()), list.instances().size(),
+                         grouped, list.groups().size(), spanned, list.spans().size(),
                          pi.pNext == nullptr ? "all" : (std::to_string(present_rects_.size()) + " boxes").c_str());
         }
         last_presented_ = image_index;

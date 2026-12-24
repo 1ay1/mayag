@@ -393,7 +393,9 @@ struct Walk {
             if (e != nullptr && memo_depth == 0 && e->has_cascaded) {
                 MemoCache::interaction_inside(e->ids, in.hovered, in.pressed, in.focused, in.press_inside,
                                               in.focus_visible, env);
-                if (env == e->env && !e->animating) { cache->live(&n); return; }   // reuse as is
+                MemoCache::Env seen = env;
+                if (e->pathless) seen.path = 0;   // (it holds no id: its place in the tree is nothing to it)
+                if (seen == e->env && !e->animating) { cache->live(&n); return; }   // reuse as is
             }
             // The outside changed (or it's nested): start over from the
             // subtree as built, with the hit ids it would have had.

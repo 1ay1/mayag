@@ -74,6 +74,12 @@ struct ScrollbackInfo {
     /// every frame). With it, the hundreds of run bars are built once per
     /// content change, not per frame -- the bar redraws on hover and scroll.
     std::uint64_t runs_version = 0;
+    /// The view the runs are lit for (the rows in view stand out): `first`
+    /// and `total` as they were when the runs were made, for a caller that
+    /// shows runs a moment old while output streams -- with the live ones
+    /// every new line moved the lit rows, and all the bars were built again
+    /// for it. lit_total 0: `first` and `total`.
+    int lit_first = 0, lit_total = 0;
     std::vector<ScrollbackSpan>  spans;
     bool  expanded = false;
     float width = 84.0f;     ///< when expanded
@@ -151,10 +157,17 @@ template <ControlContext C>
     // the frame and marks over the same layer.
     const float x_l = open ? 7.0f : 4.0f, x_r = w - (open ? 6.0f : 3.0f);
     if (s.text && s.buckets > 0) {
-        const float bh = used / static_cast<float>(s.buckets);
+        // (the bars stand where their runs were binned: with the history a
+        // line longer, `used` is the same height but for its last bit, and
+        // that bit made every bar another bar -- see lit_first)
+        const float lit_k = s.lit_total > 0 ? height_px / static_cast<float>(s.lit_total) : k;   // (scrollback_scale of it)
+        const float lit_used = s.lit_total > 0 ? std::min(height_px, lit_k * static_cast<float>(s.lit_total)) : used;
+        const float bh = lit_used / static_cast<float>(s.buckets);
         // a line is a thin bar however spread out the history is: text, not blocks
         const float row_h = std::clamp(bh - (bh >= 2.0f ? 0.6f : 0.0f), 0.7f, 2.5f);
-        const int vis0 = static_cast<int>(vy / std::max(bh, 0.001f)), vis1 = static_cast<int>((vy + vh) / std::max(bh, 0.001f));
+        const float lit_y = s.lit_total > 0 ? static_cast<float>(s.lit_first) * lit_k : vy;
+        const float lit_h = s.lit_total > 0 ? std::max(static_cast<float>(s.visible) * lit_k, open ? 18.0f : 12.0f) : vh;
+        const int vis0 = static_cast<int>(lit_y / std::max(bh, 0.001f)), vis1 = static_cast<int>((lit_y + lit_h) / std::max(bh, 0.001f));
         // One canvas node that owns its bars, not a box node per bar: while
         // output streams the runs change every frame, and hundreds of nodes
         // (each a style allocation, then cascade, layout and paint) were most

@@ -41,6 +41,14 @@ struct DamageBox {
     out.clear();
     if (w <= 0 || h <= 0 || most == 0) return false;
     constexpr std::size_t worth = 4096;   // instances read to bound the change: past it most of the frame is new
+    std::size_t differ = 0;   // instances diff() could not vouch for
+    for (const DrawList::Range& r : changed) differ += r.count;
+    {
+        // A screen that scrolled, a list that was rebuilt: that much of it
+        // differs that boxes would say "all of it" in the end -- said now,
+        // before megabytes of both lists are read to find it out.
+        if (differ > 4 * worth) return false;
+    }
     const Rect screen{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
     const auto scissor_of = [&](const Batch& batch) { return batch.clip.intersect(screen).pixel_snap_out().intersect(screen); };
     const auto add_rect = [&](const Rect& r) {
@@ -92,17 +100,40 @@ struct DamageBox {
     };
 
     if (a.size() == b.size() && dl.same_batches(prev)) {
-        // the same shapes in the same places in the list: each against its own
+        // the same shapes in the same places in the list: each against its
+        // own. Where many differ (a screen of text that moved up a line: every
+        // glyph of it), a line of text or a strip of bars is taken by its box
+        // in either list, as add_stretch takes it -- reading each glyph of a
+        // screen to bound what its lines bound already was a sixth of a
+        // scrolling frame, and gave up at `worth` with nothing to show.
+        const bool coarse = differ > 256;
+        const auto& ga = prev.groups();
+        const auto& gb = dl.groups();
+        auto ia = ga.begin(), ib = gb.begin();
         std::size_t at = 0, read = 0;
         for (const DrawList::Range& r : changed)
-            for (std::size_t k = r.first; k < static_cast<std::size_t>(r.first) + r.count && k < b.size(); ++k) {
-                if (same(k, k)) continue;
-                if (++read > worth) return false;
+            for (std::size_t k = r.first; k < static_cast<std::size_t>(r.first) + r.count && k < b.size();) {
                 while (at < bb.size() && bb[at].first + bb[at].count <= k) ++at;
-                if (at == bb.size() || bb[at].first > k) continue;   // in no batch: never drawn
+                if (at == bb.size() || bb[at].first > k) { ++k; continue; }   // in no batch: never drawn
                 const Rect scissor = scissor_of(bb[at]);
+                if (coarse) {
+                    while (ia != ga.end() && static_cast<std::size_t>(ia->first) + ia->count <= k) ++ia;
+                    while (ib != gb.end() && static_cast<std::size_t>(ib->first) + ib->count <= k) ++ib;
+                    if (ia != ga.end() && ia->first <= k && ib != gb.end() && ib->first <= k) {
+                        if (!scissor.empty()) {
+                            add_rect(Rect{ia->x0, ia->y0, ia->x1 - ia->x0, ia->y1 - ia->y0}.intersect(scissor));
+                            add_rect(Rect{ib->x0, ib->y0, ib->x1 - ib->x0, ib->y1 - ib->y0}.intersect(scissor));
+                        }
+                        k = std::min({static_cast<std::size_t>(ia->first) + ia->count, static_cast<std::size_t>(ib->first) + ib->count,
+                                      static_cast<std::size_t>(bb[at].first) + bb[at].count});
+                        continue;
+                    }
+                }
+                if (same(k, k)) { ++k; continue; }
+                if (++read > worth) return false;
                 add(a[k], scissor);
                 add(b[k], scissor);
+                ++k;
             }
         through_glass();
         return true;

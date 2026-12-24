@@ -470,11 +470,32 @@ inline void paint_row(DrawList& dl, const Rect& f, const void* user) {
     const auto R = [&](float x0, float y0, float x1, float y1, Color<Srgb> c) {
         if (x1 > x0 && y1 > y0) dl.fill_rect(Rect::from_bounds({x0, y0}, {x1, y1}), c);
     };
+    const std::size_t first = dl.size();
     for (const auto& b : p.fills) R(X(b.c0), top, X(b.c1), bot, b.col);
     // glyph runs: one canvas for a row's runs, not a node (and its style,
     // cascade, layout and hit ids) per run -- a row where every cell has its
     // own colours (vtebench's dense_cells) built ~300 nodes
     for (const auto& t : p.texts) render::canvas_text(dl, t.s, Rect{t.x, 0.0f, t.w, m.cell_h}, t.st);
+    // A line being typed grows a glyph at a time, and with each one
+    // everything drawn after it stood one place further on in the list: the
+    // rows below and whatever lies over the screen (megabytes, under a
+    // minimap) copied and sent to the GPU again for one character. So a
+    // row's glyphs come in whole blocks: the last block is filled up with
+    // glyphs of no ink, a pixel inside the last real one (the line's bounds
+    // stay its own), and fifteen characters of sixteen leave the list after
+    // them where it was.
+    constexpr std::size_t kBlock = 16;
+    if (const std::size_t n = dl.size() - first; n % kBlock != 0 && !p.texts.empty()) {
+        Instance blank = dl.instances().back();
+        if (blank.kind == static_cast<std::uint32_t>(ShapeKind::glyph) && blank.rect.z >= 1.0f && blank.rect.w >= 1.0f) {
+            blank.rect = {std::floor(blank.rect.x + blank.rect.z * 0.5f), std::floor(blank.rect.y + blank.rect.w * 0.5f), 1.0f, 1.0f};
+            blank.color = {};
+            blank.color2 = {};
+            const std::uint32_t texture = dl.batches().back().texture;
+            const BlendMode blend = dl.batches().back().blend;
+            for (std::size_t k = n % kBlock; k < kBlock; ++k) dl.push(blank, texture, blend);
+        }
+    }
 
     const float t = std::max(1.0f, std::round(m.underline_size * k));     // the font's stroke weight
     for (const auto& c : p.cells) term_paint_cell(dl, c.cp, X(c.at), top, X(c.at + 1) - X(c.at), bot - top, t, c.col);
