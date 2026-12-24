@@ -785,6 +785,203 @@ int main() {
         check(none && frost.has_backdrop(), "has_backdrop sees frosted glass between other batches");
     }
 
+    // ── recordings that stay out of the list ────────────────────────────
+    section("recordings kept away");
+    {
+        std::uint32_t seed = 31337;
+        std::uint64_t rec_ids = 0;
+        const auto rnd = [&](int n) { seed = seed * 1664525u + 1013904223u; return static_cast<int>((seed >> 8) % static_cast<std::uint32_t>(n)); };
+        const auto frnd = [&](int n) { return static_cast<float>(rnd(n)); };
+        const int W = 320, H = 240;
+        const Color<Srgb> clear = rgb<0x0B0D10>;
+        const Color<Srgb> inks[4] = {rgb<0xF38BA8>, rgb<0xA6E3A1>, rgb<0x89B4FA>, rgb<0xF9E2AF>};
+        // a recording as a painter makes one: a row of text on cells, a
+        // strip of bars, lines and textures, glass (which never stays), few
+        // instances (which are not worth keeping), a clip of its own
+        const auto record = [&](DrawList::Recording& rec) {
+            DrawList scratch;
+            scratch.push_clip(Rect{Vec2{0, 0}, Vec2{static_cast<float>(W), static_cast<float>(H)}});
+            const std::size_t from = scratch.size();
+            const int kind = rnd(8);
+            if (kind <= 2) {
+                if (rnd(2) == 0) scratch.fill_rect(Rect{Vec2{frnd(60), 0}, Vec2{40 + frnd(80), 14}}, rgb<0x313244>);
+                const int n = 24 + rnd(30);
+                for (int i = 0; i < n; ++i)
+                    scratch.fill_rect(Rect{Vec2{static_cast<float>(i) * 6.0f + 0.25f * frnd(4), 2.0f + frnd(3)}, Vec2{4, 9}}, inks[rnd(4)], Corners{1.5f});
+                if (rnd(3) == 0) scratch.line(Vec2{2, 12.5f}, Vec2{60 + frnd(80), 12.5f}, 1.0f, rgb<0xFF0000>);
+            } else if (kind == 3) {
+                std::vector<DrawList::RectFill> bars(static_cast<std::size_t>(30 + rnd(60)));
+                for (auto& bar : bars) bar = {Rect{Vec2{frnd(20), frnd(120)}, Vec2{1 + frnd(12), 2}}, inks[rnd(4)].fade(0.6f)};
+                scratch.fill_rects(bars, Vec2{0, 0});
+            } else if (kind == 4) {
+                for (int i = 0; i < 30; ++i) scratch.fill_rect(Rect{Vec2{frnd(100), frnd(30)}, Vec2{6, 6}}, inks[rnd(4)]);
+                scratch.backdrop(Rect{Vec2{10, 4}, Vec2{40, 20}}, 3.0f, 1.0f, 1.0f, {});
+            } else if (kind == 5) {
+                const int n = 1 + rnd(12);
+                for (int i = 0; i < n; ++i) scratch.fill_rect(Rect{Vec2{frnd(100), frnd(30)}, Vec2{8, 5}}, inks[rnd(4)]);
+            } else if (kind == 6) {
+                scratch.push_clip(Rect{Vec2{10, 0}, Vec2{70, 12}});
+                for (int i = 0; i < 30; ++i) scratch.fill_rect(Rect{Vec2{frnd(120), frnd(20)}, Vec2{9, 4}}, inks[rnd(4)]);
+                scratch.pop_clip();
+                for (int i = 0; i < 6; ++i) scratch.fill_rect(Rect{Vec2{frnd(120), 14 + frnd(6)}, Vec2{9, 4}}, inks[rnd(4)]);
+            } else {
+                for (int i = 0; i < 26; ++i) {
+                    const Vec2 at{frnd(110), frnd(24)};
+                    if (i % 3 == 0) scratch.line(at, Vec2{at.x + 9, at.y + 4}, 1.0f + 0.5f * frnd(3), inks[rnd(4)]);
+                    else scratch.stroke_rect(Rect{at, Vec2{12, 8}}, 1.0f, inks[rnd(4)], Corners{2.0f});
+                }
+            }
+            scratch.record_since(from, scratch.clip(), rec, ++rec_ids);
+        };
+        std::vector<std::shared_ptr<DrawList::Recording>> recs(14);
+        for (auto& r : recs) { r = std::make_shared<DrawList::Recording>(); record(*r); }
+        // one frame, by a script both lists follow
+        struct Op { int what; int rec; Vec2 at; int ink; bool clip; Rect box; };
+        const auto script = [&] {
+            std::vector<Op> ops(static_cast<std::size_t>(6 + rnd(24)));
+            for (Op& o : ops)
+                o = {rnd(7), rnd(static_cast<int>(recs.size())), Vec2{frnd(200) - 20.0f, frnd(220) - 16.0f}, rnd(4), rnd(6) == 0,
+                     Rect{Vec2{frnd(120), frnd(100)}, Vec2{60 + frnd(200), 40 + frnd(140)}}};
+            return ops;
+        };
+        // what a memo subtree that changed does: painted into the list,
+        // recorded there, and (where the list keeps recordings away) put away
+        const auto paint_anew = [&](DrawList& dl, const Op& o) {
+            std::uint32_t s = static_cast<std::uint32_t>(o.rec * 7919 + o.ink * 104729 + 17);
+            const auto r = [&](int n) { s = s * 1664525u + 1013904223u; return static_cast<float>((s >> 8) % static_cast<std::uint32_t>(n)); };
+            const std::size_t from = dl.size();
+            const DrawList::Mark m = dl.mark();
+            const int n = 10 + static_cast<int>(r(40));   // some worth keeping, some not
+            for (int i = 0; i < n; ++i) {
+                const Vec2 at{o.at.x + r(140), o.at.y + r(18)};
+                if (i % 7 == 3) dl.line(at, Vec2{at.x + 9, at.y + 4}, 1.0f, inks[static_cast<int>(r(4))]);
+                else dl.fill_rect(Rect{at, Vec2{5, 8}}, inks[static_cast<int>(r(4))], Corners{1.0f});
+            }
+            auto fresh = std::make_shared<DrawList::Recording>();
+            dl.record_since(from, dl.clip(), *fresh, ++rec_ids);
+            if (!dl.put_away(m, fresh)) dl.mark_recorded(from, *fresh);
+        };
+        const auto fill = [&](DrawList& dl, const std::vector<Op>& ops, bool shared) {
+            dl.clear();
+            dl.fill_rect(Rect{Vec2{0, 0}, Vec2{static_cast<float>(W), static_cast<float>(H)}}, rgb<0x1E1E2E>);
+            for (const Op& o : ops) {
+                if (o.clip) dl.push_clip(o.box);
+                switch (o.what) {
+                    case 0: dl.fill_rect(Rect{o.at, Vec2{30, 12}}, inks[o.ink].fade(0.7f)); break;
+                    case 1: dl.line(o.at, Vec2{o.at.x + 30, o.at.y + 9}, 1.5f, inks[o.ink]); break;
+                    case 2: paint_anew(dl, o); break;
+                    default:
+                        if (shared) dl.replay(recs[static_cast<std::size_t>(o.rec)], o.at);
+                        else dl.replay(*recs[static_cast<std::size_t>(o.rec)], o.at);
+                        break;
+                }
+                if (o.clip) dl.pop_clip();
+            }
+        };
+        render::FramePlanner pa;
+        DrawList away, plain, last_away;
+        away.keep_away(true);
+        last_away.keep_away(true);
+        std::vector<std::uint8_t> ga, gb, glast;
+        std::vector<DrawList::Range> changed;
+        std::vector<render::DamageBox> boxes;
+        bool settled = true, planned = true, pixels = true, told = true, bounded = true, still = true;
+        std::size_t kept = 0, in_list = 0, boxed = 0, skipped = 0, retyped = 0;
+        std::vector<Op> ops;
+        for (int t = 0; t < 260 && settled && planned && pixels && told && bounded && still; ++t) {
+            // most frames are the last one with a little changed: a row moved, one more, one less, another recording
+            if (t == 0 || rnd(8) == 0) ops = script();
+            else {
+                const int edits = 1 + rnd(3);
+                for (int e = 0; e < edits && !ops.empty(); ++e) {
+                    Op& o = ops[static_cast<std::size_t>(rnd(static_cast<int>(ops.size())))];
+                    switch (rnd(5)) {
+                        case 0: o.at.y += frnd(5) - 2.0f; break;
+                        case 1: o.rec = rnd(static_cast<int>(recs.size())); break;
+                        case 2: o.what = rnd(7); break;
+                        case 3: for (Op& x : ops) x.at.y -= 16.0f; break;   // the screen moved up a line
+                        default: break;   // the very same frame
+                    }
+                }
+                if (rnd(12) == 0) {   // a recording painted anew, as a typed key makes of its row
+                    auto& r = recs[static_cast<std::size_t>(rnd(static_cast<int>(recs.size())))];
+                    r = std::make_shared<DrawList::Recording>();
+                    record(*r);
+                } else if (rnd(6) == 0) {   // ...or the same row with one cell another colour: as long as it was
+                    auto& r = recs[static_cast<std::size_t>(rnd(static_cast<int>(recs.size())))];
+                    auto typed = std::make_shared<DrawList::Recording>(*r);
+                    typed->id = ++rec_ids;
+                    Instance& one = typed->instances[static_cast<std::size_t>(rnd(static_cast<int>(typed->instances.size())))];
+                    one.color = {one.color.y, one.color.z, one.color.x, one.color.w};
+                    r = std::move(typed);
+                    ++retyped;
+                }
+            }
+            fill(away, ops, true);
+            fill(plain, ops, false);
+            for (const auto& s : away.spans()) (s.away != 0 ? kept : in_list) += s.count;
+            // the list it stands for
+            DrawList whole;
+            whole.assign_from(away);
+            whole.settle();
+            settled = whole.same_as(plain) && plain.same_as(whole) && !whole.any_away() && away.size() == plain.size() && away.same_batches(plain) &&
+                      (whole.empty() || std::memcmp(whole.instances().data(), plain.instances().data(), whole.size() * sizeof(Instance)) == 0);
+            for (std::size_t i = 0; i < plain.size() && settled; ++i) {
+                const Instance v = away.at(i);
+                settled = std::memcmp(&v, &plain.instances()[i], sizeof(Instance)) == 0;
+            }
+            // planned alike -- by a planner that has planned every frame so
+            // far (and takes the last plan where the list places what the
+            // last one did) as by one that sees this list first
+            render::FramePlanner pb;
+            const render::FramePlan& xa = pa.plan(away, W, H, true);
+            const render::FramePlan& xb = pb.plan(plain, W, H, true);
+            planned = xa.steps.size() == xb.steps.size() && xa.runs.size() == xb.runs.size();
+            for (std::size_t i = 0; i < xa.runs.size() && planned; ++i)
+                planned = xa.runs[i].first == xb.runs[i].first && xa.runs[i].count == xb.runs[i].count && xa.runs[i].batch == xb.runs[i].batch;
+            for (std::size_t i = 0; i < xa.steps.size() && planned; ++i)
+                planned = xa.steps[i].kind == xb.steps[i].kind && xa.steps[i].runs_begin == xb.steps[i].runs_begin && xa.steps[i].runs_end == xb.steps[i].runs_end;
+            // drawn alike, to the bit
+            pixels = dev.render_offscreen(away, W, H, clear, ga) && dev.render_offscreen(plain, W, H, clear, gb) && ga == gb;
+            if (t > 0) {
+                // what a window sends of it: every instance in the list that
+                // the last list did not hold there is told
+                away.diff(last_away, changed);
+                std::vector<char> is(away.size(), 0);
+                for (const auto& r : changed) for (std::uint32_t k = 0; k < r.count; ++k) is[r.first + k] = 1;
+                for (std::size_t k = 0; k < away.size() && told; ++k) {
+                    if (is[k] != 0 || away.away_at(k) != nullptr) continue;
+                    told = k < last_away.size() && last_away.away_at(k) == nullptr &&
+                           std::memcmp(&away.instances()[k], &last_away.instances()[k], sizeof(Instance)) == 0;
+                }
+                const bool same_list = away.same_as(last_away);
+                still = !same_list || ga == glast;
+                if (same_list) ++skipped;
+                // and the boxes it tells the compositor hold every pixel that changed
+                if (render::damage(away, last_away, changed, W, H, boxes)) {
+                    ++boxed;
+                    for (int y = 0; y < H && bounded; ++y)
+                        for (int x = 0; x < W && bounded; ++x) {
+                            const std::size_t p = (static_cast<std::size_t>(y) * W + static_cast<std::size_t>(x)) * 4;
+                            if (std::memcmp(&ga[p], &glast[p], 4) == 0) continue;
+                            bool in = false;
+                            for (const auto& bx : boxes) in = in || (x >= bx.x0 && x < bx.x1 && y >= bx.y0 && y < bx.y1);
+                            bounded = in;
+                        }
+                }
+            }
+            glast = ga;
+            last_away.swap_commands(away);
+        }
+        check(kept > 20000 && in_list > 500, "recordings worth a draw stay away; small ones and glass go into the list");
+        check(settled, "a list with recordings away, settled, is the list of the same replays byte for byte");
+        check(planned, "...and is planned as that list is");
+        check(pixels, "...and the GPU draws both to the same bits (260 frames: moved, re-clipped, lines, strokes)");
+        check(told, "diff tells every instance in the list the last list did not hold there");
+        check(still && skipped > 0, "lists that are the same draw the same picture");
+        check(bounded && boxed > 20 && retyped > 10, "damage holds every pixel that differs from the frame before");
+    }
+
     std::printf("\n%s  %d checks, %d failures\n",
                 failures == 0 ? "PASS" : "FAIL", checks, failures);
     return failures == 0 ? 0 : 1;

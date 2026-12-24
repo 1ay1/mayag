@@ -194,17 +194,22 @@ class PaintCache {
         }
         ++stats.misses;
         const std::size_t first = dl.size();
+        const DrawList::Mark before = dl.mark();
         PaintOptions inner = opts;
         inner.cache = nullptr;   // nested memo roots are part of this recording
         detail::paint_node(n, dl, inner, opacity, xf);
         Entry& e = entries_[k];
         e.frame = frame_;
         e.origin = whole;
-        dl.record_since(first, cur, e.rec, ++last_id_);
-        dl.mark_recorded(first, e.rec);   // next frame's replay of it is these bytes
+        // (a list that drew the last one may still hold it: Span::away)
+        if (e.rec == nullptr || e.rec.use_count() > 1) e.rec = std::make_shared<DrawList::Recording>();
+        dl.record_since(first, cur, *e.rec, ++last_id_);
+        // drawn from the recording from now on, or (in a list that keeps
+        // none away) next frame's replay of it is these bytes
+        if (!dl.put_away(before, e.rec)) dl.mark_recorded(first, *e.rec);
         e.bounds = Rect{};
         bool any = false;
-        for (const Instance& i : e.rec.instances) {
+        for (const Instance& i : e.rec->instances) {
             const Rect ir{Vec2{i.rect.x, i.rect.y}, Vec2{i.rect.z, i.rect.w}};
             e.bounds = any ? e.bounds.unite(ir) : ir;
             any = true;
@@ -212,7 +217,7 @@ class PaintCache {
     }
 
   private:
-    struct Entry { DrawList::Recording rec; Vec2 origin{}; Rect bounds{}; std::uint64_t frame = 0; };
+    struct Entry { std::shared_ptr<DrawList::Recording> rec; Vec2 origin{}; Rect bounds{}; std::uint64_t frame = 0; };
     std::unordered_map<std::uint64_t, Entry> entries_;
     std::uint64_t frame_ = 0, atlas_epoch_ = ~0ull;
     /// The names of what this cache recorded (DrawList::Recording::id): each

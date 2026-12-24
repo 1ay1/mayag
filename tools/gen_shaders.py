@@ -242,7 +242,11 @@ layout(location = 5) in vec4 i_uv;
 layout(location = 6) in vec4 i_params;
 layout(location = 7) in uvec4 i_meta;
 
-layout(push_constant) uniform Push { vec2 viewport; } push;
+// `offset`: where these instances are drawn from where they were recorded,
+// in whole pixels (DrawList::Span::away) -- the very sum DrawList::translate
+// makes on the CPU, made here, so a row of text that moved is the same
+// instances in the GPU's memory with another offset.
+layout(push_constant) uniform Push { vec2 viewport; vec2 offset; } push;
 
 layout(location = 0) out vec2  v_local;
 layout(location = 1) out vec2  v_norm;
@@ -265,7 +269,7 @@ void main() {
 
     vec2 shape_half = i_rect.zw * 0.5;
     vec2 half_size  = shape_half + vec2(pad);
-    vec2 centre     = i_rect.xy + shape_half;
+    vec2 centre     = (i_rect.xy + push.offset) + shape_half;
     vec2 pos        = centre + (corner * 2.0 - 1.0) * half_size;
 
     gl_Position = vec4(pos / push.viewport * 2.0 - 1.0, 0.0, 1.0);
@@ -286,7 +290,8 @@ void main() {
     v_color  = i_color;
     v_color2 = i_color2;
     v_radii  = i_radii;
-    v_axis   = i_axis;
+    // (a line's endpoints are the one other absolute place an instance holds)
+    v_axis   = i_meta.x == KIND_LINE ? i_axis + push.offset.xyxy : i_axis;
     v_params = i_params;
     v_uv     = mix(i_uv.xy, i_uv.zw, shape_norm);
     v_meta   = i_meta;

@@ -77,10 +77,20 @@ class FramePlanner {
     /// passes at all (the device has no UNORM view), which is exactly the
     /// list's own batches in order.
     const FramePlan& plan(const DrawList& dl, std::uint32_t vw, std::uint32_t vh, bool encoded_text) {
-        plan_.clear();
         const auto& insts = dl.instances();
         const auto& batches = dl.batches();
         const std::size_t n = insts.size();
+        // A plan is made of what is placed and nothing else: each group's or
+        // lone instance's box and class, in list order, and the batches. A
+        // frame that places what the last one placed -- a spinner's turn, a
+        // blink, a colour that changed -- is planned as that one was, and
+        // saying so is a walk of the list's groups, not their placing: a
+        // tenth of a frame in which one cell changed.
+        sign(dl, vw, vh, encoded_text);
+        if (signed_ && sig_next_ == sig_) return plan_;
+        sig_.swap(sig_next_);
+        signed_ = true;
+        plan_.clear();
         if (n == 0 || batches.empty()) return plan_;
 
         seg_batch_ = 0;
@@ -90,7 +100,7 @@ class FramePlanner {
         std::uint32_t seg_begin = 0;
         for (std::uint32_t b = 0; b < batches.size(); ++b) {
             const Batch& bt = batches[b];
-            if (bt.count == 0 || static_cast<ShapeKind>(insts[bt.first].kind) != ShapeKind::backdrop) continue;
+            if (bt.count == 0 || !dl.backdrop_at(bt.first)) continue;
             plan_segment(dl, seg_begin, bt.first, vw, vh, encoded_text);
             PassStep cap;
             cap.kind = PassStep::Kind::capture;
@@ -107,6 +117,46 @@ class FramePlanner {
     static constexpr int tile = 32;
 
     struct Box { float x0 = 0, y0 = 0, x1 = 0, y1 = 0; };
+
+    /// Everything plan() reads of a list, into sig_next_: the target, the
+    /// batches, and what is placed as one (plan_segment's own rule: a group
+    /// the list knows of, whole in one batch, or a lone instance) with its
+    /// box and class.
+    void sign(const DrawList& dl, std::uint32_t vw, std::uint32_t vh, bool encoded_text) {
+        const auto& insts = dl.instances();
+        const auto& batches = dl.batches();
+        const auto& groups = dl.groups();
+        const auto n = static_cast<std::uint32_t>(insts.size());
+        auto& s = sig_next_;
+        s.clear();
+        const auto bits = [](float v) { std::uint32_t u; std::memcpy(&u, &v, sizeof u); return u; };
+        s.insert(s.end(), {vw, vh, encoded_text ? 1u : 0u, n, static_cast<std::uint32_t>(batches.size())});
+        for (const Batch& b : batches)
+            s.insert(s.end(), {b.first, b.count, static_cast<std::uint32_t>(b.blend), bits(b.clip.origin.x), bits(b.clip.origin.y), bits(b.clip.size.x), bits(b.clip.size.y)});
+        const bool away = dl.any_away();
+        auto g = groups.begin();
+        std::uint32_t at = 0;
+        for (std::uint32_t i = 0; i < n;) {
+            while (at < batches.size() && batches[at].first + batches[at].count <= i) ++at;
+            if (at == batches.size() || batches[at].first > i) { ++i; continue; }   // in no batch: never drawn (the batches say which)
+            const Batch& bt = batches[at];
+            while (g != groups.end() && g->first < i) ++g;
+            const bool grouped = g != groups.end() && g->first == i && g->count != 0 && g->count <= n - i &&
+                                 i + g->count <= bt.first + bt.count && !(g->text && bt.blend != BlendMode::normal);
+            if (grouped) {
+                const Box r = clipped(Box{g->x0, g->y0, g->x1, g->y1}, bt, vw, vh);
+                s.insert(s.end(), {i, g->count, g->text ? 5u : 4u, bits(r.x0), bits(r.y0), bits(r.x1), bits(r.y1)});
+                i += g->count;
+                continue;
+            }
+            Instance held;
+            const Instance& in = away ? (held = dl.at(i)) : insts[i];
+            const Box r = bounds(in, bt, vw, vh);
+            const std::uint32_t kind = (is_text(in, bt) ? 1u : 0u) | (static_cast<ShapeKind>(in.kind) == ShapeKind::backdrop ? 2u : 0u);
+            s.insert(s.end(), {i, 1u, kind, bits(r.x0), bits(r.y0), bits(r.x1), bits(r.y1)});
+            ++i;
+        }
+    }
 
     /// Pixels an instance can touch, conservatively: the quad the vertex
     /// shader emits (1 px antialiasing skirt, a drop shadow's blur reach),
@@ -138,6 +188,14 @@ class FramePlanner {
         if (begin >= end) return;
         const auto& insts = dl.instances();
         const auto& batches = dl.batches();
+        // (a span that is away has its instances with its recording: DrawList::at)
+        const bool away = dl.any_away();
+        Instance held;
+        const auto inst = [&](std::uint32_t i) -> const Instance& {
+            if (!away) return insts[i];
+            held = dl.at(i);
+            return held;
+        };
 
         // Instances are asked about in list order, and so are their batches:
         // the one an instance is in is the one the search stands at, or none.
@@ -184,7 +242,7 @@ class FramePlanner {
                     i += grp->count;
                     continue;
                 }
-                any_text = is_text(insts[i], batches[b]);
+                any_text = is_text(inst(i), batches[b]);
                 ++i;
             }
         }
@@ -245,8 +303,9 @@ class FramePlanner {
                 const DrawList::Group* grp = group_at(g, i, b);
                 if (grp != nullptr && grp->text && bt.blend != BlendMode::normal) grp = nullptr;   // glyphs that draw as shapes: one by one
                 if (grp != nullptr) count = grp->count;
-                const Box r = grp != nullptr ? clipped(Box{grp->x0, grp->y0, grp->x1, grp->y1}, bt, vw, vh) : bounds(insts[i], bt, vw, vh);
-                const bool text = grp != nullptr ? grp->text : is_text(insts[i], bt);
+                const Instance* one = grp != nullptr ? nullptr : &inst(i);
+                const Box r = grp != nullptr ? clipped(Box{grp->x0, grp->y0, grp->x1, grp->y1}, bt, vw, vh) : bounds(*one, bt, vw, vh);
+                const bool text = grp != nullptr ? grp->text : is_text(*one, bt);
                 // what was placed, in list order: neighbours on one layer of one batch are one piece
                 const auto put = [&](std::uint16_t l) {
                     if (!pieces_.empty()) {
@@ -412,6 +471,8 @@ class FramePlanner {
     };
 
     FramePlan plan_;
+    std::vector<std::uint32_t> sig_, sig_next_;   // what plan_ was made of (sign), and the list asked about now
+    bool signed_ = false;
     std::vector<Piece> pieces_;
     std::uint32_t seg_batch_ = 0;   // the batch the segment being planned starts in
     std::vector<Entry> entries_;

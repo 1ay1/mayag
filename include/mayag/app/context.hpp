@@ -86,6 +86,17 @@ struct Ctx {
     /// memoize at a named call site that adapts to churn (see below).
     template <class F>
     [[nodiscard]] Node memoize(std::uint64_t site, std::uint64_t key, F&& build) const;
+    /// The same, with the context's own part of the key and the pointer's
+    /// state given: memo_fingerprint() and memo_interaction(), which a
+    /// widget that memoises many subtrees in a row (a terminal's rows) asks
+    /// for once -- the theme goes into a key by value, and comparing it
+    /// field by field for every row of every frame was a fortieth of a
+    /// frame in which one cell changed. Good for as long as the context is
+    /// not changed meanwhile.
+    template <class F>
+    [[nodiscard]] Node memoize_with(std::uint64_t fingerprint, std::uint64_t interaction, std::uint64_t site, std::uint64_t key, F&& build) const;
+    [[nodiscard]] std::uint64_t memo_fingerprint() const;
+    [[nodiscard]] std::uint64_t memo_interaction() const;
     template <dsl::fixed_string Name>
     [[nodiscard]] bool hovered() const noexcept { return hovered(dsl::node_id(Name.view())); }
     template <dsl::fixed_string Name>
@@ -153,8 +164,17 @@ using mayag::memo_mix;
     for (float f : {c.size.x, c.size.y, c.dpi_scale}) { std::memcpy(&u, &f, 4); h = memo_mix(h, u); }
     return memo_mix(h, cache.theme_id(c.theme));
 }
+/// What a hit also needs unchanged of the pointer, for a subtree that asked
+/// about hover/press/focus while building.
+[[nodiscard]] inline std::uint64_t ctx_interaction(const Ctx& c) {
+    return c.input != nullptr
+        ? memo_mix(memo_mix(memo_mix(c.input->hovered(), c.input->pressed()), c.input->focused()), c.input->press_inside())
+        : 0;
+}
 }  // namespace detail
 
+inline std::uint64_t Ctx::memo_fingerprint() const { return memos != nullptr ? detail::ctx_fingerprint(*this, *memos) : 0; }
+inline std::uint64_t Ctx::memo_interaction() const { return detail::ctx_interaction(*this); }
 
 /// Reuse a subtree across frames while `key` is unchanged.
 ///
@@ -187,16 +207,18 @@ Node Ctx::memoize(std::uint64_t key, F&& build) const {
 /// it builds (MemoCache::worth_storing) and resumes once its content holds.
 template <class F>
 Node Ctx::memoize(std::uint64_t site, std::uint64_t key, F&& build) const {
+    if (memos == nullptr) return Node(build());   // no live window: nothing to reuse
+    return memoize_with(detail::ctx_fingerprint(*this, *memos), detail::ctx_interaction(*this), site, key, std::forward<F>(build));
+}
+
+template <class F>
+Node Ctx::memoize_with(std::uint64_t fingerprint, std::uint64_t interaction, std::uint64_t site, std::uint64_t key, F&& build) const {
     const Ctx& c = *this;
     MemoCache* cache = c.memos;
     if (cache == nullptr) return Node(build());   // no live window: nothing to reuse
-    const std::uint64_t k = detail::memo_mix(detail::memo_mix(key, detail::ctx_fingerprint(c, *cache)), 1) | 1u;
-    // A subtree that asked about hover/press/focus while building depends on
-    // them, so a hit also needs them unchanged.
-    const std::uint64_t interaction = c.input != nullptr
-        ? detail::memo_mix(detail::memo_mix(detail::memo_mix(c.input->hovered(), c.input->pressed()),
-                                            c.input->focused()), c.input->press_inside())
-        : 0;
+    const std::uint64_t k = detail::memo_mix(detail::memo_mix(key, fingerprint), 1) | 1u;
+    // (`interaction`: a subtree that asked about hover/press/focus while
+    // building depends on them, so a hit also needs them unchanged)
     if (cache != nullptr) {
         if (auto hit = cache->take(k, interaction)) {
             if (site != 0) cache->site_hit(site);

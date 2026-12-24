@@ -319,8 +319,19 @@ template <ControlContext C>
     // Two rows with equal keys in one frame (blank rows, a repeated line)
     // would share one cache entry; the second of them is told apart by its
     // count, which stays put while the rows scroll together.
-    std::unordered_map<std::uint64_t, int> seen;
-    seen.reserve(static_cast<std::size_t>(std::max(g.rows, 0)) * 2);
+    // (a table of the keys so far, probed: a map made a node for every row of every frame)
+    std::size_t seen_mask = 64;
+    while (seen_mask < static_cast<std::size_t>(std::max(g.rows, 0)) * 2) seen_mask *= 2;
+    std::vector<std::pair<std::uint64_t, int>> seen(seen_mask, {0, 0});
+    --seen_mask;
+    const auto seen_times = [&](std::uint64_t key) {
+        for (std::size_t at = static_cast<std::size_t>(key ^ (key >> 29)) & seen_mask;; at = (at + 1) & seen_mask) {
+            auto& [k, n] = seen[at];
+            if (n != 0 && k != key) continue;
+            k = key;
+            return n++;
+        }
+    };
     const auto row_key = [&](int r, const TermRowView& row) {
         MemoKey k;
         k.add(frame_key).add(static_cast<int>(row.mark)).add(row.cells.size());
@@ -334,16 +345,25 @@ template <ControlContext C>
         for (std::size_t i = 0; i < g.matches.size(); ++i)
             if (const auto& sp = g.matches[i]; sp.row == r) k.add(sp.col).add(sp.len).add(static_cast<int>(i) == g.current_match);
         const auto key = static_cast<std::uint64_t>(k);
-        const int dup = seen[key]++;
+        const int dup = seen_times(key);
         return dup == 0 ? key : static_cast<std::uint64_t>(MemoKey{}.add(key).add(dup));
     };
     const float row_w = ox + static_cast<float>(g.cols + 2) * cw + margin;
     std::vector<Node> all_layers = std::move(layers);
+    all_layers.reserve(all_layers.size() + static_cast<std::size_t>(std::max(nrows, 0)) + 16);
+    // What every row's key holds of the context (its size, its scale, its
+    // theme by value) is asked for once, where the context can say it.
+    std::uint64_t memo_fp = 0, memo_ia = 0;
+    if constexpr (requires { c.memo_fingerprint(); c.memo_interaction(); }) { memo_fp = c.memo_fingerprint(); memo_ia = c.memo_interaction(); }
+    const auto row_memo = [&](std::uint64_t key, auto&& build) -> Node {
+        if constexpr (requires { c.memoize_with(memo_fp, memo_ia, std::uint64_t{}, key, build); }) return c.memoize_with(memo_fp, memo_ia, 0, key, build);
+        else return memo(key, build);
+    };
     for (int r = 0; r < nrows; ++r) {
         const auto& row = g.lines[static_cast<std::size_t>(r)];
         constexpr float y = 0.0f;   // the row's own top: the wrapper below places it
         std::vector<Node> placed;
-        placed.push_back(memo(row_key(r, row), [&]() -> Node {
+        placed.push_back(row_memo(row_key(r, row), [&]() -> Node {
         layers.clear();
         const int ncols = std::min(g.cols, static_cast<int>(row.cells.size()));
 

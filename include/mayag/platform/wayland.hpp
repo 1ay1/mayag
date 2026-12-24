@@ -1039,6 +1039,17 @@ class WaylandWindow {
         }
 #endif
 
+        // A list drawn for a GPU that has gone since: its recordings back
+        // in it, for a reader of instances (DrawList::settle).
+        if (dl.any_away()) {
+            if (give != nullptr) give->settle();
+            else {
+                DrawList whole;
+                whole.assign_from(dl);
+                whole.settle();
+                return draw(whole, clear, &whole);
+            }
+        }
         if (!shm_made_) resize_surfaces();   // first CPU present (GPU lost or off)
         wldetail::ShmBuffer* buf = acquire_buffer();
         if (buf == nullptr) {
@@ -1634,6 +1645,9 @@ class WaylandWindow {
         return false;
 #endif
     }
+    /// The window draws what a list left with its recordings from the GPU's
+    /// memory (DrawList::keep_away): true while the GPU presents.
+    [[nodiscard]] bool keeps_away() const noexcept { return gpu_active(); }
     [[nodiscard]] bool gpu_pending() const noexcept {
 #if MAYAG_GPU_VULKAN
         return bringup_.pending();
@@ -3751,6 +3765,7 @@ class WaylandWindow {
         return p_->renderer_name();
     }
     [[nodiscard]] bool gpu_active() const noexcept { return p_->gpu_active(); }
+    [[nodiscard]] bool keeps_away() const noexcept { return p_->keeps_away(); }
     /// The GPU finished coming up after the first CPU frames: redraw now so
     /// the switch happens at once, not at the next input. Or a frame could
     /// not be sent, and it is time to try again.

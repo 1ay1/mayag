@@ -368,6 +368,7 @@ class VulkanDevice {
 
         api_->ResetFences(device_, 1, &in_flight_);
         upload_instances(list, prev, changed);
+        upload_kept(list);
         holds_last_submit_ = true;
         if (list.has_backdrop()) {
             ensure_capture_image(static_cast<int>(swap_extent_.width),
@@ -461,11 +462,13 @@ class VulkanDevice {
             // how the list is made up: what a planner places as one (groups),
             // and what was found where it lay or known by name (spans)
             std::size_t grouped = 0, spanned = 0;
+            std::size_t away = 0, draws = 0;
             for (const DrawList::Group& g : list.groups()) grouped += g.count;
-            for (const DrawList::Span& s : list.spans()) spanned += s.count;
-            ::mayag::diag::say("gpu: fence %.2f  acquire %.2f  record %.2f  submit+present %.2f ms  (%zu inst: %zu in %zu groups, %zu in %zu spans; changed: %s)\n",
+            for (const DrawList::Span& s : list.spans()) { spanned += s.count; if (s.away != 0) away += s.count; }
+            draws = draws_recorded_;
+            ::mayag::diag::say("gpu: fence %.2f  acquire %.2f  record %.2f  submit+present %.2f ms  (%zu inst: %zu in %zu groups, %zu in %zu spans, %zu kept; sent %zu + %zu; %zu draws; changed: %s)\n",
                          fence_ms_, acquire_ms_, ms(t2, t3), ms(t3, tclk::now()), list.instances().size(),
-                         grouped, list.groups().size(), spanned, list.spans().size(),
+                         grouped, list.groups().size(), spanned, list.spans().size(), away, sent_list_, sent_kept_, draws,
                          pi.pNext == nullptr ? "all" : (std::to_string(present_rects_.size()) + " boxes").c_str());
         }
         last_presented_ = image_index;
@@ -524,6 +527,7 @@ class VulkanDevice {
         viewport_ = Vec2{static_cast<float>(w), static_cast<float>(h)};
         dpi_ = 1.0f;
         upload_instances(list);
+        upload_kept(list);
 
         // If the frame has frosted-glass panels, size the capture image before
         // recording begins — it issues its own one_shot, which must not nest
@@ -1295,6 +1299,8 @@ class VulkanDevice {
         if (off_mem_) api_->FreeMemory(device_, off_mem_, nullptr);
         if (readback_buf_.buf) destroy_buffer(readback_buf_);
         if (instance_buf_.buf) destroy_buffer(instance_buf_);
+        if (kept_buf_.buf) destroy_buffer(kept_buf_);
+        kept_.clear(); kept_holes_.clear(); kept_capacity_ = 0;
         if (staging_buf_.buf) destroy_buffer(staging_buf_);
         if (atlas_view_) api_->DestroyImageView(device_, atlas_view_, nullptr);
         if (atlas_image_) api_->DestroyImage(device_, atlas_image_, nullptr);
@@ -2041,10 +2047,10 @@ class VulkanDevice {
         // texture still binds a COMPLETE set (an unwritten one is UB).
         fallback_tex_set_ = allocate_tex_set();
 
-        // push constant: viewport vec2
+        // push constants: viewport vec2, then the offset of what is drawn (vec2)
         vk::VkPushConstantRange push{};
         push.stageFlags = vk::VK_SHADER_STAGE_VERTEX_BIT;
-        push.offset = 0; push.size = sizeof(float) * 2;
+        push.offset = 0; push.size = sizeof(float) * 4;
         const vk::VkDescriptorSetLayout set_layouts[2] = {set_layout_, tex_set_layout_};
         vk::VkPipelineLayoutCreateInfo plci{};
         plci.sType = vk::VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -2606,14 +2612,32 @@ class VulkanDevice {
         }
         auto* dst = static_cast<std::byte*>(instance_buf_.mapped);
         const auto* src = reinterpret_cast<const std::byte*>(insts.data());
+        sent_list_ = 0;
+        // [a, a + n) of the list's own instances: what is away (DrawList::
+        // Span) has none there, and is drawn from kept_buf_
+        const bool away = list.any_away();
+        const auto put = [&](std::size_t a, std::size_t n) {
+            const auto copy = [&](std::size_t from, std::size_t to) {
+                std::memcpy(dst + from * sizeof(Instance), src + from * sizeof(Instance), (to - from) * sizeof(Instance));
+                sent_list_ += to - from;
+            };
+            const std::size_t end = a + n;
+            while (a < end) {
+                const DrawList::Span* s = away ? list.away_next(a) : nullptr;
+                if (s == nullptr || s->first >= end) { copy(a, end); break; }
+                if (s->first > a) copy(a, s->first);
+                a = static_cast<std::size_t>(s->first) + s->count;
+            }
+        };
         if (prev != nullptr && changed != nullptr) {   // compared already: nothing is read twice
             for (const DrawList::Range& r : *changed) {
                 const std::size_t a = std::min<std::size_t>(r.first, insts.size());
                 const std::size_t n = std::min<std::size_t>(r.count, insts.size() - a);
-                std::memcpy(dst + a * sizeof(Instance), src + a * sizeof(Instance), n * sizeof(Instance));
+                put(a, n);
             }
             return;
         }
+        if (away || (prev != nullptr && prev->any_away())) { put(0, insts.size()); return; }
         std::size_t at = 0;
         if (prev != nullptr && !prev->empty()) {
             constexpr std::size_t block = 16 * sizeof(Instance);   // 2 kB
@@ -2625,6 +2649,96 @@ class VulkanDevice {
             }
         }
         std::memcpy(dst + at, src + at, bytes - at);
+        sent_list_ = (bytes - at) / sizeof(Instance);
+    }
+
+    // ── recordings kept in the GPU's memory ─────────────────────────────
+    //
+    // A span that is away (DrawList::Span) draws a recording's instances as
+    // recorded, moved by an offset pushed with the draw. They are written
+    // here once, when a list first draws them, and lie in kept_buf_ for as
+    // long as each next list draws them again: a screen of text that moves
+    // up a line sends the one new line. What a list no longer draws gives
+    // its place to what comes (the frame before is over when a frame's
+    // memory is written: begin() waited for it).
+    struct KeptRec {
+        std::uint32_t first = 0, count = 0;
+        const DrawList::Recording* rec = nullptr;   // told apart by, never read
+        std::uint64_t seen = 0;
+    };
+    struct KeptHole { std::uint32_t first = 0, count = 0; };
+
+    void kept_free(std::uint32_t first, std::uint32_t count) {
+        auto it = std::lower_bound(kept_holes_.begin(), kept_holes_.end(), first,
+                                   [](const KeptHole& h, std::uint32_t f) { return h.first < f; });
+        it = kept_holes_.insert(it, KeptHole{first, count});
+        if (it + 1 != kept_holes_.end() && it->first + it->count == (it + 1)->first) {
+            it->count += (it + 1)->count;
+            it = kept_holes_.erase(it + 1) - 1;
+        }
+        if (it != kept_holes_.begin() && (it - 1)->first + (it - 1)->count == it->first) {
+            (it - 1)->count += it->count;
+            kept_holes_.erase(it);
+        }
+    }
+    [[nodiscard]] bool kept_take(std::uint32_t count, std::uint32_t& first) {
+        for (auto it = kept_holes_.begin(); it != kept_holes_.end(); ++it) {
+            if (it->count < count) continue;
+            first = it->first;
+            it->first += count; it->count -= count;
+            if (it->count == 0) kept_holes_.erase(it);
+            return true;
+        }
+        return false;
+    }
+    /// Every recording `list` left with its spans is in kept_buf_ after this.
+    void upload_kept(const DrawList& list) {
+        sent_kept_ = 0;
+        if (!list.any_away()) return;   // (what is kept stays: the next list may draw it again)
+        ++kept_turn_;
+        std::size_t want = 0;   // (a recording drawn twice counts twice: never too few)
+        for (const DrawList::Span& s : list.spans()) {
+            if (s.away == 0) continue;
+            want += s.count;
+            const DrawList::Recording& rec = list.kept(s);
+            if (const auto it = kept_.find(rec.id); it != kept_.end() && it->second.rec == &rec && it->second.count == s.count)
+                it->second.seen = kept_turn_;
+        }
+        for (auto it = kept_.begin(); it != kept_.end();) {
+            if (it->second.seen == kept_turn_) { ++it; continue; }
+            kept_free(it->second.first, it->second.count);
+            it = kept_.erase(it);
+        }
+        const auto place_all = [&] {
+            auto* dst = static_cast<std::byte*>(kept_buf_.mapped);
+            for (const DrawList::Span& s : list.spans()) {
+                if (s.away == 0) continue;
+                const DrawList::Recording& rec = list.kept(s);
+                const auto [it, fresh] = kept_.try_emplace(rec.id);
+                if (!fresh) continue;   // there already, or placed a moment ago (drawn twice)
+                std::uint32_t first = 0;
+                if (dst == nullptr || !kept_take(s.count, first)) { kept_.erase(it); return false; }
+                it->second = KeptRec{first, s.count, &rec, kept_turn_};
+                std::memcpy(dst + static_cast<std::size_t>(first) * sizeof(Instance), rec.instances.data(),
+                            static_cast<std::size_t>(s.count) * sizeof(Instance));
+                sent_kept_ += s.count;
+            }
+            return true;
+        };
+        if (place_all()) return;
+        // No room, or room in pieces too small: all of it anew, from the
+        // start of a buffer with as much again to spare.
+        kept_.clear();
+        kept_holes_.clear();
+        sent_kept_ = 0;
+        if (want * 2 > kept_capacity_) {
+            api_->DeviceWaitIdle(device_);
+            if (kept_buf_.buf) destroy_buffer(kept_buf_);
+            kept_capacity_ = std::max<std::size_t>(want * 3, 4096);
+            kept_buf_ = make_buffer(kept_capacity_ * sizeof(Instance), vk::VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true);
+        }
+        kept_holes_.push_back(KeptHole{0, static_cast<std::uint32_t>(kept_capacity_)});
+        (void)place_all();
     }
 
     void record_pass(vk::VkCommandBuffer cb, vk::VkFramebuffer fb, vk::VkImage target,
@@ -2653,7 +2767,46 @@ class VulkanDevice {
         const float ca = transparent() ? std::clamp(clear.a, 0.0f, 1.0f) : 1.0f;
         cv.color.float32[0] = lin.c0 * ca; cv.color.float32[1] = lin.c1 * ca;
         cv.color.float32[2] = lin.c2 * ca; cv.color.float32[3] = ca;
-        const float viewport_push[2] = {static_cast<float>(vw), static_cast<float>(vh)};
+        const float viewport_push[4] = {static_cast<float>(vw), static_cast<float>(vh), 0.0f, 0.0f};
+        // what a pass draws from, and where: the list's own instances as
+        // they are, or a kept recording's moved by its span's offset
+        const bool away = list.any_away();
+        bool from_kept = false;
+        Vec2 pushed{};
+        draws_recorded_ = 0;
+        const auto use = [&](bool kept, Vec2 d) {
+            if (kept != from_kept) {
+                const vk::DeviceSize o0 = 0;
+                api_->CmdBindVertexBuffers(cb, 0, 1, kept ? &kept_buf_.buf : &instance_buf_.buf, &o0);
+                from_kept = kept;
+            }
+            if (d.x != pushed.x || d.y != pushed.y) {
+                const float off[2] = {d.x, d.y};
+                api_->CmdPushConstants(cb, layout_, vk::VK_SHADER_STAGE_VERTEX_BIT, sizeof(float) * 2, sizeof(off), off);
+                pushed = d;
+            }
+        };
+        const auto draw = [&](std::uint32_t first, std::uint32_t count) {
+            const std::uint32_t end = first + count;
+            while (first < end) {
+                const DrawList::Span* s = away ? list.away_next(first) : nullptr;
+                const std::uint32_t upto = s == nullptr ? end : std::min(end, s->first);
+                if (upto > first) {
+                    use(false, Vec2{});
+                    api_->CmdDraw(cb, 4, upto - first, 0, first);
+                    ++draws_recorded_;
+                    first = upto;
+                    continue;
+                }
+                const std::uint32_t e = std::min(end, s->first + s->count);
+                if (const auto it = kept_.find(list.kept(*s).id); it != kept_.end()) {
+                    use(true, s->d);
+                    api_->CmdDraw(cb, 4, e - first, 0, it->second.first + (first - s->first));
+                    ++draws_recorded_;
+                }
+                first = e;
+            }
+        };
 
         auto begin = [&](vk::VkRenderPass rp, vk::VkFramebuffer target_fb, vk::VkPipeline pipe) {
             vk::VkRenderPassBeginInfo bi{};
@@ -2669,6 +2822,8 @@ class VulkanDevice {
                                         0, 1, &desc_set_, 0, nullptr);
             api_->CmdPushConstants(cb, layout_, vk::VK_SHADER_STAGE_VERTEX_BIT, 0,
                                    sizeof(viewport_push), viewport_push);
+            from_kept = false;
+            pushed = Vec2{};
             if (!insts.empty()) {
                 const vk::DeviceSize o0 = 0;
                 api_->CmdBindVertexBuffers(cb, 0, 1, &instance_buf_.buf, &o0);
@@ -2723,7 +2878,7 @@ class VulkanDevice {
                 }
                 vk::VkRect2D scissor = clamp_scissor(batches[run.batch].clip, vw, vh);
                 api_->CmdSetScissor(cb, 0, 1, &scissor);
-                api_->CmdDraw(cb, 4, run.count, 0, run.first);
+                draw(run.first, run.count);
             }
             api_->CmdEndRenderPass(cb);
         }
@@ -3111,6 +3266,11 @@ class VulkanDevice {
 
     // instance + staging
     Buffer instance_buf_{}; std::size_t instance_capacity_ = 0;
+    std::unordered_map<std::uint64_t, KeptRec> kept_;   // the recordings in kept_buf_, by DrawList::Recording::id
+    std::vector<KeptHole> kept_holes_;                   // its free places, in order, none touching the next
+    Buffer kept_buf_{}; std::size_t kept_capacity_ = 0;  // in instances
+    std::uint64_t kept_turn_ = 0;
+    std::size_t sent_list_ = 0, sent_kept_ = 0, draws_recorded_ = 0;   // the last frame's, for MAYAG_GPU_TRACE
     bool   holds_last_submit_ = false;   // instance_buf_ is the last submit()'s list, whole
     Buffer staging_buf_{}; void* staging_ptr_ = nullptr; std::size_t staging_size_ = 0;
 

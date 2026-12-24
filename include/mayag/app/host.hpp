@@ -2549,6 +2549,9 @@ class window_host {
         }
 
         draws_.clear();
+        // Where the window draws a recording from the GPU's memory, a memo
+        // subtree painted before stays out of the list (DrawList::Span).
+        if constexpr (requires { window_.keeps_away(); }) draws_.keep_away(window_.keeps_away() && away_on_);
         {
             ScopedTimer t{frame.paint_ms};
             render::PaintOptions po{};
@@ -2721,6 +2724,7 @@ class window_host {
     std::optional<detail::StackBindings> bindings_;
     Node                tree_{};
     DrawList            draws_{};
+    bool away_on_ = [] { const char* e = std::getenv("MAYAG_KEEP_AWAY"); return !(e && *e == '0'); }();
     Interaction         input_{};
     OverlayList         overlays_;
     TrackedSet          tracked_;

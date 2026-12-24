@@ -80,16 +80,22 @@ struct DamageBox {
     const auto& b = dl.instances();
     const auto& ab = prev.batches();
     const auto& bb = dl.batches();
-    const auto same = [&](std::size_t i, std::size_t j) { return std::memcmp(&a[i], &b[j], sizeof(Instance)) == 0; };
+    // A span that is away (DrawList::Span) has no instances in its list:
+    // what it can touch is its box, and nothing is the same as one of its.
+    const bool any_away = prev.any_away() || dl.any_away();
+    const auto add_span = [&](const DrawList::Span& s) { add_rect(Rect{s.x0, s.y0, s.x1 - s.x0, s.y1 - s.y0}.intersect(screen)); };
+    const auto same = [&](std::size_t i, std::size_t j) {
+        if (any_away && (prev.away_at(i) != nullptr || dl.away_at(j) != nullptr)) return false;
+        return std::memcmp(&a[i], &b[j], sizeof(Instance)) == 0;
+    };
     // Frosted glass shows the pixels under and around it, blurred: one that
     // reads a box that changed has changed too, all of it -- and the glass
     // over that one in turn (they come in list order, each after what it reads).
     const auto through_glass = [&] {
         if (out.empty()) return;
         for (const Batch& batch : bb) {
-            if (batch.count == 0 || batch.first >= b.size()) continue;
+            if (batch.count == 0 || batch.first >= b.size() || !dl.backdrop_at(batch.first)) continue;   // a backdrop never shares a batch
             const Instance& in = b[batch.first];
-            if (static_cast<ShapeKind>(in.kind) != ShapeKind::backdrop) continue;   // a backdrop never shares a batch
             const Rect reads = Rect{in.rect.x, in.rect.y, in.rect.z, in.rect.w}.expand(kernel::backdrop_reach(in.params.x));
             bool hit = false;
             for (const DamageBox& o : out)
@@ -97,6 +103,52 @@ struct DamageBox {
                               static_cast<float>(o.y0) < reads.bottom() && static_cast<float>(o.y1) > reads.top());
             if (hit) add(in, scissor_of(batch));
         }
+    };
+
+    // the batch an instance is drawn in (null: none), from where the last one asked for was
+    struct Finder {
+        const std::vector<Batch>* batches;
+        std::size_t at = 0;
+        [[nodiscard]] const Batch* operator()(std::size_t i) noexcept {
+            const auto& v = *batches;
+            if (at >= v.size() || v[at].first > i || static_cast<std::size_t>(v[at].first) + v[at].count <= i) {
+                const auto it = std::upper_bound(v.begin(), v.end(), i, [](std::size_t k, const Batch& x) { return k < x.first; });
+                if (it == v.begin()) return nullptr;
+                at = static_cast<std::size_t>(it - v.begin()) - 1;
+                // (an empty batch may sit at the same place: the one that holds it is the last before it)
+                while (at > 0 && v[at].count == 0) --at;
+            }
+            return static_cast<std::size_t>(v[at].first) <= i && i < static_cast<std::size_t>(v[at].first) + v[at].count ? &v[at] : nullptr;
+        }
+    };
+    Finder in_a{&ab}, in_b{&bb};
+    std::size_t read = 0;   // instances read for their boxes
+    // a stretch of one list: what is away by its span's box, its groups by theirs, the rest instance by instance
+    const auto add_stretch = [&](const DrawList& l, Finder& in, std::size_t from, std::size_t to) {
+        const auto& groups = l.groups();
+        auto g = std::lower_bound(groups.begin(), groups.end(), from,
+                                  [](const DrawList::Group& x, std::size_t at) { return static_cast<std::size_t>(x.first) + x.count <= at; });
+        for (std::size_t k = from; k < to;) {
+            if (const DrawList::Span* s = l.away_at(k)) {
+                add_span(*s);
+                k = std::min(to, static_cast<std::size_t>(s->first) + s->count);
+                continue;
+            }
+            const Batch* batch = in(k);
+            if (batch == nullptr) { ++k; continue; }
+            const Rect scissor = scissor_of(*batch);
+            while (g != groups.end() && static_cast<std::size_t>(g->first) + g->count <= k) ++g;
+            if (g != groups.end() && g->first <= k) {   // in a line of text or a strip of bars: their box holds it
+                if (!scissor.empty()) add_rect(Rect{g->x0, g->y0, g->x1 - g->x0, g->y1 - g->y0}.intersect(scissor));
+                k = std::min<std::size_t>(static_cast<std::size_t>(g->first) + g->count,
+                                          static_cast<std::size_t>(batch->first) + batch->count);
+                continue;
+            }
+            if (++read > worth) return false;
+            add(l.instances()[k], scissor);
+            ++k;
+        }
+        return true;
     };
 
     if (a.size() == b.size() && dl.same_batches(prev)) {
@@ -110,9 +162,57 @@ struct DamageBox {
         const auto& ga = prev.groups();
         const auto& gb = dl.groups();
         auto ia = ga.begin(), ib = gb.begin();
-        std::size_t at = 0, read = 0;
+        std::size_t at = 0;
         for (const DrawList::Range& r : changed)
             for (std::size_t k = r.first; k < static_cast<std::size_t>(r.first) + r.count && k < b.size();) {
+                if (any_away) {
+                    // away in either, and vouched for by nothing (diff): all
+                    // it can touch, and what the other list has in its place
+                    const DrawList::Span* sa = prev.away_next(k);
+                    const DrawList::Span* sb = dl.away_next(k);
+                    const bool wa = sa != nullptr && sa->first <= k, wb = sb != nullptr && sb->first <= k;
+                    if (wa && wb && k == sa->first && sa->first == sb->first && sa->count == sb->count && sa->d.x == sb->d.x && sa->d.y == sb->d.y &&
+                        static_cast<std::size_t>(r.first) + r.count >= static_cast<std::size_t>(sa->first) + sa->count) {
+                        // another recording where one was, as long and at the
+                        // same offset (a row a key was typed over): theirs
+                        // against each other, as the list's own are
+                        const auto& ra = prev.kept(*sa).instances;
+                        const auto& rb = dl.kept(*sb).instances;
+                        // (few differ: a cell of a row. Many: a strip drawn anew --
+                        // its box says it, and a thousand boxes merged into it don't)
+                        std::size_t differing = 0;
+                        for (std::size_t n = 0; n < sa->count && differing <= 32; ++n)
+                            if (std::memcmp(&ra[n], &rb[n], sizeof(Instance)) != 0) ++differing;
+                        if (differing > 32) {
+                            add_span(*sa);
+                            add_span(*sb);
+                            k += sa->count;
+                            continue;
+                        }
+                        for (std::size_t n = 0; n < sa->count; ++n) {
+                            if (std::memcmp(&ra[n], &rb[n], sizeof(Instance)) == 0) continue;
+                            const Batch* batch = in_b(k + n);
+                            if (batch == nullptr) continue;
+                            if (++read > worth) return false;
+                            const Rect scissor = scissor_of(*batch);
+                            Instance x = ra[n], y = rb[n];
+                            DrawList::translate(x, sa->d);
+                            DrawList::translate(y, sb->d);
+                            add(x, scissor);
+                            add(y, scissor);
+                        }
+                        k += sa->count;
+                        continue;
+                    }
+                    if (wa || wb) {
+                        std::size_t e = std::min<std::size_t>(static_cast<std::size_t>(r.first) + r.count, b.size());
+                        for (const DrawList::Span* s : {sa, sb})
+                            if (s != nullptr) e = std::min(e, s->first <= k ? static_cast<std::size_t>(s->first) + s->count : static_cast<std::size_t>(s->first));
+                        if (!add_stretch(prev, in_a, k, e) || !add_stretch(dl, in_b, k, e)) return false;
+                        k = e;
+                        continue;
+                    }
+                }
                 while (at < bb.size() && bb[at].first + bb[at].count <= k) ++at;
                 if (at == bb.size() || bb[at].first > k) { ++k; continue; }   // in no batch: never drawn
                 const Rect scissor = scissor_of(bb[at]);
@@ -150,25 +250,8 @@ struct DamageBox {
         return x.texture == y.texture && x.blend == y.blend && x.clip.origin.x == y.clip.origin.x && x.clip.origin.y == y.clip.origin.y &&
                x.clip.size.x == y.clip.size.x && x.clip.size.y == y.clip.size.y;
     };
-    // the batch an instance is drawn in (null: none), from where the last one asked for was
-    struct Finder {
-        const std::vector<Batch>* batches;
-        std::size_t at = 0;
-        [[nodiscard]] const Batch* operator()(std::size_t i) noexcept {
-            const auto& v = *batches;
-            if (at >= v.size() || v[at].first > i || static_cast<std::size_t>(v[at].first) + v[at].count <= i) {
-                const auto it = std::upper_bound(v.begin(), v.end(), i, [](std::size_t k, const Batch& x) { return k < x.first; });
-                if (it == v.begin()) return nullptr;
-                at = static_cast<std::size_t>(it - v.begin()) - 1;
-                // (an empty batch may sit at the same place: the one that holds it is the last before it)
-                while (at > 0 && v[at].count == 0) --at;
-            }
-            return static_cast<std::size_t>(v[at].first) <= i && i < static_cast<std::size_t>(v[at].first) + v[at].count ? &v[at] : nullptr;
-        }
-    };
-    Finder in_a{&ab}, in_b{&bb};
     const std::size_t na = a.size(), nb = b.size(), both = std::min(na, nb);
-    std::size_t compared = 0, read = 0;
+    std::size_t compared = 0;
     constexpr std::size_t patience = 32768;   // instances compared to find what did not change
     const auto alike = [&](std::size_t i, std::size_t j) {
         const Batch* x = in_a(i);
@@ -189,28 +272,6 @@ struct DamageBox {
         }
         head = std::min(head, agree);
     }
-    // a stretch of one list: its groups by their boxes, the rest instance by instance
-    const auto add_stretch = [&](const DrawList& l, Finder& in, std::size_t from, std::size_t to) {
-        const auto& groups = l.groups();
-        auto g = std::lower_bound(groups.begin(), groups.end(), from,
-                                  [](const DrawList::Group& x, std::size_t at) { return static_cast<std::size_t>(x.first) + x.count <= at; });
-        for (std::size_t k = from; k < to;) {
-            const Batch* batch = in(k);
-            if (batch == nullptr) { ++k; continue; }
-            const Rect scissor = scissor_of(*batch);
-            while (g != groups.end() && static_cast<std::size_t>(g->first) + g->count <= k) ++g;
-            if (g != groups.end() && g->first <= k) {   // in a line of text or a strip of bars: their box holds it
-                if (!scissor.empty()) add_rect(Rect{g->x0, g->y0, g->x1 - g->x0, g->y1 - g->y0}.intersect(scissor));
-                k = std::min<std::size_t>(static_cast<std::size_t>(g->first) + g->count,
-                                          static_cast<std::size_t>(batch->first) + batch->count);
-                continue;
-            }
-            if (++read > worth) return false;
-            add(l.instances()[k], scissor);
-            ++k;
-        }
-        return true;
-    };
     const auto gap = [&](std::size_t a0, std::size_t a1, std::size_t b0, std::size_t b1) {
         while (a0 < a1 && b0 < b1 && compared < patience && alike(a0, b0)) { ++a0; ++b0; ++compared; }
         while (a0 < a1 && b0 < b1 && compared < patience && alike(a1 - 1, b1 - 1)) { --a1; --b1; ++compared; }
