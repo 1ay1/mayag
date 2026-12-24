@@ -313,10 +313,13 @@ class Interaction {
     /// Move keyboard focus to the next (or previous) named node, in tree
     /// order. This is Tab handling, and having it here means every mayag app
     /// gets keyboard navigation without writing any.
-    void focus_next(const Node& root, bool backward = false) {
+    ///
+    /// `controls_only`: stop only at what can be pressed or typed into (an
+    /// on_click handler, a text field), not at every node that has a name.
+    void focus_next(const Node& root, bool backward = false, bool controls_only = false) {
         focus_by_key_ = true;
         std::vector<std::uint64_t> order;
-        collect_focusable(root, order);
+        collect_focusable(root, order, controls_only);
         if (order.empty()) { focused_ = 0; return; }
 
         const std::uint64_t from = focused_ != 0 ? focused_ : tab_anchor_;
@@ -455,9 +458,17 @@ class Interaction {
         if (n.style().id != 0 && !(controls_only && n.style().hit_only)) found = n.style().id;
     }
 
-    static void collect_focusable(const Node& n, std::vector<std::uint64_t>& out) {
-        if (n.style().id != 0 && !n.style().hit_only) out.push_back(n.style().id);
-        for (const auto& kid : n.children()) collect_focusable(kid, out);
+    static void collect_focusable(const Node& n, std::vector<std::uint64_t>& out, bool controls_only) {
+        if (n.style().skip_tab) return;
+        if (n.style().id != 0 && !n.style().hit_only && (!controls_only || is_control(n))) out.push_back(n.style().id);
+        for (const auto& kid : n.children()) collect_focusable(kid, out, controls_only);
+    }
+    /// Says itself what a press does, or takes text.
+    [[nodiscard]] static bool is_control(const Node& n) {
+        if (n.style().a11y_role == a11y::Role::text_field) return true;
+        if (n.cascade() == nullptr) return false;
+        for (const auto& h : n.cascade()->handlers) if (h.on == On::click) return true;
+        return false;
     }
 
     std::uint64_t hovered_ = 0;

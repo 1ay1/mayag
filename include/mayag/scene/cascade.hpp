@@ -550,7 +550,9 @@ struct CascadeResult {
 
 /// Resolve `root` in place. Idempotent: a tree already cascaded is left alone.
 inline CascadeResult cascade(Node& root, const CascadeInput& in) {
-    if (root.cascaded()) return {};
+    // (a memo root reused as the whole tree was cascaded last frame, but the
+    // cache must hear that it is live, or it is lost after one hit)
+    if (root.cascaded() && !root.memo_reused()) return {};
     prepare_for_input(root);
     const Theme& theme = in.theme != nullptr ? *in.theme : themes::midnight;
     cascade_detail::Walk w{in, theme, {}, theme.mode == Mode::dark};

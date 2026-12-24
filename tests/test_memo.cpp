@@ -138,6 +138,21 @@ int main() {
         other.tab_numbers = !other.tab_numbers;
         check(cache.theme_id(other) != cache.theme_id(*ta), "a changed theme field: a different memo key");
     }
+    {   // a memo that is the whole tree is kept, not lost after its first hit
+        MemoCache cache;
+        Ctx c{};
+        c.memos = &cache;
+        CascadeInput in{};
+        in.memos = &cache;
+        Node tree;
+        for (std::uint64_t f = 1; f <= 5; ++f) {
+            cache.begin_frame(f);
+            tree = c.memoize(5, [] { return (box() | size(60, 24) | bg(colors::blue)).build(); });
+            (void)cascade(tree, in);
+            cache.end_frame();
+        }
+        check(cache.stats.hits == 4, "a memo at the root is reused every frame after the first");
+    }
     std::printf("mayag memo()\n============\n");
     g_memo = false;
     const auto plain = run_script();

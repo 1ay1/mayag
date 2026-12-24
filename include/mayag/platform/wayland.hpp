@@ -586,6 +586,7 @@ class WaylandWindow {
 
         cfg_    = cfg;
         logical_ = cfg.size;
+        if (!cfg.child) on_cpu().raise();   // until a device is up
 
         // ── registry ────────────────────────────────────────────────────
         registry_ = wl::request_new(display_, wl::display_get_registry,
@@ -611,46 +612,10 @@ class WaylandWindow {
         if (surface_ == nullptr) return false;
         wl::add_listener(surface_, &surface_listener, this);
 
-        xdg_surface_ = wl::request_new(wm_base_, wl::wm_base_get_xdg_surface,
-                                         &wl::xdg().surface,
-                                         wl::version_of(wm_base_),
-                                         surface_);
-        if (xdg_surface_ == nullptr) return false;
-        wl::add_listener(xdg_surface_, &xdg_surface_listener, this);
-
-        toplevel_ = wl::request_new(xdg_surface_, wl::xdg_surface_get_toplevel,
-                                      &wl::xdg().toplevel,
-                                      wl::version_of(xdg_surface_));
-        if (toplevel_ == nullptr) return false;
-        wl::add_listener(toplevel_, &toplevel_listener, this);
-
-        wl::request(toplevel_, wl::toplevel_set_title, cfg.title.c_str());
-        wl::request(toplevel_, wl::toplevel_set_app_id, "mayag");
-        if (!cfg.resizable) {
-            const auto iw = static_cast<std::int32_t>(cfg.size.x);
-            const auto ih = static_cast<std::int32_t>(cfg.size.y);
-            wl::request(toplevel_, wl::toplevel_set_min_size, iw, ih);
-            wl::request(toplevel_, wl::toplevel_set_max_size, iw, ih);
-        } else if (cfg.min_size.x > 0 || cfg.min_size.y > 0) {
-            wl::request(toplevel_, wl::toplevel_set_min_size, static_cast<std::int32_t>(cfg.min_size.x),
-                        static_cast<std::int32_t>(cfg.min_size.y));
-        }
-
-        // Server-side decorations: ask, and take what we are given. A
-        // compositor that refuses (or lacks the protocol) leaves the window
-        // undecorated, which is correct for a tiling WM and is what the user
-        // of such a WM expects anyway.
-        if (deco_manager_ != nullptr && cfg.decorated) {
-            decoration_ = wl::request_new(deco_manager_,
-                                            wl::deco_manager_get_toplevel,
-                                            &wl::xdg().deco,
-                                            wl::version_of(deco_manager_),
-                                            toplevel_);
-            if (decoration_ != nullptr) {
-                wl::request(decoration_, wl::deco_set_mode,
-                            wl::deco_mode_server_side);
-            }
-        }
+        app_id_ = cfg.app_id;
+        if (cfg.popover) {
+            if (!open_popover(cfg)) return false;
+        } else if (!open_toplevel(cfg)) return false;
 
         // Fractional scale: the compositor reports the exact scale it wants,
         // in 120ths. Combined with the viewport below this renders at native
@@ -723,6 +688,158 @@ class WaylandWindow {
         if (!gpu_on()) resize_surfaces();
         return true;
     }
+
+    /// The xdg role: an ordinary window.
+    [[nodiscard]] bool open_toplevel(const WindowConfig& cfg) {
+        xdg_surface_ = wl::request_new(wm_base_, wl::wm_base_get_xdg_surface,
+                                         &wl::xdg().surface,
+                                         wl::version_of(wm_base_),
+                                         surface_);
+        if (xdg_surface_ == nullptr) return false;
+        wl::add_listener(xdg_surface_, &xdg_surface_listener, this);
+
+        toplevel_ = wl::request_new(xdg_surface_, wl::xdg_surface_get_toplevel,
+                                      &wl::xdg().toplevel,
+                                      wl::version_of(xdg_surface_));
+        if (toplevel_ == nullptr) return false;
+        wl::add_listener(toplevel_, &toplevel_listener, this);
+
+        wl::request(toplevel_, wl::toplevel_set_title, cfg.title.c_str());
+        wl::request(toplevel_, wl::toplevel_set_app_id, app_id_.c_str());
+        if (!cfg.resizable) {
+            const auto iw = static_cast<std::int32_t>(cfg.size.x);
+            const auto ih = static_cast<std::int32_t>(cfg.size.y);
+            wl::request(toplevel_, wl::toplevel_set_min_size, iw, ih);
+            wl::request(toplevel_, wl::toplevel_set_max_size, iw, ih);
+        } else if (cfg.min_size.x > 0 || cfg.min_size.y > 0) {
+            wl::request(toplevel_, wl::toplevel_set_min_size, static_cast<std::int32_t>(cfg.min_size.x),
+                        static_cast<std::int32_t>(cfg.min_size.y));
+        }
+
+        // Server-side decorations: ask, and take what we are given. A
+        // compositor that refuses (or lacks the protocol) leaves the window
+        // undecorated, which is correct for a tiling WM and is what the user
+        // of such a WM expects anyway.
+        // MAYAG_DECORATION=client pretends it lacks the protocol.
+        const char* deco_env = std::getenv("MAYAG_DECORATION");
+        const bool no_deco = deco_manager_ == nullptr || (deco_env != nullptr && std::string_view(deco_env) == "client");
+        resizable_ = cfg.resizable;
+        main_ = !cfg.child;
+        if (cfg.decorated && no_deco) set_bare(true);
+        if (!no_deco && cfg.decorated) {
+            decoration_ = wl::request_new(deco_manager_,
+                                            wl::deco_manager_get_toplevel,
+                                            &wl::xdg().deco,
+                                            wl::version_of(deco_manager_),
+                                            toplevel_);
+            if (decoration_ != nullptr) {
+                wl::add_listener(decoration_, &decoration_listener, this);
+                wl::request(decoration_, wl::deco_set_mode,
+                            wl::deco_mode_server_side);
+            }
+        }
+        return true;
+    }
+
+    // ── popovers (WindowConfig::popover) ──────────────────────────────
+
+    /// `surface` as a layer over everything, not yet committed.
+    [[nodiscard]] wl::proxy* over_all(wl::proxy* surface, std::uint32_t anchor, std::int32_t zone) {
+        wl::proxy* role = wl::request_new(layer_shell_, wl::layer_shell_get_surface, &wl::xdg().layer_surface, wl::version_of(layer_shell_),
+                                          surface, static_cast<wl::proxy*>(nullptr), static_cast<std::uint32_t>(wl::layer_overlay), app_id_.c_str());
+        if (role == nullptr) return nullptr;
+        wl::add_listener(role, &layer_listener, this);
+        wl::request(role, wl::layer_surface_set_anchor, anchor);
+        wl::request(role, wl::layer_surface_set_exclusive_zone, zone);
+        return role;
+    }
+
+    /// Wayland doesn't say where the pointer is or where the bars are, so ask
+    /// with two more surfaces. One spans what the bars leave free, and goes
+    /// again once that is known. The other, a single clear pixel stretched
+    /// over the whole output, stays: the pointer enters it where it stands, it
+    /// takes the presses that miss the panel, and it has the keyboard.
+    [[nodiscard]] bool open_popover(const WindowConfig& cfg) {
+        const wl::Lib& L = wl::lib();
+        if (layer_shell_ == nullptr || viewporter_ == nullptr) return false;
+        constexpr std::uint32_t kAll = wl::layer_anchor_top | wl::layer_anchor_bottom | wl::layer_anchor_left | wl::layer_anchor_right;
+        const auto new_surface = [&] { return wl::request_new(compositor_, wl::compositor_create_surface, L.i_surface, wl::version_of(compositor_)); };
+
+        wl::proxy* gauge = new_surface();
+        backdrop_ = new_surface();
+        if (gauge == nullptr || backdrop_ == nullptr) return false;
+        gauge_role_ = over_all(gauge, kAll, 0);
+        backdrop_role_ = over_all(backdrop_, kAll, -1);
+        if (gauge_role_ == nullptr || backdrop_role_ == nullptr) return false;
+        wl::request(backdrop_role_, wl::layer_surface_set_keyboard, static_cast<std::uint32_t>(wl::layer_keyboard_exclusive));
+        wl::request(gauge, wl::surface_commit);
+        wl::request(backdrop_, wl::surface_commit);
+        L.display_roundtrip(display_);
+        if (backdrop_size_.x < 1.0f || backdrop_size_.y < 1.0f) return false;
+        if (gauge_size_.x < 1.0f || gauge_size_.y < 1.0f) gauge_size_ = backdrop_size_;
+
+        const int fd = wldetail::make_shm_fd(4);   // zeroes: a clear pixel
+        if (fd < 0) return false;
+        wl::proxy* pool = wl::request_new(shm_, wl::shm_create_pool, L.i_shm_pool, wl::version_of(shm_), fd, std::int32_t{4});
+        ::close(fd);
+        if (pool == nullptr) return false;
+        backdrop_pixel_ = wl::request_new(pool, wl::shm_pool_create_buffer, L.i_buffer, wl::version_of(pool), std::int32_t{0}, std::int32_t{1},
+                                          std::int32_t{1}, std::int32_t{4}, static_cast<std::uint32_t>(wl::shm_format_argb8888));
+        wl::request_destroy(pool, wl::shm_pool_destroy);
+        backdrop_view_ = wl::request_new(viewporter_, wl::viewporter_get_viewport, &wl::xdg().viewport, wl::version_of(viewporter_), backdrop_);
+        if (backdrop_pixel_ == nullptr || backdrop_view_ == nullptr) return false;
+        wl::request(backdrop_view_, wl::viewport_set_destination, static_cast<std::int32_t>(backdrop_size_.x), static_cast<std::int32_t>(backdrop_size_.y));
+        wl::request(backdrop_, wl::surface_attach, backdrop_pixel_, std::int32_t{0}, std::int32_t{0});
+        wl::request(backdrop_, wl::surface_damage, std::int32_t{0}, std::int32_t{0}, static_cast<std::int32_t>(backdrop_size_.x), static_cast<std::int32_t>(backdrop_size_.y));
+        wl::request(backdrop_, wl::surface_commit);
+
+        // The pointer enters with the next frame or two, if there is one. sway
+        // looks for what is under it a moment too early, and again when another
+        // surface appears: so let the first one appear, out of the pointer's way.
+        const double give_up = wldetail::monotonic_now() + 0.15;
+        for (bool nudged = false;;) {
+            L.display_roundtrip(display_);
+            if (outside_ || wldetail::monotonic_now() > give_up) break;
+            if (!std::exchange(nudged, true)) {
+                wl::proxy* nowhere = wl::request_new(compositor_, wl::compositor_create_region, L.i_region, wl::version_of(compositor_));
+                wl::request(gauge, wl::surface_set_input_region, nowhere);
+                wl::request_destroy(nowhere, wl::region_destroy);
+                wl::request(gauge, wl::surface_attach, backdrop_pixel_, std::int32_t{0}, std::int32_t{0});
+                wl::request(gauge, wl::surface_commit);
+                continue;
+            }
+            pollfd p{L.display_get_fd(display_), POLLIN, 0};
+            (void)::poll(&p, 1, 8);
+        }
+        wl::request_destroy(std::exchange(gauge_role_, nullptr), wl::layer_surface_destroy);
+        wl::request_destroy(gauge, wl::surface_destroy);
+
+        const Rect at = place_popover(backdrop_size_, gauge_size_, outside_ ? std::optional{pointer_pos_} : std::nullopt, cfg.size);
+        logical_ = Vec2{std::floor(at.size.x), std::floor(at.size.y)};
+        popover_since_ = wldetail::monotonic_now();
+        popover_role_ = over_all(surface_, wl::layer_anchor_top | wl::layer_anchor_left, -1);
+        if (popover_role_ == nullptr) return false;
+        wl::request(popover_role_, wl::layer_surface_set_size, static_cast<std::uint32_t>(logical_.x), static_cast<std::uint32_t>(logical_.y));
+        wl::request(popover_role_, wl::layer_surface_set_margin, static_cast<std::int32_t>(at.origin.y), std::int32_t{0}, std::int32_t{0}, static_cast<std::int32_t>(at.origin.x));
+        return true;
+    }
+
+    static void on_layer_configure(void* data, wl::proxy* role, std::uint32_t serial, std::uint32_t width, std::uint32_t height) {
+        Impl* w = self(data);
+        wl::request(role, wl::layer_surface_ack_configure, serial);
+        const Vec2 s{static_cast<float>(width), static_cast<float>(height)};
+        if (role == w->gauge_role_) w->gauge_size_ = s;
+        else if (role == w->backdrop_role_) w->backdrop_size_ = s;
+        else if (width > 0 && height > 0 && (s.x != w->logical_.x || s.y != w->logical_.y)) {
+            w->logical_ = s;
+            w->resize_needed_ = true;
+        }
+    }
+    static void on_layer_closed(void* data, wl::proxy*) { self(data)->pending_.push_back(CloseRequest{}); }   // its output went
+    static inline const struct {
+        void (*configure)(void*, wl::proxy*, std::uint32_t, std::uint32_t, std::uint32_t);
+        void (*closed)(void*, wl::proxy*);
+    } layer_listener{&on_layer_configure, &on_layer_closed};
 
 
     void close() {
@@ -1065,6 +1182,25 @@ class WaylandWindow {
         else wl::request(toplevel_, wl::toplevel_set_maximized);
         maximized_ = !maximized_;
     }
+    /// To the front, on the word of whoever's token this is. Without one the
+    /// window asks for its own, which a compositor may answer by only marking
+    /// it as wanting attention: that is its choice to make.
+    void activate(const std::string& token) {
+        if (activation_ == nullptr || surface_ == nullptr) return;
+        if (!token.empty()) {
+            wl::request(activation_, wl::activation_activate, token.c_str(), surface_);
+        } else if (activation_token_ == nullptr) {
+            activation_token_ = wl::request_new(activation_, wl::activation_get_token, &wl::xdg().activation_token,
+                                                wl::version_of(activation_));
+            if (activation_token_ == nullptr) return;
+            wl::add_listener(activation_token_, &activation_token_listener, this);
+            if (seat_ != nullptr && last_serial_ != 0) wl::request(activation_token_, wl::activation_token_set_serial, last_serial_, seat_);
+            wl::request(activation_token_, wl::activation_token_set_app_id, app_id_.c_str());
+            wl::request(activation_token_, wl::activation_token_set_surface, surface_);
+            wl::request(activation_token_, wl::activation_token_commit);
+        }
+        if (display_ != nullptr) wl::lib().display_flush(display_);
+    }
 
     /// Clipboard.
     ///
@@ -1350,6 +1486,7 @@ class WaylandWindow {
         }
         gpu_ = std::move(d);
         gpu_active_ = true;
+        on_cpu().lower();
         apply_surface_geometry();   // the size may have changed since the CPU frames
         images::replay(images_, *gpu_);   // every image uploaded while on shm
         // The shm buffers are done with; give them back.
@@ -1367,6 +1504,7 @@ class WaylandWindow {
         gpu_->destroy();
         gpu_ = std::make_unique<backend::VulkanDevice>();
         gpu_active_ = false;
+        on_cpu().raise();
         last_had_frame_ = false;
         const auto now = std::chrono::steady_clock::now();
         const bool again = lost_at_ != std::chrono::steady_clock::time_point{} && now - lost_at_ < kLostForGood;
@@ -1711,6 +1849,13 @@ class WaylandWindow {
 
     void apply_cursor() {
         if (pointer_ == nullptr || pointer_serial_ == 0) return;
+        if (edge_ != 0 && cursor_device_ != nullptr) {
+            using C = CursorShape;
+            static constexpr C kEdges[] = {C::arrow, C::resize_n, C::resize_s, C::arrow, C::resize_w, C::resize_nw, C::resize_sw, C::arrow,
+                                           C::resize_e, C::resize_ne, C::resize_se};
+            wl::request(cursor_device_, wl::cursor_dev_set_shape, pointer_serial_, wldetail::cursor_to_shape(kEdges[edge_]));
+            return;
+        }
         switch (cursor_mode_) {
             case CursorMode::image:
                 if (cursor_surface_ != nullptr) {
@@ -1870,6 +2015,10 @@ class WaylandWindow {
             w->cursor_manager_ = bind(&wl::xdg().cursor_mgr, 1);
         } else if (id == "wp_tearing_control_manager_v1") {
             w->tearing_mgr_ = bind(&wl::xdg().tearing_mgr, 1);
+        } else if (id == "xdg_activation_v1") {
+            w->activation_ = bind(&wl::xdg().activation, 1);
+        } else if (id == "zwlr_layer_shell_v1") {
+            if (w->cfg_.popover) w->layer_shell_ = bind(&wl::xdg().layer_shell, 4);
         } else if (id == "zwp_text_input_manager_v3") {
             w->text_input_mgr_ = bind(&wl::xdg().text_input_mgr, 1);
             w->make_text_input();
@@ -1912,7 +2061,16 @@ class WaylandWindow {
     static void on_toplevel_configure(void* data, wl::proxy*, std::int32_t width,
                                       std::int32_t height, wl::wl_array* states) {
         Impl* w = self(data);
-        (void)states;
+        // The user maximises it too, with a key or the title bar.
+        w->maximized_ = false;
+        w->filling_ = false;
+        if (states != nullptr && states->data != nullptr) {
+            const auto* s = static_cast<const std::uint32_t*>(states->data);
+            for (std::size_t i = 0; i < states->size / sizeof *s; ++i) {
+                if (s[i] == wl::toplevel_state_maximized) w->maximized_ = true;
+                if (s[i] == wl::toplevel_state_maximized || s[i] == wl::toplevel_state_fullscreen) w->filling_ = true;
+            }
+        }
         // 0x0 means "you choose" — keep the current size.
         if (width > 0 && height > 0) {
             const Vec2 next{static_cast<float>(width), static_cast<float>(height)};
@@ -1938,6 +2096,30 @@ class WaylandWindow {
         void (*wm_capabilities)(void*, wl::proxy*, wl::wl_array*);
     } toplevel_listener{&on_toplevel_configure, &on_toplevel_close,
                         &on_toplevel_bounds, &on_toplevel_caps};
+
+    // ── zxdg_toplevel_decoration_v1 ─────────────────────────────────────
+
+    void set_bare(bool on) {
+        bare_ = on;
+        if (main_) { if (on) bare_window().raise(); else bare_window().lower(); }
+    }
+    static void on_decoration(void* data, wl::proxy*, std::uint32_t mode) { self(data)->set_bare(mode == wl::deco_mode_client_side); }
+    static inline const struct {
+        void (*configure)(void*, wl::proxy*, std::uint32_t);
+    } decoration_listener{&on_decoration};
+
+    // ── xdg_activation_token_v1 ─────────────────────────────────────────
+
+    static void on_activation_token(void* data, wl::proxy* token, const char* text) {
+        Impl* w = self(data);
+        if (text != nullptr && w->activation_ != nullptr && w->surface_ != nullptr)
+            wl::request(w->activation_, wl::activation_activate, text, w->surface_);
+        wl::request_destroy(token, wl::activation_token_destroy);
+        w->activation_token_ = nullptr;
+    }
+    static inline const struct {
+        void (*done)(void*, wl::proxy*, const char*);
+    } activation_token_listener{&on_activation_token};
 
     // ── wl_surface: which output are we on ──────────────────────────────
 
@@ -2367,10 +2549,33 @@ class WaylandWindow {
 
     // ── pointer ─────────────────────────────────────────────────────────
 
+    /// The edge of a bare window under `p`, as xdg_toplevel.resize numbers
+    /// them: top 1, bottom 2, left 4, right 8, corners their sums; 0 none.
+    [[nodiscard]] std::uint32_t edge_at(Vec2 p) const noexcept {
+        constexpr float kBand = 6.0f, kCorner = 14.0f;
+        if (!bare_ || !resizable_ || filling_) return 0;
+        const Vec2 s = logical_;
+        if (p.x < 0 || p.y < 0 || p.x > s.x || p.y > s.y) return 0;
+        if (p.x >= kBand && p.y >= kBand && p.x <= s.x - kBand && p.y <= s.y - kBand) return 0;
+        const std::uint32_t v = p.y < kCorner ? 1u : p.y > s.y - kCorner ? 2u : 0u;
+        const std::uint32_t h = p.x < kCorner ? 4u : p.x > s.x - kCorner ? 8u : 0u;
+        return v | h;
+    }
+    void find_edge() {
+        const std::uint32_t was = std::exchange(edge_, edge_at(pointer_pos_));
+        if (edge_ != was) apply_cursor();
+    }
+
     static void on_ptr_enter(void* data, wl::proxy*, std::uint32_t serial,
-                             wl::proxy*, wl::fixed_t sx, wl::fixed_t sy) {
+                             wl::proxy* on, wl::fixed_t sx, wl::fixed_t sy) {
         Impl* w = self(data);
         w->pointer_serial_ = serial;
+        if (on != nullptr && on == w->backdrop_) {   // beside the popover: not in the window
+            w->outside_ = true;
+            w->pointer_pos_ = Vec2{static_cast<float>(wl::fixed_to_double(sx)), static_cast<float>(wl::fixed_to_double(sy))};
+            w->apply_cursor();
+            return;
+        }
         if (w->raw_) {
             w->raw_(raw::PointerFocus{true});
             w->raw_(raw::Motion{0, sx, sy});
@@ -2378,6 +2583,7 @@ class WaylandWindow {
         w->pointer_pos_ = Vec2{static_cast<float>(wl::fixed_to_double(sx)),
                                static_cast<float>(wl::fixed_to_double(sy))};
         // The cursor is undefined on enter and MUST be set, or it vanishes.
+        w->edge_ = w->edge_at(w->pointer_pos_);
         w->apply_cursor();
         w->pending_.push_back(MouseMove{w->pointer_pos_, Vec2{}, w->mods_});
     }
@@ -2386,6 +2592,7 @@ class WaylandWindow {
                              wl::proxy*) {
         Impl* w = self(data);
         w->pointer_serial_ = serial;
+        if (std::exchange(w->outside_, false)) return;
         if (w->raw_) w->raw_(raw::PointerFocus{false});
         // Park the pointer off-surface so hover state clears.
         w->pending_.push_back(MouseMove{Vec2{-1.0f, -1.0f}, Vec2{}, w->mods_});
@@ -2395,11 +2602,13 @@ class WaylandWindow {
                               wl::fixed_t sx, wl::fixed_t sy) {
         Impl* w = self(data);
         w->note_event_time(time_ms);
+        if (w->outside_) return;
         if (w->raw_) w->raw_(raw::Motion{time_ms, sx, sy});
         const Vec2 p{static_cast<float>(wl::fixed_to_double(sx)),
                      static_cast<float>(wl::fixed_to_double(sy))};
         const Vec2 delta{p.x - w->pointer_pos_.x, p.y - w->pointer_pos_.y};
         w->pointer_pos_ = p;
+        w->find_edge();
         w->pending_.push_back(MouseMove{p, delta, w->mods_});
     }
 
@@ -2410,6 +2619,10 @@ class WaylandWindow {
         w->pointer_serial_ = serial;
         w->last_serial_ = serial;
         w->note_event_time(time_ms);   // the photon clock starts at the press / release
+        if (w->outside_) {   // the second press of a double click on what opened it isn't meant for it
+            if (state == wl::pointer_button_pressed && wldetail::monotonic_now() - w->popover_since_ > 0.4) w->pending_.push_back(CloseRequest{});
+            return;
+        }
         if (w->raw_) w->raw_(raw::Button{time_ms, button, state == 1});
 
         // evdev button codes.
@@ -2422,6 +2635,10 @@ class WaylandWindow {
         }
 
         if (state == wl::pointer_button_pressed) {
+            if (b == MouseButton::left && w->edge_ != 0 && w->toplevel_ != nullptr && w->seat_ != nullptr) {
+                wl::request(w->toplevel_, wl::toplevel_resize, w->seat_, serial, w->edge_);   // the compositor has it from here
+                return;
+            }
             // Click count 0 means UNKNOWN, not one.
             //
             // Wayland has no multi-click protocol -- wl_pointer.button says
@@ -2979,6 +3196,14 @@ class WaylandWindow {
         wl::destroy(decoration_);
         wl::destroy(toplevel_);
         wl::destroy(xdg_surface_);
+        if (popover_role_ != nullptr) wl::request_destroy(popover_role_, wl::layer_surface_destroy);
+        if (gauge_role_ != nullptr) wl::request_destroy(gauge_role_, wl::layer_surface_destroy);
+        if (backdrop_role_ != nullptr) wl::request_destroy(backdrop_role_, wl::layer_surface_destroy);
+        wl::destroy(backdrop_view_);
+        wl::destroy(backdrop_pixel_);
+        wl::destroy(backdrop_);
+        if (layer_shell_ != nullptr) wl::destroy(layer_shell_);
+        popover_role_ = gauge_role_ = backdrop_role_ = backdrop_view_ = backdrop_pixel_ = backdrop_ = layer_shell_ = nullptr;
         wl::destroy(surface_);
         wl::destroy(pointer_);
         wl::destroy(keyboard_);
@@ -2997,6 +3222,9 @@ class WaylandWindow {
         if (tearing_ != nullptr) wl::request_destroy(tearing_, wl::tearing_control_destroy);
         if (tearing_mgr_ != nullptr) wl::request_destroy(tearing_mgr_, wl::tearing_mgr_destroy);
         tearing_ = tearing_mgr_ = nullptr;
+        if (activation_token_ != nullptr) wl::request_destroy(activation_token_, wl::activation_token_destroy);
+        if (activation_ != nullptr) wl::request_destroy(activation_, wl::activation_destroy);
+        activation_token_ = activation_ = nullptr;
         if (presentation_ != nullptr) wl::request_destroy(presentation_, wl::presentation_destroy);
         presentation_ = nullptr;
         wl::destroy(viewporter_);
@@ -3047,6 +3275,17 @@ class WaylandWindow {
     wl::proxy* surface_        = nullptr;
     wl::proxy* xdg_surface_    = nullptr;
     wl::proxy* toplevel_       = nullptr;
+    // a popover, and what is around it (open_popover)
+    wl::proxy* layer_shell_    = nullptr;
+    wl::proxy* popover_role_   = nullptr;
+    wl::proxy* gauge_role_     = nullptr;
+    wl::proxy* backdrop_       = nullptr;
+    wl::proxy* backdrop_role_  = nullptr;
+    wl::proxy* backdrop_view_  = nullptr;
+    wl::proxy* backdrop_pixel_ = nullptr;
+    Vec2       gauge_size_{}, backdrop_size_{};
+    bool       outside_        = false;     ///< the pointer is on the backdrop
+    double     popover_since_  = 0.0;
     wl::proxy* decoration_     = nullptr;
     wl::proxy* deco_manager_   = nullptr;
     wl::proxy* frac_manager_   = nullptr;
@@ -3057,6 +3296,8 @@ class WaylandWindow {
     wl::proxy* cursor_device_  = nullptr;
     wl::proxy* tearing_mgr_    = nullptr;
     wl::proxy* tearing_        = nullptr;
+    wl::proxy* activation_     = nullptr;
+    wl::proxy* activation_token_ = nullptr;   ///< our own, asked for and not yet answered
     wl::proxy* presentation_   = nullptr;
     std::vector<std::unique_ptr<Feedback>> pending_feedback_;   ///< presentation feedbacks not yet answered
     bool       pres_clock_monotonic_ = true;
@@ -3112,6 +3353,9 @@ class WaylandWindow {
     std::int32_t cursor_hot_x_ = 0, cursor_hot_y_ = 0;
     std::uint32_t key_serial_     = 0;
     bool          maximized_      = false;
+    std::string   app_id_;
+    bool          bare_ = false, resizable_ = true, main_ = true, filling_ = false;   // filling_: maximised or full screen
+    std::uint32_t edge_ = 0;
 
     double        start_time_       = 0.0;
     double        refresh_hz_       = 60.0;
@@ -3239,6 +3483,7 @@ class WaylandWindow {
     void set_photon_sink(std::function<void(double)> f) { p_->set_photon_sink(std::move(f)); }
     void begin_move()                    { p_->begin_move(); }
     void minimize()                      { p_->minimize(); }
+    void activate(const std::string& token) { p_->activate(token); }
     void toggle_maximize()               { p_->toggle_maximize(); }
     void set_clipboard(std::string_view text) { p_->set_clipboard(text); }
     [[nodiscard]] std::string get_clipboard() { return p_->get_clipboard(); }
@@ -3349,6 +3594,33 @@ static_assert(check_capabilities<WaylandWindow, caps<cap::event_fd, cap::replace
                                                             cap::owes_redraw, cap::fullscreens, cap::manages_itself, cap::uploads_images,
                                                             cap::patches_images, cap::takes_text_input, cap::measures_photons,
                                                             cap::pipes_clipboard>>());
+
+/// Whether this desktop can show a popover (WindowConfig::popover): KDE, sway,
+/// Hyprland, niri, COSMIC can, GNOME can't. Connects to it to find out.
+[[nodiscard]] inline bool has_popovers() {
+    const wl::Lib& L = wl::lib();
+    if (!L.ok) return false;
+    wl::proxy* display = L.display_connect(nullptr);
+    if (display == nullptr) return false;
+    struct Seen { bool layers = false, views = false; } seen;
+    static constexpr struct {
+        void (*global)(void*, wl::proxy*, std::uint32_t, const char*, std::uint32_t);
+        void (*global_remove)(void*, wl::proxy*, std::uint32_t);
+    } listener{[](void* data, wl::proxy*, std::uint32_t, const char* name, std::uint32_t) {
+                   const std::string_view n(name);
+                   auto& s = *static_cast<Seen*>(data);
+                   s.layers = s.layers || n == "zwlr_layer_shell_v1";
+                   s.views = s.views || n == "wp_viewporter";
+               },
+               [](void*, wl::proxy*, std::uint32_t) {}};
+    if (wl::proxy* registry = wl::request_new(display, wl::display_get_registry, L.i_registry, 1u)) {
+        wl::add_listener(registry, &listener, &seen);
+        L.display_roundtrip(display);
+        wl::destroy(registry);
+    }
+    L.display_disconnect(display);
+    return seen.layers && seen.views;
+}
 
 }  // namespace mayag::platform
 

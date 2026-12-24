@@ -204,6 +204,30 @@ enum : std::uint32_t {
     tearing_control_set_hint        = 0,
     tearing_control_destroy         = 1,
 
+    // zwlr_layer_shell_v1: surfaces that are part of the desktop, not windows.
+    layer_shell_get_surface     = 0,
+    layer_shell_destroy         = 1,
+    layer_surface_set_size      = 0,
+    layer_surface_set_anchor    = 1,
+    layer_surface_set_exclusive_zone = 2,
+    layer_surface_set_margin    = 3,
+    layer_surface_set_keyboard  = 4,
+    layer_surface_ack_configure = 6,
+    layer_surface_destroy       = 7,
+    layer_overlay               = 3,
+    layer_anchor_top = 1, layer_anchor_bottom = 2, layer_anchor_left = 4, layer_anchor_right = 8,
+    layer_keyboard_none = 0, layer_keyboard_exclusive = 1,
+
+    // xdg_activation_v1: ask to be brought to the front.
+    activation_destroy          = 0,
+    activation_get_token        = 1,
+    activation_activate         = 2,
+    activation_token_set_serial = 0,
+    activation_token_set_app_id = 1,
+    activation_token_set_surface = 2,
+    activation_token_commit     = 3,
+    activation_token_destroy    = 4,
+
     // xdg-shell
     wm_base_destroy         = 0,
     wm_base_get_xdg_surface = 2,
@@ -450,6 +474,17 @@ struct XdgTables {
     const wl_interface* tearing_get_t[2]{};
     wl_message tearing_mgr_methods[2]{};
     wl_message tearing_methods[2]{};
+    const wl_interface* layer_get_t[5]{};
+    wl_message layer_shell_methods[2]{};
+    wl_message layer_surface_methods[8]{};
+    wl_message layer_surface_events[2]{};
+    const wl_interface* activation_get_t[1]{};
+    const wl_interface* activation_activate_t[2]{};
+    const wl_interface* activation_serial_t[2]{};
+    const wl_interface* activation_surface_t[1]{};
+    wl_message activation_methods[3]{};
+    wl_message activation_token_methods[5]{};
+    wl_message activation_token_events[1]{};
 
     wl_interface wm_base{};
     wl_interface surface{};
@@ -468,6 +503,10 @@ struct XdgTables {
     wl_interface text_input{};
     wl_interface tearing_mgr{};
     wl_interface tearing{};
+    wl_interface activation{};
+    wl_interface activation_token{};
+    wl_interface layer_shell{};
+    wl_interface layer_surface{};
 
     XdgTables() {
         const Lib& L = lib();
@@ -660,6 +699,42 @@ struct XdgTables {
         tearing_methods[0] = {"set_presentation_hint", "u", null_types};
         tearing_methods[1] = {"destroy",               "",  null_types};
         tearing = wl_interface{"wp_tearing_control_v1", 1, 2, tearing_methods, 0, nullptr};
+
+        // ── zwlr_layer_shell_v1 / zwlr_layer_surface_v1 ──────────────────────
+        layer_get_t[0] = &layer_surface;
+        layer_get_t[1] = L.i_surface;
+        layer_get_t[2] = L.i_output;
+        layer_shell_methods[0] = {"get_layer_surface", "no?ous", layer_get_t};
+        layer_shell_methods[1] = {"destroy",           "3",      null_types};
+        layer_shell = wl_interface{"zwlr_layer_shell_v1", 4, 2, layer_shell_methods, 0, nullptr};
+        layer_surface_methods[0] = {"set_size",                   "uu",   null_types};
+        layer_surface_methods[1] = {"set_anchor",                 "u",    null_types};
+        layer_surface_methods[2] = {"set_exclusive_zone",         "i",    null_types};
+        layer_surface_methods[3] = {"set_margin",                 "iiii", null_types};
+        layer_surface_methods[4] = {"set_keyboard_interactivity", "u",    null_types};
+        layer_surface_methods[5] = {"get_popup",                  "o",    null_types};
+        layer_surface_methods[6] = {"ack_configure",              "u",    null_types};
+        layer_surface_methods[7] = {"destroy",                    "",     null_types};
+        layer_surface_events[0] = {"configure", "uuu", null_types};
+        layer_surface_events[1] = {"closed",    "",    null_types};
+        layer_surface = wl_interface{"zwlr_layer_surface_v1", 4, 8, layer_surface_methods, 2, layer_surface_events};
+
+        // ── xdg_activation_v1 / xdg_activation_token_v1 ──────────────────────
+        activation_get_t[0] = &activation_token;
+        activation_activate_t[1] = L.i_surface;
+        activation_serial_t[1] = L.i_seat;
+        activation_surface_t[0] = L.i_surface;
+        activation_methods[0] = {"destroy",              "",   null_types};
+        activation_methods[1] = {"get_activation_token", "n",  activation_get_t};
+        activation_methods[2] = {"activate",             "so", activation_activate_t};
+        activation = wl_interface{"xdg_activation_v1", 1, 3, activation_methods, 0, nullptr};
+        activation_token_methods[0] = {"set_serial",  "uo", activation_serial_t};
+        activation_token_methods[1] = {"set_app_id",  "s",  null_types};
+        activation_token_methods[2] = {"set_surface", "o",  activation_surface_t};
+        activation_token_methods[3] = {"commit",      "",   null_types};
+        activation_token_methods[4] = {"destroy",     "",   null_types};
+        activation_token_events[0] = {"done", "s", null_types};
+        activation_token = wl_interface{"xdg_activation_token_v1", 1, 5, activation_token_methods, 1, activation_token_events};
     }
 };
 

@@ -1885,6 +1885,21 @@ struct OwnsKeysMod {
 };
 inline constexpr OwnsKeysMod owns_keys{};
 
+/// Tab passes this subtree by: it is walked with keys of its own (a list's
+/// arrows). See AppConfig::keyboard_navigation.
+struct SkipTabMod {
+    MAYAG_MODIFIER(SkipTabMod, caps::none, caps::none, caps::none, "skip_tab");
+    constexpr void apply(Style& s) const { s.skip_tab = true; }
+};
+inline constexpr SkipTabMod skip_tab{};
+
+/// While this subtree is shown Tab stays inside it, as it does in an overlay.
+struct FocusScopeMod {
+    MAYAG_MODIFIER(FocusScopeMod, caps::none, caps::none, caps::none, "focus_scope");
+    constexpr void apply(Style& s) const { s.focus_scope = true; }
+};
+inline constexpr FocusScopeMod focus_scope{};
+
 /// Semantic state, announced alongside the role, and matched by the cascade
 /// (`state::selected`, `state::checked`, ...).
 ///

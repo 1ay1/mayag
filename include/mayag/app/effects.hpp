@@ -43,17 +43,21 @@ using set_fullscreen = jaal::pure_fx<SetFullscreen, "set_fullscreen">;
 
 /// Window-manager requests a client-decorated window needs: start an
 /// interactive MOVE from the current press (a title bar drag), minimise,
-/// toggle maximised. A host that cannot do one ignores it.
+/// toggle maximised. ACTIVATE asks to be brought to the front (Wayland);
+/// `token` is the xdg-activation token of whoever asked, if they had one.
+/// A host that cannot do one ignores it.
 struct WindowAction {
-    enum class Kind : std::uint8_t { move, minimize, toggle_maximize } kind = Kind::move;
+    enum class Kind : std::uint8_t { move, minimize, toggle_maximize, activate } kind = Kind::move;
+    std::string token{};
 };
 using window_action = jaal::pure_fx<WindowAction, "window_action">;
 
 struct SetCursor { CursorShape shape = CursorShape::arrow; };
 using set_cursor = jaal::pure_fx<SetCursor, "set_cursor">;
 
-/// Give keyboard focus to a node (0 clears it).
-struct FocusNode { std::uint64_t node_id = 0; };
+/// Give keyboard focus to a node (0 clears it). Or, with `step`, move it as
+/// Tab (+1) or Shift+Tab (-1) would: for arrow keys in a menu or a dialog.
+struct FocusNode { std::uint64_t node_id = 0; int step = 0; };
 using focus = jaal::pure_fx<FocusNode, "focus">;
 
 /// Hand pixels to the renderer so `image(id)` draws them. Re-uploading an id
