@@ -759,6 +759,7 @@ class MacWindow {
         }
         if (ev != nullptr) msg<void>(window_, sel("performWindowDragWithEvent:"), ev);
     }
+    [[nodiscard]] bool out_of_sight() const noexcept { return !visible_; }
     void minimize() {
         if (window_ != nullptr) objc::msg<void>(window_, objc::sel("miniaturize:"), static_cast<id>(nullptr));
     }
@@ -2191,6 +2192,6 @@ static_assert(check_capabilities<MacWindow, caps<cap::replaces_queued_frames, ca
                                                         cap::manages_itself, cap::shapes_backdrop, cap::uploads_images, cap::patches_images,
                                                         cap::moves_image_rows, cap::shares_event_queue, cap::takes_text_input,
                                                         cap::measures_photons, cap::asks_for_redraw, cap::owes_redraw,
-                                                        cap::times_redraw>>());
+                                                        cap::times_redraw, cap::knows_sight>>());
 
 }  // namespace mayag::platform

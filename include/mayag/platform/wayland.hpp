@@ -1013,6 +1013,7 @@ class WaylandWindow {
                 return;
             }
             request_feedback();   // before the commit vkQueuePresentKHR makes
+            request_frame();
             if (!gpu_->submit(dl, clear, last_had_frame_ ? &last_list_ : nullptr)) {
                 if (gpu_->lost()) { lose_gpu(); return draw(dl, clear, give); }
                 ++frames_dropped_;
@@ -1022,16 +1023,7 @@ class WaylandWindow {
             if (give != nullptr) last_list_.swap_commands(*give);
             else last_list_.assign_from(dl);
             last_clear_ = clear; last_had_frame_ = true;
-            // Still ask for a frame callback, same as the shm path.
-            if (!frame_pending_) {
-                frame_callback_ = wl::request_new(surface_, wl::surface_frame,
-                                                  wl::lib().i_callback,
-                                                  wl::version_of(surface_));
-                if (frame_callback_ != nullptr) {
-                    wl::add_listener(frame_callback_, &frame_listener, this);
-                    frame_pending_ = true;
-                }
-            }
+            if (frame_asked_ == std::chrono::steady_clock::time_point{}) frame_asked_ = std::chrono::steady_clock::now();
             wl::lib().display_flush(display_);
             ++frames_presented_;
             return;
@@ -1107,21 +1099,29 @@ class WaylandWindow {
         // Ask to be told when the compositor wants the next frame. This is the
         // vsync source: no timer, no sleep, no frame rendered that will be
         // thrown away.
-        if (!frame_pending_) {
-            frame_callback_ = wl::request_new(surface_, wl::surface_frame,
-                                              wl::lib().i_callback,
-                                              wl::version_of(surface_));
-            if (frame_callback_ != nullptr) {
-                wl::add_listener(frame_callback_, &frame_listener, this);
-                frame_pending_ = true;
-            }
-        }
+        request_frame();
 
         buf->busy = true;
         request_feedback();
         wl::request(surface_, wl::surface_commit);
+        if (frame_asked_ == std::chrono::steady_clock::time_point{}) frame_asked_ = std::chrono::steady_clock::now();
         wl::lib().display_flush(display_);
         ++frames_presented_;
+    }
+
+    /// Ask to be told when the next frame is wanted. Part of the commit that
+    /// follows it, so before that one.
+    void request_frame() {
+        if (frame_callback_ != nullptr) return;
+        frame_callback_ = wl::request_new(surface_, wl::surface_frame, wl::lib().i_callback, wl::version_of(surface_));
+        if (frame_callback_ != nullptr) wl::add_listener(frame_callback_, &frame_listener, this);
+    }
+    /// A frame went out and nobody has asked for another in a second. They do
+    /// so within a refresh for a window that shows, and not at all for one that
+    /// doesn't.
+    [[nodiscard]] bool out_of_sight() const noexcept {
+        return frame_callback_ != nullptr && frame_asked_ != std::chrono::steady_clock::time_point{} &&
+               std::chrono::steady_clock::now() - frame_asked_ > std::chrono::seconds(1);
     }
 
     // ── services ────────────────────────────────────────────────────────
@@ -2410,7 +2410,7 @@ class WaylandWindow {
         Impl* w = self(data);
         wl::destroy(cb);
         if (w->frame_callback_ == cb) w->frame_callback_ = nullptr;
-        w->frame_pending_ = false;
+        w->frame_asked_ = {};
     }
 
     static inline const struct {
@@ -3513,7 +3513,7 @@ class WaylandWindow {
     bool resize_needed_    = false;
     bool first_frame_      = true;
     bool damage_supported_ = false;
-    bool frame_pending_    = false;
+    std::chrono::steady_clock::time_point frame_asked_{};   ///< when the frame that carried frame_callback_ went out
 
     Vec2        pointer_pos_{};
     Vec2        scroll_accum_{};
@@ -3660,6 +3660,7 @@ class WaylandWindow {
     void mark_input(double at) noexcept { p_->mark_input(at); }
     [[nodiscard]] double event_seconds(std::uint32_t ms) const noexcept { return p_->event_seconds(ms); }
     void set_photon_sink(std::function<void(double)> f) { p_->set_photon_sink(std::move(f)); }
+    [[nodiscard]] bool out_of_sight() const noexcept { return p_ && p_->out_of_sight(); }
     void begin_move()                    { p_->begin_move(); }
     /// What a child window names this one by (WindowConfig::parent); empty
     /// where the compositor has no xdg-foreign.
@@ -3776,7 +3777,7 @@ class WaylandWindow {
 static_assert(check_capabilities<WaylandWindow, caps<cap::event_fd, cap::replaces_queued_frames, cap::counts_skipped_frames,
                                                             cap::reports_queue_full, cap::latches_late, cap::counts_latch_misses,
                                                             cap::reports_display_timing, cap::repeats_keys, cap::asks_for_redraw,
-                                                            cap::owes_redraw, cap::fullscreens, cap::manages_itself, cap::uploads_images,
+                                                            cap::owes_redraw, cap::knows_sight, cap::fullscreens, cap::manages_itself, cap::uploads_images,
                                                             cap::patches_images, cap::takes_text_input, cap::measures_photons,
                                                             cap::pipes_clipboard>>());
 

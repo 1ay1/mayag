@@ -79,6 +79,8 @@ struct OneDeep : platform::Headless {
         presented.push_back(*sim_now);
         platform::Headless::present(dl, clear);
     }
+    [[nodiscard]] bool out_of_sight() const noexcept { return away; }
+    bool      away = false;
     const tp* sim_now = nullptr;
     std::vector<tp> presented;
 };
@@ -193,6 +195,50 @@ Result run(std::uint64_t seed) {
     return out;
 }
 
+/// Nobody can see it: no frame is drawn or waited for, whatever changes. Back
+/// in sight, it is drawn at once.
+void out_of_sight() {
+    std::printf("-- out of sight\n");
+    Rig r;
+    const auto turn = [&] { if (r.kernel.step(r.fwd).model_changed || r.host.owes_frame()) r.host.present(r.kernel); };
+    const auto settle = [&] {
+        for (int i = 0; i < 100; ++i) {
+            const auto hint = r.host.wait_hint();
+            if (!hint) return;
+            r.set(r.now + *hint);
+            turn();
+        }
+    };
+    r.host.present(r.kernel);
+    settle();
+    const auto a = r.host.node_rect("a");
+    const auto drawn = r.window.presented.size();
+    ok(a && drawn > 0, "drawn while in sight");
+    if (!a) return;
+    const auto hover = [&](Vec2 p) { r.window.push(MouseMove{p, Vec2{}, Mods{}}); r.host.pump(r.cx); turn(); };
+    r.window.away = true;
+    hover(a->origin + Vec2{5, 5});
+    hover({-1, -1});
+    hover(a->origin + Vec2{5, 5});
+    r.set(r.now + 1s);
+    turn();
+    ok(r.window.presented.size() == drawn, "out of sight: nothing drawn");
+    ok(!r.host.wait_hint() && !r.host.owes_frame(), "out of sight: nothing to wake up for");
+    r.window.away = false;
+    r.host.pump(r.cx);
+    ok(r.host.owes_frame(), "back in sight: a frame is owed");
+    turn();
+    settle();
+    ok(r.window.presented.size() > drawn, "back in sight: drawn");
+    const auto then = r.window.presented.size();
+    r.window.away = true;
+    r.window.push(ResizeEvent{{320, 90}, 1.0f, {}});
+    r.host.pump(r.cx);
+    turn();
+    settle();
+    ok(r.window.presented.size() > then, "a new size is drawn out of sight too");
+}
+
 }  // namespace
 
 int main() {
@@ -212,6 +258,7 @@ int main() {
                           " late, worst " + ms(all.worst) + " ms)");
     ok(all.disagree == 0, "agree: owes_frame() whenever frame_due() has come (" + std::to_string(all.disagree) + " not)");
     ok(all.spins == 0, "no spin: the loop never re-asks at once forever (" + std::to_string(all.spins) + " runs spun)");
+    out_of_sight();
     std::printf("%s\n", fails == 0 ? "PASS" : "FAILED");
     return fails == 0 ? 0 : 1;
 }

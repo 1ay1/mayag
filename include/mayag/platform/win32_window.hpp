@@ -700,6 +700,7 @@ class Win32Window {
             ::SendMessageW(state_->hwnd, WM_SYSCOMMAND, SC_MOVE | 0x0002, 0);
         }
     }
+    [[nodiscard]] bool out_of_sight() const noexcept { return state_ && state_->minimized; }
     void minimize() {
         if (state_ && state_->hwnd != nullptr) ::ShowWindow(state_->hwnd, SW_MINIMIZE);
     }
@@ -1958,7 +1959,7 @@ class Win32Window {
 static_assert(check_capabilities<Win32Window, caps<cap::event_fd, cap::draws_live, cap::counts_skipped_frames,
                                                           cap::reports_queue_full, cap::latches_late, cap::counts_latch_misses,
                                                           cap::reports_display_timing, cap::asks_for_redraw, cap::owes_redraw,
-                                                          cap::fullscreens, cap::manages_itself,
+                                                          cap::knows_sight, cap::fullscreens, cap::manages_itself,
                                                           cap::uploads_images, cap::takes_text_input, cap::prestarts_gpu,
                                                           cap::reads_clipboard_anywhere, cap::measures_photons>>());
 

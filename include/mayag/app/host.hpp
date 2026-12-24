@@ -348,6 +348,7 @@ class window_host {
         }
         if (!window_.is_open()) cx.stop(0);
         pump_children(cx);
+        if (look()) (void)emit(cx, SightEvent{!away_});
         // Nothing answered this batch -- no hover/press/focus change, no
         // message: no frame will carry it. Forget it NOW: left for the
         // pump-start settle, a booked step (a spinner's next turn, ~1 s off)
@@ -383,7 +384,7 @@ class window_host {
         // poll was the only reason we were called, draw only if it brought
         // something; the messages it routed are already folded.
         if ((poll_window_ || !children_.empty()) && cx_ && now_() >= next_poll_) {
-            next_poll_ = now_() + kPollPeriod;
+            next_poll_ = now_() + poll_period();
             const auto before = emitted_;
             pump_erased();
             if (poll_only && !dirty_ && emitted_ == before && handled_.empty()) return;
@@ -403,6 +404,10 @@ class window_host {
         // drawn this pass: the frame that first shows a new face is drawn
         // after the program has answered it (re-measured a terminal cell).
         if (take_fonts(k)) { draw_owed_ = true; return; }
+        // Nobody can see it: what there is to draw is drawn when somebody can.
+        // A new size is drawn all the same, for the compositor to have.
+        if (unseen() != away_) { if (cx_) { pump_erased(); flush_handled(k); } else (void)look(); }
+        if (away_ && !resized_) { dirty_ = true; return; }
 
         // The frame tick goes straight into the kernel on this thread (no
         // mailbox, no wake syscall) and is folded on the next turn, which
@@ -681,6 +686,7 @@ class window_host {
 
     /// When a frame is next owed; now or earlier = owed now.
     [[nodiscard]] std::optional<time_point> frame_due(time_point now) const noexcept {
+        if (away_ && !resized_) return paste_ready() || font_ready() ? std::optional{now} : std::nullopt;
         if (window_wants_redraw()) return booked_draw().value_or(now);   // booked: asking sooner only puts it off again
         if (paste_ready()) return now;   // the clipboard lane has the text: fold its paste
         if (font_ready()) return now;    // a font family is read: into the stack, then its answer
@@ -762,14 +768,14 @@ class window_host {
         // Looks, not frames (owes_frame() answers them from stored times):
         // the window is waiting on something (the GPU coming up) and will
         // want a redraw when it lands; look again soon.
-        if (window_redraw_pending()) {
+        if (!away_ && window_redraw_pending()) {
             if constexpr (platform::has<W, platform::cap::times_redraw>) sooner(window_.redraw_poll());
             else sooner(ns{2'000'000});
         }
         // Wayland wakes us through its fd. A window with none (Cocoa) has to
         // be asked: poll it often enough that input feels instant.
         if (!external_loop_ && !animating() && (poll_window_ || !children_.empty()))
-            sooner(std::chrono::duration_cast<ns>(kPollPeriod));
+            sooner(std::chrono::duration_cast<ns>(poll_period()));
         return hint;
     }
 
@@ -1591,6 +1597,7 @@ class window_host {
     /// Draw the model. `fault` reports a throwing view to the kernel.
     template <class OnFault>
     void draw(const typename P::Model& model, OnFault&& fault) {
+        resized_ = false;
         draw_impl(model, std::forward<OnFault>(fault));
     }
 
@@ -1623,11 +1630,12 @@ class window_host {
     }
     void pace_clock() noexcept {
         if (!dclock_) return;
-        const bool want = animating() || dirty_ || draw_owed_;
+        const bool want = animating() || (!away_ && (dirty_ || draw_owed_));
         dclock_->arm(want);
         dclock_->boost(want && input_since_render_ && animating());
     }
-    static constexpr std::chrono::nanoseconds kPollPeriod{8'000'000};
+    static constexpr std::chrono::nanoseconds kPollPeriod{8'000'000}, kPollAway{100'000'000};
+    [[nodiscard]] std::chrono::nanoseconds poll_period() const noexcept { return away_ ? kPollAway : kPollPeriod; }
     /// A flood's rasterising budget per frame, ms (SetBacklog; FontStack::set_raster_budget).
     static constexpr double kFloodRasterMs = 4.0;
 
@@ -1675,7 +1683,22 @@ class window_host {
     [[nodiscard]] bool change_due(time_point now) const noexcept { return change_at_ >= 0.0 && now >= change_point(); }
 
     [[nodiscard]] bool animating() const noexcept {
-        return frames_on_ || motion_pending_ || tracked_.animating() || motion_.animating() || morphing_ || children_animating();
+        return !away_ && (frames_on_ || motion_pending_ || tracked_.animating() || motion_.animating() || morphing_ || children_animating());
+    }
+
+    /// Can nobody see this program, its child windows included?
+    [[nodiscard]] bool unseen() const noexcept {
+        if constexpr (platform::has<W, platform::cap::knows_sight>)
+            return window_.out_of_sight() && std::ranges::all_of(children_, [](const auto& s) { return s->win.out_of_sight(); });
+        else return false;
+    }
+    /// Look whether that changed; true when it did.
+    bool look() noexcept {
+        if (unseen() == away_) return false;
+        away_ = !away_;
+        if (!away_) dirty_ = true;
+        pace_clock();
+        return true;
     }
 
     // ── input → gestures ────────────────────────────────────────────────
@@ -1701,6 +1724,7 @@ class window_host {
         const Event& ev = *evp;
         const bool from_user = !std::holds_alternative<ResizeEvent>(ev) &&
                                !std::holds_alternative<FocusEvent>(ev) &&
+                               !std::holds_alternative<SightEvent>(ev) &&
                                !std::holds_alternative<CloseRequest>(ev) &&
                                !std::holds_alternative<FrameEvent>(ev);
         if (from_user) input_since_render_ = true;
@@ -1708,7 +1732,7 @@ class window_host {
         if (const auto* r = std::get_if<ResizeEvent>(&ev)) {
             size_ = r->size;
             dpi_  = r->dpi_scale;
-            dirty_ = true;
+            dirty_ = resized_ = true;
         }
         if (std::holds_alternative<FrameEvent>(ev)) return;   // the host owns the clock now
         if (std::holds_alternative<MouseDown>(ev) || std::holds_alternative<KeyEvent>(ev) ||
@@ -2723,6 +2747,7 @@ class window_host {
     bool                starting_pending_ = false;
     time_point   start_{};
     bool                dirty_ = true;
+    bool                away_ = false, resized_ = false;   // nobody can see it; it has a size not drawn yet
     bool                draw_owed_ = false;     // a draw was held back for pacing
     int                 draws_in_slot_ = 0;     // frames drawn in drawn_slot_
     bool                tick_pending_ = false;  // a frame tick was dispatched; draw it next

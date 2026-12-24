@@ -260,6 +260,15 @@ struct FocusEvent {
     friend constexpr bool operator==(FocusEvent, FocusEvent) = default;
 };
 
+/// Whether anyone can see the window: not on another workspace, minimised,
+/// covered, or on a screen that is off. While nobody can, nothing is drawn and
+/// no frame clock ticks; a program may also do less of whatever it draws from.
+/// Wayland tells it by the frames nobody asks for, so a second late.
+struct SightEvent {
+    bool seen = true;
+    friend constexpr bool operator==(SightEvent, SightEvent) = default;
+};
+
 struct CloseRequest {
     friend constexpr bool operator==(CloseRequest, CloseRequest) = default;
 };
@@ -284,7 +293,7 @@ struct FrameEvent {
 using Event = std::variant<
     KeyEvent, TextEvent, ComposeEvent, ComposeEndEvent,
     MouseMove, MouseDown, MouseUp, ScrollEvent,
-    ResizeEvent, FocusEvent, CloseRequest, FrameEvent, DropEvent, KeyUpEvent>;
+    ResizeEvent, FocusEvent, SightEvent, CloseRequest, FrameEvent, DropEvent, KeyUpEvent>;
 
 // ── helpers ─────────────────────────────────────────────────────────────
 

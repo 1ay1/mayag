@@ -88,7 +88,7 @@ struct WindowEvent {
 using window_events = std::variant<
     KeyEvent, TextEvent, ComposeEvent, ComposeEndEvent,
     MouseMove, MouseDown, MouseUp, ScrollEvent,
-    ResizeEvent, FocusEvent, CloseRequest, DropEvent, KeyUpEvent,
+    ResizeEvent, FocusEvent, SightEvent, CloseRequest, DropEvent, KeyUpEvent,
     Clicked, Activated, Pressed, Released, Entered, Left, Dragged, Scrolled, WindowEvent>;
 
 // ── the frame clock ─────────────────────────────────────────────────────
