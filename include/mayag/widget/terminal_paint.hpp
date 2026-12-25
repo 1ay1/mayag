@@ -493,7 +493,7 @@ inline void paint_row(DrawList& dl, const Rect& f, const void* user) {
             blank.color2 = {};
             const std::uint32_t texture = dl.batches().back().texture;
             const BlendMode blend = dl.batches().back().blend;
-            for (std::size_t k = n % kBlock; k < kBlock; ++k) dl.push(blank, texture, blend);
+            for (std::size_t fill = n % kBlock; fill < kBlock; ++fill) dl.push(blank, texture, blend);
         }
     }
 
