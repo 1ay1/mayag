@@ -57,7 +57,7 @@ int main() {
         }
     }
     std::map<std::string, std::shared_ptr<Face>> faces;
-    int pass = 0, fail = 0, skipped = 0, via_coretext = 0;
+    int pass = 0, fail = 0, skipped = 0, via_coretext = 0, unnumbered_pass = 0;
     std::string line;
     const auto next = [&]() {
         return std::getline(in_mac, line) || (in_linux && std::getline(in_linux, line));
@@ -99,6 +99,24 @@ int main() {
         if (!face) { ++skipped; continue; }
         const std::string got = hbcompat::shape(*face, text, hbcompat::parse_args(argv));
         if (got == want) { ++pass; continue; }
+        // An Apple system font the manifest does not pin (the emoji font: no
+        // fingerprint was taken of it) is whatever build this macOS ships,
+        // and each build numbers its glyphs anew. What holds across builds is
+        // the shape of the answer: how many glyphs, of which clusters, how
+        // far each advances -- that a family or a flag became ONE glyph.
+        if (!manifest.pinned(path) && path.starts_with("/System/Library/Fonts/")) {
+            const auto unnumbered = [](const std::string& s) {
+                std::string out;
+                for (std::size_t i = 0; i < s.size();) {
+                    const bool glyph = i == 0 || s[i - 1] == '[' || s[i - 1] == '|';
+                    const std::size_t eq = glyph ? s.find_first_of("=|]", i) : std::string::npos;
+                    if (glyph && eq != std::string::npos && s[eq] == '=') { i = eq; continue; }
+                    out.push_back(s[i++]);
+                }
+                return out;
+            };
+            if (unnumbered(got) == unnumbered(want)) { ++pass; ++unnumbered_pass; continue; }
+        }
         ++fail;
         if (fail <= 20)
             std::printf("  FAIL  %s | %s | %s\n        hb: %s\n        mg: %s\n", font.c_str(), text.c_str(),
@@ -108,6 +126,9 @@ int main() {
                 "%d skipped: a different build of the font than the one captured)\n",
                 pass, pass + fail, via_coretext, skipped, other_build);
     if (other_build > 0) std::printf("  note: regenerate with tools/hb_capture.sh on this OS to cover them\n");
+    if (unnumbered_pass > 0)
+        std::printf("  note: %d matched by clusters and advances alone (a system font no fingerprint pins: this build numbers its glyphs its own way)\n",
+                    unnumbered_pass);
     std::printf("\n%s  %d checks, %d failures\n", fail == 0 ? "PASS" : "FAIL", pass + fail, fail);
     return fail == 0 ? 0 : 1;
 }

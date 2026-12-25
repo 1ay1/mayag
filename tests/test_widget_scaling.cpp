@@ -144,9 +144,13 @@ int main() {
         check(picker_asked <= 40, "picker: built " + std::to_string(picker_asked) + " rows of 10000 (only those on screen)");
     }
     scales("code_view", code_at);
-    double small = 1e9, big = 1e9;   // best of a few: noise only ever adds
-    for (int r = 0; r < 5; ++r) { small = std::min(small, paint_ms(500)); big = std::min(big, paint_ms(4000)); }
-    check(big < small * 24.0, "DrawList: 8x the cards costs " + std::to_string(big / std::max(small, 1e-6)).substr(0, 4) +
+    // Both sizes are far past the caches (82k and 656k commands), so the ratio
+    // is the algorithm's and not the machine's: 500 against 4000 cards put the
+    // small list in L2 and the big one out of it, and a loaded runner read 24x
+    // for a linear list. Best of a few: noise only ever adds.
+    double small = 1e9, big = 1e9;
+    for (int r = 0; r < 7; ++r) { small = std::min(small, paint_ms(2000)); big = std::min(big, paint_ms(16000)); }
+    check(big < small * 32.0, "DrawList: 8x the cards costs " + std::to_string(big / std::max(small, 1e-6)).substr(0, 4) +
                                   "x the time (linear ~8x; the quadratic bugs were 64x+)");
     std::printf("%s  %d checks, %d failures\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;

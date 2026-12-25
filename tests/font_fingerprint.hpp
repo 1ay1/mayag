@@ -73,6 +73,9 @@ class FontManifest {
         return memo == 1;
     }
     [[nodiscard]] bool empty() const noexcept { return want_.empty(); }
+    /// Whether the manifest names `path` at all: only then can the installed
+    /// file be told from the one the data came from.
+    [[nodiscard]] bool pinned(const std::string& path) const { return want_.contains(path); }
 
   private:
     struct Entry { std::uint64_t size = 0, hash = 0; };
