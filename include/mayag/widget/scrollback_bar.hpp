@@ -189,9 +189,16 @@ template <ControlContext C>
                 const bool in_view = r.row >= vis0 && r.row <= vis1;
                 const float a = open ? (in_view ? 0.95f : 0.55f) : (in_view ? 0.55f : 0.22f);
                 const float x0 = x_l + r.x0 * (x_r - x_l), x1 = std::max(x_l + r.x1 * (x_r - x_l), x0 + 1.0f);
+                // (rgb() reads the colour's three bytes: the key is all an ink is made from.
+                // A slot another colour has is passed by: two colours that fell on one
+                // took it from each other at every word of a line coloured by the word)
                 const std::uint32_t key = (r.rgb & 0xFFFFFFu) | (in_view ? 0x1000000u : 0u) | 0x2000000u;
-                auto& slot = inks[((key * 0x9E3779B1u) >> 26) & 63u];
-                if (slot.first != key || (r.rgb >> 24) != 0) slot = {key, DrawList::ink(rgb(r.rgb, a))};
+                const std::uint32_t home = ((key * 0x9E3779B1u) >> 26) & 63u;
+                std::uint32_t at = home;
+                for (int n = 0; inks[at].first != key && inks[at].first != 0; at = (at + 1) & 63u)
+                    if (++n == 8) { at = home; break; }
+                auto& slot = inks[at];
+                if (slot.first != key) slot = {key, DrawList::ink(rgb(r.rgb, a))};
                 data->bars.push_back({Rect{x0, static_cast<float>(r.row) * bh, x1 - x0, row_h}, slot.second});
             }
             Style st;

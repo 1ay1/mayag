@@ -43,6 +43,19 @@ struct DamageBox {
     constexpr std::size_t worth = 4096;   // instances read to bound the change: past it most of the frame is new
     std::size_t differ = 0;   // instances diff() could not vouch for
     for (const DrawList::Range& r : changed) differ += r.count;
+    if (dl.any_away()) {
+        // (what is away is told by its box, however many instances it is:
+        // a minimap drawn anew is thousands, and one box)
+        const auto& sp = dl.spans();
+        auto s = sp.begin();
+        for (const DrawList::Range& r : changed) {
+            const std::size_t r0 = r.first, r1 = r0 + r.count;
+            while (s != sp.end() && (s->away == 0 || static_cast<std::size_t>(s->first) + s->count <= r0)) ++s;
+            for (auto t = s; t != sp.end() && t->first < r1; ++t)
+                if (t->away != 0)
+                    differ -= std::min(differ, std::min(r1, static_cast<std::size_t>(t->first) + t->count) - std::max<std::size_t>(r0, t->first));
+        }
+    }
     {
         // A screen that scrolled, a list that was rebuilt: that much of it
         // differs that boxes would say "all of it" in the end -- said now,
@@ -133,6 +146,8 @@ struct DamageBox {
         const auto& groups = l.groups();
         auto g = std::lower_bound(groups.begin(), groups.end(), from,
                                   [](const DrawList::Group& x, std::size_t at) { return static_cast<std::size_t>(x.first) + x.count <= at; });
+        const Batch* scissor_for = nullptr;   // the batch `scissor` is of
+        Rect scissor{};
         for (std::size_t k = from; k < to;) {
             if (const DrawList::Span* s = l.away_at(k)) {
                 add_span(*s);
@@ -141,7 +156,7 @@ struct DamageBox {
             }
             const Batch* batch = in(k);
             if (batch == nullptr) { ++k; continue; }
-            const Rect scissor = scissor_of(*batch);
+            if (batch != scissor_for) { scissor = scissor_of(*batch); scissor_for = batch; }
             while (g != groups.end() && static_cast<std::size_t>(g->first) + g->count <= k) ++g;
             if (g != groups.end() && g->first <= k) {   // in a line of text or a strip of bars: their box holds it
                 if (!scissor.empty()) add_rect(Rect{g->x0, g->y0, g->x1 - g->x0, g->y1 - g->y0}.intersect(scissor));
@@ -185,9 +200,22 @@ struct DamageBox {
                         const auto& rb = dl.kept(*sb).instances;
                         // (few differ: a cell of a row. Many: a strip drawn anew --
                         // its box says it, and a thousand boxes merged into it don't)
+                        const auto differs = [&](std::size_t n) { return std::memcmp(&ra[n], &rb[n], sizeof(Instance)) != 0; };
+                        // Another row where a row was (a screen that moved up a line:
+                        // every row of it) differs from end to end, and its box is all
+                        // there is to say. Asked of three of its instances, not found
+                        // out by reading thirty of each: the rows of a screen are
+                        // memory nobody touched since they were recorded, and reading
+                        // both sides of every row was a twentieth of a scrolling frame.
+                        if (sa->count > 32 && differs(0) && differs(sa->count / 2) && differs(sa->count - 1)) {
+                            add_span(*sa);
+                            add_span(*sb);
+                            k += sa->count;
+                            continue;
+                        }
                         std::size_t differing = 0;
                         for (std::size_t n = 0; n < sa->count && differing <= 32; ++n)
-                            if (std::memcmp(&ra[n], &rb[n], sizeof(Instance)) != 0) ++differing;
+                            if (differs(n)) ++differing;
                         if (differing > 32) {
                             add_span(*sa);
                             add_span(*sb);

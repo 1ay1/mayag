@@ -79,6 +79,43 @@ struct StackBindings {
     typo::StackSampler         sampler;
     explicit StackBindings(typo::FontStack& s) : lease{s}, measurer{s}, glyphs{s}, sampler{s} {}
 };
+
+/// A tooltip's card: its words, wrapped, and the key chip beside them. As
+/// tall as the words are at the width they get -- wrapped into at most
+/// `tip_lines` lines, the last with an ellipsis -- in a window `room` big.
+inline constexpr int tip_lines = 12;
+[[nodiscard]] inline Node tooltip_card(const Theme& t, std::string_view words, std::string_view keys, Vec2 room,
+                                       const layout::TextMeasurer& tm) {
+    using namespace dsl;
+    const float px = t.spaced(9), gap_w = t.spaced(8);
+    std::vector<Node> row;
+    float left = num::min(380.0f, num::max(room.x - 16.0f, 80.0f)) - 2.0f * px;
+    Node chip;
+    if (!keys.empty()) {
+        chip = (text_owned(std::string{keys}) | font(t.font_size * 0.78f) | monospace
+                | fg(var::text_disabled) | pad(1, 5) | border(t.stroke(1), t.border)
+                | radius(t.rounded(3))).build();
+        left = num::max(left - gap_w - layout::measure(chip, layout::Constraints{room.x, room.y}, tm).x, 60.0f);
+    }
+    const auto said = [&](float w) {
+        return (text_owned(std::string{words}) | font(t.font_size * 0.86f) | fg(var::text_primary)
+                | clamp_lines(tip_lines) | line_height(1.3f) | width(w)).build();
+    };
+    // No wider than its longest line, a pixel to spare -- where that breaks
+    // the words as the full width does (at exactly the longest line's width
+    // they may break once more).
+    const TextStyle ts = said(left).style().text;
+    const Vec2 full = tm.measure(words, ts, left);
+    float w = num::min(std::ceil(full.x) + 1.0f, left);
+    if (tm.measure(words, ts, w).y > full.y) w = left;
+    row.push_back(said(w));
+    if (!keys.empty()) row.push_back(std::move(chip));
+    return (h_list(std::move(row)) | gap(gap_w) | align(Align::center) | pad(t.spaced(5), px)
+            | bg(var::overlay) | border(t.stroke(1), t.border_strong) | radius(t.radius_small)
+            | shadow(14.0f, colors::black.fade(0.30f), {0.0f, 5.0f}, -3.0f)
+            | starting(opacity(0.0f), translate(0.0f, -3.0f)) | transition()
+            | role(a11y::Role::text)).build();
+}
 }  // namespace detail
 
 /// A jaal program mayag can draw: `static Node view(const Model&)`.
@@ -2223,10 +2260,16 @@ class window_host {
     /// The tree is searched for `id` alone, and a tooltip is asked of the
     /// nodes on the way back up from it: this runs every frame the pointer
     /// is over anything, and asking each node of the tree for its tooltip
-    /// as well was a second cache line of every node's style.
-    [[nodiscard]] static const Node* tooltip_owner(const Node& root, std::uint64_t id) {
+    /// as well was a second cache line of every node's style. A memo subtree
+    /// that came back as it was is known by its ids (MemoCache::Entry::ids):
+    /// one that does not hold `id` is passed by -- a terminal's rows, each
+    /// a handful of nodes with no id among them, were walked every frame.
+    [[nodiscard]] static const Node* tooltip_owner(const Node& root, std::uint64_t id, const MemoCache* memos = nullptr) {
         const Node* best = nullptr;
         const auto walk = [&](const auto& self, const Node& n) -> bool {
+            if (memos != nullptr && n.memo_reused())
+                if (const auto* e = memos->find(n.memo_key()); e != nullptr && e->has_cascaded && !std::binary_search(e->ids.begin(), e->ids.end(), id))
+                    return false;
             bool found = n.style().id == id;
             for (auto k = n.children().begin(); !found && k != n.children().end(); ++k) found = self(self, *k);
             if (found && best == nullptr && !n.style().tooltip.empty()) best = &n;
@@ -2247,7 +2290,7 @@ class window_host {
         const std::uint64_t hov = input_.pressed() != 0 ? 0 : input_.hovered();
         const Node* owner = nullptr;
         if (hov != 0) {
-            owner = tooltip_owner(tree_, hov);
+            owner = tooltip_owner(tree_, hov, memo_on_ ? &memos_ : nullptr);
             if (owner == nullptr)
                 for (const auto& o : overlays_.items())
                     if ((owner = tooltip_owner(o.content, hov)) != nullptr) break;
@@ -2265,20 +2308,8 @@ class window_host {
         if (!tip_shown_ && time_ - tip_since_ < (warm ? 0.0 : tip_delay)) { tip_waiting_ = true; return; }
         tip_shown_ = true;
         tip_last_ = time_;
-        const Theme& t = theme_;
         const Style& st = owner->style();
-        Node body = (h(text_owned(st.tooltip) | font(t.font_size * 0.86f) | fg(var::text_primary) | wrap_text
-                           | line_height(1.3f) | shrink() | min_size(0, 0),
-                       when(!st.tooltip_keys.empty(),
-                            node((text_owned(st.tooltip_keys) | font(t.font_size * 0.78f) | monospace
-                                  | fg(var::text_disabled) | pad(1, 5) | border(t.stroke(1), t.border)
-                                  | radius(t.rounded(3))).build())))
-                     | gap(t.spaced(8)) | align(Align::center) | pad(t.spaced(5), t.spaced(9))
-                     | max_size(380.0f, 200.0f)
-                     | bg(var::overlay) | border(t.stroke(1), t.border_strong) | radius(t.radius_small)
-                     | shadow(14.0f, colors::black.fade(0.30f), {0.0f, 5.0f}, -3.0f)
-                     | starting(opacity(0.0f), translate(0.0f, -3.0f)) | transition()
-                     | role(a11y::Role::text)).build();
+        Node body = ::mayag::detail::tooltip_card(theme_, st.tooltip, st.tooltip_keys, size_, bindings_->measurer);
         overlays_.add(Overlay{.content = std::move(body), .id = 0x7F00'0000'0000'0001ull, .anchor_id = anchor,
                               .placement = Placement::below_start, .dismiss = Dismiss::never, .offset = 6.0f,
                               .layer = 1000, .passthrough = true});
@@ -2568,6 +2599,7 @@ class window_host {
             const bool owed = std::exchange(glyphs_owed_, false);
             if (memo_on_ && !cfg_.debug_bounds) {
                 paint_cache_.begin_frame(frame_counter_, owed ? ~0ull : atlas_epoch());
+                paint_cache_.set_verify(verify_paint_);
                 po.cache = &paint_cache_;
             }
             render::paint(tree_, draws_, po);
@@ -2800,8 +2832,9 @@ class window_host {
         if constexpr (platform::has<W, platform::cap::counts_skipped_frames>) skipped = window_.frames_skipped();
         const auto ms = std::exchange(memos_.stats, {});
         const auto ps = std::exchange(paint_cache_.stats, {});
-        ::mayag::diag::say("mayag: paint cache hits %llu  misses %llu\n", static_cast<unsigned long long>(ps.hits),
-                     static_cast<unsigned long long>(ps.misses));
+        ::mayag::diag::say("mayag: paint cache hits %llu  misses %llu%s\n", static_cast<unsigned long long>(ps.hits),
+                     static_cast<unsigned long long>(ps.misses),
+                     verify_paint_ ? ("  replays that were not what is painted now: " + std::to_string(ps.wrong)).c_str() : "");
         ::mayag::diag::say("mayag: memo hits %llu  misses: new %llu, taken %llu, unready %llu, hover %llu\n",
                      static_cast<unsigned long long>(ms.hits), static_cast<unsigned long long>(ms.miss_new),
                      static_cast<unsigned long long>(ms.miss_taken), static_cast<unsigned long long>(ms.miss_unready),
@@ -2819,6 +2852,8 @@ class window_host {
     render::PaintCache  paint_cache_{};
     // MAYAG_MEMO=0 turns memo() off (to check it changes nothing).
     bool memo_on_ = [] { const char* e = std::getenv("MAYAG_MEMO"); return e == nullptr || *e != '0'; }();
+    // MAYAG_VERIFY_PAINT=1: every replay is checked against the subtree painted anew (PaintCache::set_verify).
+    bool verify_paint_ = [] { const char* e = std::getenv("MAYAG_VERIFY_PAINT"); return e != nullptr && *e != '\0' && *e != '0'; }();
     std::uint64_t       interaction_reads_ = 0;
     // The world lane: one worker for every world effect, in order, so I/O
     // never runs on the UI thread. Made on first use; drained by release().

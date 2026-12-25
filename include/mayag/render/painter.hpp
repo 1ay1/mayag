@@ -9,11 +9,13 @@
 // Borders paint AFTER children so a clipped child never covers its parent's
 // border; inner shadows paint after children for the same reason.
 
+#include "../core/diag.hpp"
 #include "../layout/text_metrics.hpp"
 #include "../scene/cascade.hpp"
 #include "../scene/node.hpp"
 #include "draw_list.hpp"
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -156,7 +158,12 @@ class PaintCache {
     }
     [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
     [[nodiscard]] std::uint64_t epoch() const noexcept { return atlas_epoch_; }
-    struct Stats { std::uint64_t hits = 0, misses = 0; } stats;
+    struct Stats { std::uint64_t hits = 0, misses = 0, wrong = 0; } stats;
+    /// Check every replay against the subtree painted anew where it is
+    /// replayed (MAYAG_VERIFY_PAINT=1): a recording that is not what the
+    /// subtree paints now is told (diag) and counted in stats.wrong. What
+    /// is drawn is the replay either way.
+    void set_verify(bool on) noexcept { verify_ = on; }
 
     /// Paint `n` (a reused memo root) into `dl`, replaying or recording.
     ///
@@ -169,7 +176,18 @@ class PaintCache {
     /// the recorded content still lies wholly inside it, checked per hit. So
     /// a terminal row beside a pane being dragged, under a terminal clip that
     /// changes every frame, still replays.
-    void paint(const Node& n, DrawList& dl, const PaintOptions& opts, float opacity, detail::Frame2 xf) {
+    ///
+    /// `reused`: the subtree came back from last frame as it was, and what
+    /// was recorded of it then is what it paints now. One that was built
+    /// or resolved anew this frame (its key may be one that was painted
+    /// before, under another hover) is painted and recorded, never
+    /// replayed -- recorded now, not when it first comes back: a row of
+    /// output was painted the frame it appeared and again the frame
+    /// after, to be recorded, and sent to the GPU both times. (And a frame
+    /// drew it as loose instances, the next as its groups: where a frame
+    /// planner runs out of text layers those are not the same pixels, and
+    /// nothing said the second frame changed any -- see FramePlan::fell_back.)
+    void paint(const Node& n, DrawList& dl, const PaintOptions& opts, float opacity, detail::Frame2 xf, bool reused = true) {
         const Rect at = xf.map(n.frame().scale(opts.dpi_scale));
         const Vec2 o = at.origin;
         const Vec2 whole{std::floor(o.x), std::floor(o.y)};
@@ -181,12 +199,13 @@ class PaintCache {
         mix(bd.x); mix(bd.y); mix(bd.z); mix(bd.w);
         const Rect cur = dl.clip();
         const bool bounded = cur.size.x < 1e8f && cur.size.y < 1e8f;
-        if (auto it = entries_.find(k); it != entries_.end()) {
+        if (auto it = reused ? entries_.find(k) : entries_.end(); it != entries_.end()) {
             Entry& e = it->second;
             const Vec2 d{whole.x - e.origin.x, whole.y - e.origin.y};
             const Rect moved{Vec2{e.bounds.origin.x + d.x, e.bounds.origin.y + d.y}, e.bounds.size};
             if (!bounded || e.bounds.size.x <= 0.0f || cur.intersect(moved) == moved) {
                 e.frame = frame_;
+                if (verify_) verify(n, dl, opts, opacity, xf, *e.rec, d);
                 dl.replay(e.rec, d);
                 ++stats.hits;
                 return;
@@ -217,6 +236,44 @@ class PaintCache {
     }
 
   private:
+    void verify(const Node& n, DrawList& dl, const PaintOptions& opts, float opacity, detail::Frame2 xf,
+                const DrawList::Recording& rec, Vec2 d) {
+        const DrawList::Mark m = dl.mark();
+        const std::size_t first = dl.size();
+        PaintOptions inner = opts;
+        inner.cache = nullptr;
+        detail::paint_node(n, dl, inner, opacity, xf);
+        const std::size_t now = dl.size() - first;
+        const auto f4 = [](const Vec4& v) { return std::array<double, 4>{v.x, v.y, v.z, v.w}; };
+        if (now != rec.instances.size()) {
+            ++stats.wrong;
+            ::mayag::diag::say("paint: a recording of %zu instances replayed for a subtree that paints %zu\n", rec.instances.size(), now);
+        } else {
+            for (std::size_t k = 0; k < now; ++k) {
+                Instance was = rec.instances[k];
+                DrawList::translate(was, d);
+                const Instance& is = dl.instances()[first + k];
+                // (a height worked out from two edges a thousand pixels down the
+                // window is not, to the last bit, the one worked out at the top)
+                const auto near = [](Vec4& a, const Vec4& b) {
+                    const float e = 1.0f / 128.0f;
+                    if (std::abs(a.x - b.x) <= e && std::abs(a.y - b.y) <= e && std::abs(a.z - b.z) <= e && std::abs(a.w - b.w) <= e) a = b;
+                };
+                near(was.rect, is.rect); near(was.axis, is.axis); near(was.radii, is.radii); near(was.params, is.params);
+                if (std::memcmp(&was, &is, sizeof(Instance)) == 0) continue;
+                ++stats.wrong;
+                const auto wr = f4(was.rect), ir = f4(is.rect), wc = f4(was.color), ic = f4(is.color), w2 = f4(was.color2), i2 = f4(is.color2);
+                ::mayag::diag::say("paint: instance %zu of %zu replayed is not what is painted now (moved by %g, %g): kind %u/%u  rect %g %g %g %g / %g %g %g %g  "
+                                   "colour %g %g %g %g / %g %g %g %g  colour2 %g %g %g %g / %g %g %g %g  flags %x/%x\n",
+                                   k, now, static_cast<double>(d.x), static_cast<double>(d.y), was.kind, is.kind,
+                                   wr[0], wr[1], wr[2], wr[3], ir[0], ir[1], ir[2], ir[3], wc[0], wc[1], wc[2], wc[3], ic[0], ic[1], ic[2], ic[3],
+                                   w2[0], w2[1], w2[2], w2[3], i2[0], i2[1], i2[2], i2[3], was.flags, is.flags);
+                break;
+            }
+        }
+        dl.rewind(m);
+    }
+    bool verify_ = false;
     struct Entry { std::shared_ptr<DrawList::Recording> rec; Vec2 origin{}; Rect bounds{}; std::uint64_t frame = 0; };
     std::unordered_map<std::uint64_t, Entry> entries_;
     std::uint64_t frame_ = 0, atlas_epoch_ = ~0ull;
@@ -230,9 +287,10 @@ namespace detail {
 
 inline void paint_node(const Node& node, DrawList& dl, const PaintOptions& opts,
                        float inherited_opacity, Frame2 xf) {
-    // A memo subtree reused from last frame paints what it painted then.
-    if (opts.cache != nullptr && node.memo_key() != 0 && node.memo_reused()) {
-        opts.cache->paint(node, dl, opts, inherited_opacity, xf);
+    // A memo subtree reused from last frame paints what it painted then;
+    // one that is new is recorded as it is painted.
+    if (opts.cache != nullptr && node.memo_key() != 0) {
+        opts.cache->paint(node, dl, opts, inherited_opacity, xf, node.memo_reused());
         return;
     }
     const Style& st = node.style();

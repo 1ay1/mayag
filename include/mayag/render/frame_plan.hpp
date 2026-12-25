@@ -58,7 +58,15 @@ struct PassStep {
 struct FramePlan {
     std::vector<PassStep> steps;
     std::vector<DrawRun>  runs;
-    void clear() { steps.clear(); runs.clear(); }
+    /// Some text ran out of layers (FramePlanner::max_text_layer) and is
+    /// drawn with the shapes, in their blend. WHICH text depends on how the
+    /// list is grouped, not only on what is in it: the same instances as
+    /// one recording's lines or as loose glyphs can come out a shade apart
+    /// at their edges. Two such frames are then not told apart by their
+    /// lists (render::damage) -- whoever presents boxes presents all of a
+    /// frame planned anew with this set, or after one that had it.
+    bool fell_back = false;
+    void clear() { steps.clear(); runs.clear(); fell_back = false; }
     [[nodiscard]] std::size_t passes() const noexcept {
         std::size_t n = 0;
         for (const auto& s : steps) n += s.kind != PassStep::Kind::capture;
@@ -122,6 +130,8 @@ class FramePlanner {
     /// What the last plan() cost (MAYAG_GPU_TRACE): groups and lone
     /// instances placed, wide boxes and tile entries compared with them.
     struct Stats { bool planned = false; std::uint32_t items = 0, wide_read = 0, tile_read = 0, tiles = 0; } stats;
+    /// The plan the last plan() returned.
+    [[nodiscard]] const FramePlan& last() const noexcept { return plan_; }
 
   private:
     struct Box { float x0 = 0, y0 = 0, x1 = 0, y1 = 0; };
@@ -380,7 +390,7 @@ class FramePlanner {
                     return static_cast<std::uint16_t>(need);
                 };
                 std::uint16_t L = place(text);
-                if (text && L > max_text_layer) L = place(false);   // draw with the shapes
+                if (text && L > max_text_layer) { L = place(false); plan_.fell_back = true; }   // draw with the shapes
                 ++stats.items;
 
                 put(L);

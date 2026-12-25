@@ -192,6 +192,7 @@ class DrawList {
         text_backdrop_ = Vec4{};
         backdrop_since_ = 0;
         covers_.clear();
+        cover_refs_.clear();
         cover_from_ = 0;
         cover_bound_ = Rect{};
     }
@@ -490,7 +491,8 @@ class DrawList {
     /// The batches and covers a replay of `rec` at `base` adds: the batching
     /// rule of push(), a run at a time. `moved`: its instances lie in the
     /// list as recorded, and are moved by `d` here.
-    void lay(const Recording& rec, Vec2 d, std::size_t base, bool moved, bool in_list) {
+    void lay(const Recording& rec, Vec2 d, std::size_t base, bool moved, bool in_list,
+             const std::shared_ptr<const Recording>* held = nullptr) {
         std::size_t at = base;
         for (const auto& r : rec.runs) {
             Rect clip = r.outer ? current_clip_ : r.clip;
@@ -506,6 +508,17 @@ class DrawList {
         if (!rec.covers.empty()) {
             const auto by = [&](Rect r) { r.origin.x += d.x; r.origin.y += d.y; return r; };
             cover_bound_ = covers_.size() == cover_from_ ? by(rec.bound) : cover_bound_.unite(by(rec.bound));
+            if (held != nullptr && rec.covers.size() > covers_copied) {
+                // A strip of thousands of bars the list does not even hold
+                // the instances of: its covers stay with it too, and the
+                // one put here for them all is their bound -- a glyph that
+                // meets it asks the recording (backdrop_for). They were
+                // copied and moved one by one for every frame the strip was
+                // drawn in, whether or not a glyph came near.
+                cover_refs_.push_back({covers_.size(), *held, d});
+                covers_.push_back(by(rec.bound));
+                return;
+            }
             const std::size_t c0 = covers_.size();
             covers_.insert(covers_.end(), rec.covers.begin(), rec.covers.end());
             if (d.x != 0.0f || d.y != 0.0f) for (std::size_t k = c0; k < covers_.size(); ++k) covers_[k] = by(covers_[k]);
@@ -586,6 +599,22 @@ class DrawList {
         return {instances_.size(), batches_.size(), covers_.size(), groups_.size(), spans_.size(), kept_.size(),
                 batches_.empty() ? 0u : batches_.back().count, tail_backdrop_, text_backdrop_, backdrop_since_, cover_from_, cover_bound_};
     }
+    /// The list as it stood at `m`: what was painted since is gone.
+    void rewind(const Mark& m) {
+        instances_.resize(m.instances);
+        batches_.resize(m.batches);
+        if (m.batches != 0) batches_.back().count = m.tail_count;
+        tail_backdrop_ = m.tail_backdrop;
+        covers_.resize(m.covers);
+        while (!cover_refs_.empty() && cover_refs_.back().at >= m.covers) cover_refs_.pop_back();
+        groups_.resize(m.groups);
+        spans_.resize(m.spans);
+        kept_.resize(m.kept);
+        text_backdrop_ = m.backdrop;
+        backdrop_since_ = m.backdrop_since;
+        cover_from_ = m.cover_from;
+        cover_bound_ = m.cover_bound;
+    }
     /// What was painted since `m`, recorded as `rec` (record_since), leaves
     /// the list again and is drawn from the recording: the list a replay of
     /// it at no offset makes. A subtree painted anew is then sent to the GPU
@@ -594,17 +623,7 @@ class DrawList {
     /// keeps none away, or this recording may not stay).
     bool put_away(const Mark& m, const std::shared_ptr<Recording>& rec) {
         if (!away_on_ || !rec->stays || kept_.size() != m.kept || instances_.size() != m.instances + rec->instances.size()) return false;
-        instances_.resize(m.instances);
-        batches_.resize(m.batches);
-        if (m.batches != 0) batches_.back().count = m.tail_count;
-        tail_backdrop_ = m.tail_backdrop;
-        covers_.resize(m.covers);
-        groups_.resize(m.groups);
-        spans_.resize(m.spans);
-        text_backdrop_ = m.backdrop;
-        backdrop_since_ = m.backdrop_since;
-        cover_from_ = m.cover_from;
-        cover_bound_ = m.cover_bound;
+        rewind(m);
         replay(rec, Vec2{});
         return true;
     }
@@ -631,7 +650,7 @@ class DrawList {
         instances_.resize(base + rec->instances.size());   // KeepBytes: nothing is written there, and nothing reads it
         kept_.push_back(rec);
         note_span(base, *rec, d, static_cast<std::uint32_t>(kept_.size()));
-        lay(*rec, d, base, false, false);
+        lay(*rec, d, base, false, false, &kept_.back());
     }
     /// Move an instance by whole device pixels: its rect and a line's
     /// endpoints (the only absolute coordinates it holds; gradient axes are
@@ -1236,6 +1255,13 @@ class DrawList {
     std::vector<Rect>     covers_;
     std::size_t           cover_from_ = 0;
     Rect                  cover_bound_{};   ///< of covers_[cover_from_ ..]
+    /// A recording's covers from this many on are not copied into covers_
+    /// when the recording stays away: see lay().
+    static constexpr std::size_t covers_copied = 16;
+    /// covers_[at] stands for all of `rec`'s covers moved by `d` (it is
+    /// their bound). In rising `at`.
+    struct CoverRef { std::size_t at; std::shared_ptr<const Recording> rec; Vec2 d; };
+    std::vector<CoverRef> cover_refs_;
 
     void note_cover(const Instance& o) {
         // Always kept, even while no backdrop is known: the painter clears
@@ -1256,8 +1282,22 @@ class DrawList {
     [[nodiscard]] Vec4 backdrop_for(const Rect& dst) const noexcept {
         if (text_backdrop_.w < 0.5f) return Vec4{};
         if (covers_.size() == cover_from_ || !cover_bound_.intersects(dst)) return text_backdrop_;   // the common case: O(1)
-        for (std::size_t k = cover_from_; k < covers_.size(); ++k)
-            if (covers_[k].intersects(dst)) return Vec4{};
+        for (std::size_t k = cover_from_; k < covers_.size(); ++k) {
+            if (!covers_[k].intersects(dst)) continue;
+            if (!cover_refs_.empty()) {
+                const auto it = std::lower_bound(cover_refs_.begin(), cover_refs_.end(), k,
+                                                 [](const CoverRef& r, std::size_t at) { return r.at < at; });
+                if (it != cover_refs_.end() && it->at == k) {   // the bound of many: any of them?
+                    bool hit = false;
+                    for (Rect r : it->rec->covers) {
+                        r.origin.x += it->d.x; r.origin.y += it->d.y;
+                        if (r.intersects(dst)) { hit = true; break; }
+                    }
+                    if (!hit) continue;
+                }
+            }
+            return Vec4{};
+        }
         return text_backdrop_;
     }
 };

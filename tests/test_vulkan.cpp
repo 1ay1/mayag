@@ -542,7 +542,7 @@ int main() {
         const auto glyph_at = [](DrawList& dl, float x, float y) {
             dl.glyph(Rect{Vec2{x, y}, Vec2{8, 12}}, Rect{Vec2{0, 0}, Vec2{0.01f, 0.01f}}, rgb<0xFFFFFF>);
         };
-        bool once = true, order = true, classes = true;
+        bool once = true, order = true, classes = true, told = true;
         std::size_t grouped = 0, entries = 0;
         for (int round = 0; round < 300 && once && order && classes; ++round) {
             // recordings as a painter makes them: rows of text (some on cell
@@ -610,6 +610,7 @@ int main() {
             const auto& pl = planner.plan(dl, 400, 400, true);
             std::vector<int> at(in.size(), -1);
             int pos = 0;
+            bool fell = false;
             for (const auto& st : pl.steps)
                 for (std::uint32_t r = st.runs_begin; r < st.runs_end; ++r)
                     for (std::uint32_t k = 0; k < pl.runs[r].count; ++k) {
@@ -618,8 +619,9 @@ int main() {
                         at[i] = pos++;
                         // a shape never draws through the text view; a glyph only with the shapes past the last text layer
                         if (st.kind == render::PassStep::Kind::text) classes = classes && text(i);
-                        else if (text(i)) classes = classes && pl.passes() > render::FramePlanner::max_text_layer;
+                        else if (text(i)) { classes = classes && pl.passes() > render::FramePlanner::max_text_layer; fell = true; }
                     }
+            told = told && (!fell || pl.fell_back);
             // (one its clip hides altogether may be left out)
             for (std::size_t i = 0; i < in.size(); ++i) {
                 const auto b = box(i);
@@ -640,6 +642,7 @@ int main() {
         check(once, "with groups: every instance that shows is drawn exactly once");
         check(order, "with groups: of two instances that overlap, the later draws later (300 random frames)");
         check(classes, "with groups: glyphs in text passes, shapes in shape passes");
+        check(told, "with groups: a plan that draws a glyph with the shapes says so (fell_back: no boxes for that frame)");
 
         // a terminal: every row replayed, each its backgrounds then its text -- still two passes
         std::vector<DrawList::Recording> rows(40);

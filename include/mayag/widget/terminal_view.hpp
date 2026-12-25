@@ -417,21 +417,44 @@ template <ControlContext C>
             return cr_v;
         };
         int c0 = 0;
+        // A cell's ink is worked out from its own style and the theme's
+        // alone unless a selection or a match lies on the row -- and a
+        // row's cells are runs of one style. The last one's ink is the
+        // next one's when both are styled alike: each cell of a row was
+        // put through bold, contrast and veil to learn it is the colour of
+        // the cell before it.
+        const bool row_spans = [&] {
+            for (const auto& sp : g.matches) if (sp.row == r) return true;
+            for (const auto& sp : g.selection) if (sp.row == r) return true;
+            return false;
+        }();
+        struct FgMemo {
+            bool on = false, default_fg = false, default_bg = false, fix_pair = false;
+            std::uint16_t flags = 0, link = 0;
+            std::uint32_t fg = 0, bg = 0;
+            Color<Srgb> out{};
+        } fg_memo;
         while (c0 < ncols) {
             const TermCell& a = row.cells[static_cast<std::size_t>(c0)];
-            const auto fg_of = [&](const TermCell& cell, int col) {
+            const auto fg_of = [&](const TermCell& cell, int col) -> Color<Srgb> {
                 int mi = -1;
-                if (detail::in_spans(g.matches, r, col, &mi) && mi == g.current_match) return rgb_of(th.match_current_fg);
-                if (detail::in_spans(g.selection, r, col) && th.selection_fg != 0) return rgb_of(th.selection_fg);
+                if (row_spans) {
+                    if (detail::in_spans(g.matches, r, col, &mi) && mi == g.current_match) return rgb_of(th.match_current_fg);
+                    if (detail::in_spans(g.selection, r, col) && th.selection_fg != 0) return rgb_of(th.selection_fg);
+                }
                 const bool inv = (cell.flags & term_attr::inverse) != 0;
-                Color<Srgb> f = inv ? (cell.default_bg ? rgb_of(th.bg) : rgb_of(cell.bg))
-                                    : (cell.default_fg ? rgb_of(th.fg) : rgb_of(cell.fg));
-                f = bright(f, (cell.flags & term_attr::bold) != 0 && (cell.flags & term_attr::exact) == 0);
                 const bool faint = (cell.flags & term_attr::dim) != 0;
                 const bool shown = (cell.flags & term_attr::hidden) == 0;
                 // both colours the palette's (whichever way inverse swaps them): a pair the scheme made, not the program
                 const bool palette_pair = (cell.flags & (term_attr::rgb_fg | term_attr::rgb_bg)) == 0;
                 const bool fix_pair = th.distinguish > 1.0f && palette_pair && shown && !detail::drawn_shape(cell.text);
+                if (!row_spans && fg_memo.on && fg_memo.flags == cell.flags && fg_memo.link == cell.link &&
+                    fg_memo.default_fg == cell.default_fg && fg_memo.default_bg == cell.default_bg &&
+                    fg_memo.fg == cell.fg && fg_memo.bg == cell.bg && fg_memo.fix_pair == fix_pair)
+                    return fg_memo.out;
+                Color<Srgb> f = inv ? (cell.default_bg ? rgb_of(th.bg) : rgb_of(cell.bg))
+                                    : (cell.default_fg ? rgb_of(th.fg) : rgb_of(cell.fg));
+                f = bright(f, (cell.flags & term_attr::bold) != 0 && (cell.flags & term_attr::exact) == 0);
                 if (faint || fix_pair || (th.min_contrast > 1.0f && shown)) {
                     const auto [has_bg, under] = cell_bg(col);
                     const Color<Srgb> b = has_bg ? under : rgb_of(th.bg);
@@ -454,7 +477,9 @@ template <ControlContext C>
                     }
                 }
                 if (cell.link != 0 && cell.link == g.hover_link) f = rgb_of(th.link);
-                return veiled(f);
+                f = veiled(f);
+                if (!row_spans) fg_memo = {true, cell.default_fg, cell.default_bg, fix_pair, cell.flags, cell.link, cell.fg, cell.bg, f};
+                return f;
             };
             const Color<Srgb> fa = fg_of(a, c0);
             int c1 = c0 + 1;

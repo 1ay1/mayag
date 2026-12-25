@@ -128,18 +128,26 @@ class MemoCache {
     void begin_frame(std::uint64_t frame) {
         frame_ = frame;
         ++turn_;   // nothing is taken yet (no pass over the entries to say so)
-        for (const auto& [ptr, key] : live_) {
-            if (ptr->memo_key() != key) continue;
-            auto it = entries_.find(key);
-            if (it == entries_.end() || !it->second.has_cascaded) continue;
-            it->second.laid_out = std::move(*ptr);
-            it->second.has_laid_out = true;
+        for (const Live& l : live_) {
+            if (l.node->memo_key() != l.key) continue;
+            // (the entry the cascade had in hand when it said so; looked up
+            // again only if one was forgotten since)
+            Entry* e = l.entry;
+            if (e == nullptr) {
+                auto it = entries_.find(l.key);
+                if (it == entries_.end()) continue;
+                e = &it->second;
+            }
+            if (!e->has_cascaded) continue;
+            e->laid_out = std::move(*l.node);
+            e->has_laid_out = true;
         }
         live_.clear();
     }
 
     /// After paint: forget subtrees nobody asked for this frame.
     void end_frame() {
+        for (Live& l : live_) if (l.entry != nullptr && l.entry->frame != frame_) l.entry = nullptr;   // (it goes, below)
         std::erase_if(entries_, [this](const auto& kv) { return kv.second.frame != frame_; });
         if (sites_.size() > 4096) std::erase_if(sites_, [this](const auto& kv) { return frame_ - kv.second.frame > 600; });
     }
@@ -188,10 +196,16 @@ class MemoCache {
         return true;
     }
 
-    void forget(std::uint64_t key) { entries_.erase(key); }
+    void forget(std::uint64_t key) {
+        for (Live& l : live_) if (l.key == key) l.entry = nullptr;
+        entries_.erase(key);
+    }
     /// Every stored subtree is stale: a font role now resolves to another
     /// face, so text measured and laid out before is the wrong size.
-    void forget_all() { entries_.clear(); }
+    void forget_all() {
+        for (Live& l : live_) l.entry = nullptr;
+        entries_.clear();
+    }
 
     /// Why memo() hit or missed, since the last reset (MAYAG_FRAMESTATS).
     struct Stats { std::uint64_t hits = 0, miss_new = 0, miss_taken = 0, miss_unready = 0, miss_interaction = 0; } stats;
@@ -233,8 +247,9 @@ class MemoCache {
         if (Entry* e = find(key)) e->animating = on;
     }
 
-    /// The memo node at `n` is part of this frame's tree.
-    void live(Node* n) { live_.emplace_back(n, n->memo_key()); }
+    /// The memo node at `n` is part of this frame's tree (`e`: its entry,
+    /// where the caller has it).
+    void live(Node* n, Entry* e = nullptr) { live_.push_back({n, n->memo_key(), e}); }
 
     /// `n` was just cascaded fresh: keep a copy and what it was resolved in.
     /// `env` carries everything but the interaction, which is restricted to
@@ -254,7 +269,7 @@ class MemoCache {
         e->cascaded.set_memo_reused(false);
         e->has_cascaded = true;
         e->env = env;
-        live(&n);
+        live(&n, e);
     }
 
     /// Interaction restricted to the subtree, as stored in an Env.
@@ -310,7 +325,8 @@ class MemoCache {
 
     std::unordered_map<std::uint64_t, Entry> entries_;
     std::unordered_map<std::uint64_t, Site> sites_;
-    std::vector<std::pair<Node*, std::uint64_t>> live_;
+    struct Live { Node* node; std::uint64_t key; Entry* entry; };
+    std::vector<Live> live_;
     std::uint64_t frame_ = 0;
     std::uint64_t turn_ = 0;   ///< begin_frame()s so far: what Entry::taken is told by
     struct ThemeId { Theme theme; std::uint64_t id = 0, frame = 0; };

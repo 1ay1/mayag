@@ -128,12 +128,18 @@ class PassMeasurer final : public TextMeasurer {
     // still need the parent extent, hence the resolve-with-fallback dance.
     const float explicit_w = L.width.resolve(c.max_width, num::inf);
     const float explicit_h = L.height.resolve(c.max_height, num::inf);
+    // The width the content has: never more than this node's own max_width.
+    // Measured against the parent's instead, a long text said it was one
+    // line, the clamp below narrowed the box, and arrange() wrapped it into
+    // three lines in a box one line tall (every long tooltip).
+    const float cap_w = num::max(L.max_width.resolve(c.max_width, num::inf), L.min_width.resolve(c.max_width, 0.0f));
+    const float outer_w = num::min(num::isfinite_or(explicit_w, c.max_width), cap_w);
 
     Vec2 content{};
 
     switch (node.kind()) {
         case NodeKind::text: {
-            const float avail = num::isfinite_or(explicit_w, c.max_width) - L.padding.horizontal();
+            const float avail = outer_w - L.padding.horizontal();
             content = tm.measure(node.text(), st.text, avail);
             break;
         }
@@ -152,12 +158,10 @@ class PassMeasurer final : public TextMeasurer {
             const float pad_cross = detail::cross_of(L.padding.total(), ax);
 
             const float avail_main =
-                num::isfinite_or(detail::main_of({explicit_w, explicit_h}, ax),
-                                 detail::main_of({c.max_width, c.max_height}, ax)) - pad_main;
+                (ax == Axis::horizontal ? outer_w : num::isfinite_or(explicit_h, c.max_height)) - pad_main;
 
             Constraints child_c = c;
-            if (num::is_inf(explicit_w)) child_c.max_width  -= L.padding.horizontal();
-            else                         child_c.max_width   = explicit_w - L.padding.horizontal();
+            child_c.max_width = outer_w - L.padding.horizontal();
             if (num::is_inf(explicit_h)) child_c.max_height -= L.padding.vertical();
             else                         child_c.max_height  = explicit_h - L.padding.vertical();
 

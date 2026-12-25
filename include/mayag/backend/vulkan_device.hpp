@@ -382,6 +382,13 @@ class VulkanDevice {
                     list, clear, swap_extent_.width, swap_extent_.height,
                     image_index < text_framebuffers_.size() ? text_framebuffers_[image_index] : nullptr);
         api_->EndCommandBuffer(cb);
+        // Text that ran out of layers is drawn another way, and which text
+        // that is can change with nothing in the list changing (FramePlan::
+        // fell_back): no boxes for a frame planned anew where that is so,
+        // or was in the frame shown before.
+        const bool fell_back = planner_.last().fell_back;
+        const bool plan_unsure = (planner_.stats.planned || std::exchange(planned_elsewhere_, false)) && (fell_back || shown_fell_back_);
+        shown_fell_back_ = fell_back;
 
         const vk::Flags wait_stage = vk::VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         // Binary semaphores (swapchain) plus every client timeline this frame
@@ -432,7 +439,7 @@ class VulkanDevice {
         // new one is all new to the compositor.
         vk::VkPresentRegionsKHR regions{};
         vk::VkPresentRegionKHR region{};
-        if (incremental_present_ && damage != nullptr && presented_on_swapchain_ && damage_on()) {
+        if (incremental_present_ && damage != nullptr && presented_on_swapchain_ && damage_on() && !plan_unsure) {
             present_rects_.clear();
             for (const render::DamageBox& d : *damage) {
                 const std::int32_t x0 = std::clamp<std::int32_t>(d.x0, 0, static_cast<std::int32_t>(swap_extent_.width));
@@ -467,9 +474,9 @@ class VulkanDevice {
             for (const DrawList::Span& s : list.spans()) { spanned += s.count; if (s.away != 0) away += s.count; }
             draws = draws_recorded_;
             const auto& ps = planner_.stats;
-            ::mayag::diag::say("gpu: fence %.2f  acquire %.2f  record %.2f  submit+present %.2f ms  (%zu inst: %zu in %zu groups, %zu in %zu spans, %zu kept; sent %zu + %zu; %zu draws; plan: %s %u placed, %u wide + %u in %u tiles read; changed: %s)\n",
+            ::mayag::diag::say("gpu: fence %.2f  acquire %.2f  record %.2f  submit+present %.2f ms  (%zu inst: %zu in %zu groups, %zu in %zu spans, %zu kept; sent %zu + %zu; %zu draws in %u passes; plan: %s %u placed, %u wide + %u in %u tiles read; changed: %s)\n",
                          fence_ms_, acquire_ms_, ms(t2, t3), ms(t3, tclk::now()), list.instances().size(),
-                         grouped, list.groups().size(), spanned, list.spans().size(), away, sent_list_, sent_kept_, draws,
+                         grouped, list.groups().size(), spanned, list.spans().size(), away, sent_list_, sent_kept_, draws, passes_recorded_,
                          ps.planned ? "new," : "kept,", ps.items, ps.wide_read, ps.tile_read, ps.tiles,
                          pi.pNext == nullptr ? "all" : (std::to_string(present_rects_.size()) + " boxes").c_str());
         }
@@ -541,6 +548,7 @@ class VulkanDevice {
         one_shot([&](vk::VkCommandBuffer cb) {
             record_pass(cb, off_fb_, off_image_, list, clear,
                         static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), off_text_fb_);
+            planned_elsewhere_ = true;   // the planner's last plan is no longer the window's
             // colour attachment -> transfer src, then copy to readback buffer
             barrier_image(cb, off_image_, vk::VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                           vk::VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -2776,6 +2784,7 @@ class VulkanDevice {
         bool from_kept = false;
         Vec2 pushed{};
         draws_recorded_ = 0;
+        passes_recorded_ = 0;
         const auto use = [&](bool kept, Vec2 d) {
             if (kept != from_kept) {
                 const vk::DeviceSize o0 = 0;
@@ -2810,6 +2819,16 @@ class VulkanDevice {
             }
         };
 
+        // What a command buffer has bound stays bound from one render pass
+        // to the next (both pipelines are of one layout, with the same
+        // dynamic state): the viewport, set 0, the viewport's push constant
+        // and the instances are bound once a frame, a pipeline when the
+        // pass draws with another. Each was set again for every pass -- a
+        // frame with a cursor over text is three -- and each is a call
+        // into the driver's cold memory.
+        vk::VkPipeline bound_pipe = nullptr;
+        bool bound_frame = false;
+        vk::VkDescriptorSet bound_tex = nullptr;
         auto begin = [&](vk::VkRenderPass rp, vk::VkFramebuffer target_fb, vk::VkPipeline pipe) {
             vk::VkRenderPassBeginInfo bi{};
             bi.sType = vk::VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -2817,9 +2836,15 @@ class VulkanDevice {
             bi.renderArea = {{0, 0}, {vw, vh}};
             bi.clearValueCount = 1; bi.pClearValues = &cv;
             api_->CmdBeginRenderPass(cb, &bi, vk::VK_SUBPASS_CONTENTS_INLINE);
+            ++passes_recorded_;
+            if (pipe != bound_pipe) {
+                api_->CmdBindPipeline(cb, vk::VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+                bound_pipe = pipe;
+            }
+            if (bound_frame) return;
+            bound_frame = true;
             vk::VkViewport vp{0, 0, static_cast<float>(vw), static_cast<float>(vh), 0.0f, 1.0f};
             api_->CmdSetViewport(cb, 0, 1, &vp);
-            api_->CmdBindPipeline(cb, vk::VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
             api_->CmdBindDescriptorSets(cb, vk::VK_PIPELINE_BIND_POINT_GRAPHICS, layout_,
                                         0, 1, &desc_set_, 0, nullptr);
             api_->CmdPushConstants(cb, layout_, vk::VK_SHADER_STAGE_VERTEX_BIT, 0,
@@ -2869,7 +2894,6 @@ class VulkanDevice {
             started = true;
             // Set 1 follows the batch's texture; rebinding only when it
             // changes keeps the common case (no images) at one bind.
-            vk::VkDescriptorSet bound_tex = nullptr;
             for (std::uint32_t r = step.runs_begin; r < step.runs_end; ++r) {
                 const render::DrawRun& run = plan.runs[r];
                 const vk::VkDescriptorSet want = tex_set_for(batches[run.batch].texture);
@@ -3273,6 +3297,9 @@ class VulkanDevice {
     Buffer kept_buf_{}; std::size_t kept_capacity_ = 0;  // in instances
     std::uint64_t kept_turn_ = 0;
     std::size_t sent_list_ = 0, sent_kept_ = 0, draws_recorded_ = 0;   // the last frame's, for MAYAG_GPU_TRACE
+    std::uint32_t passes_recorded_ = 0;
+    bool shown_fell_back_ = false;     // the plan of the frame last submitted had text drawn with the shapes
+    bool planned_elsewhere_ = false;   // render() planned a list since
     bool   holds_last_submit_ = false;   // instance_buf_ is the last submit()'s list, whole
     Buffer staging_buf_{}; void* staging_ptr_ = nullptr; std::size_t staging_size_ = 0;
 

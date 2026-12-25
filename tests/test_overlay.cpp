@@ -14,7 +14,9 @@
 
 #include <cmath>
 #include <cstdio>
+#include <iterator>
 #include <string>
+#include <vector>
 
 using namespace mayag;
 
@@ -182,6 +184,58 @@ int main() {
         const Rect r = overlay::resolve_within(Placement::below_start, caret, menu, area, 2.0f);
         check(r.bottom() <= caret.top() && r.top() >= area.top() && r.left() >= area.left() && r.right() <= area.right(),
               "within a node: it flips above the caret instead of covering what is below the node");
+    }
+
+    section("a tooltip's card holds its words");
+    {
+        // the words as they are DRAWN, at every scale: each glyph inside the card
+        auto stack = typo::system::default_stack();
+        const typo::StackMeasurer meas{*stack};
+        const typo::StackGlyphRenderer glyphs{*stack};
+        const char* words[] = {
+            "Close (esc)",
+            "hand \u00B7 nvim \u00B7 ~/Projects/hand/external/mayag/include/mayag/widget",
+            "APCA lightness contrast: 90 fluent text, 75 body text, 60 content, 45 large text, 30 the least for text",
+            "/home/ayush/Projects/hand/external/mayag/third_party/jaal/include/jaal/platform/display_clock_with_a_long_name.hpp",
+            "two\nlines",
+            "\u7AEF\u672B\u306E\u30BF\u30D6\u306E\u540D\u524D\u304C\u3068\u3066\u3082\u9577\u3044\u5834\u5408\u306F\u6298\u308A\u8FD4\u3055\u308C\u308B\u306F\u305A\u3067\u3059\u3002\u7AEF\u672B\u306E\u30BF\u30D6",
+        };
+        std::string endless;
+        for (int i = 0; i < 400; ++i) endless += "word" + std::to_string(i) + ' ';
+        std::vector<std::string> all(std::begin(words), std::end(words));
+        all.push_back(endless);
+        for (std::size_t n = 4; n < 90; n += 3) all.push_back(endless.substr(0, n));   // every length around the width it wraps at
+        int cards = 0;
+        std::string out;
+        for (const float fs : {11.0f, 13.0f, 16.0f, 22.0f})
+            for (const float dpi : {1.0f, 1.25f, 1.5f, 2.0f})
+                for (const Vec2 room : {Vec2{1600, 1000}, Vec2{300, 400}})
+                    for (const char* keys : {"", "ctrl shift w"})
+                        for (const std::string& s : all) {
+                            Theme th{};
+                            th.font_size = fs;
+                            Node card = detail::tooltip_card(th, s, keys, room, meas);
+                            const Vec2 natural = layout::measure(card, layout::Constraints{room.x, room.y}, meas);
+                            layout::arrange(card, overlay::resolve(Placement::below_start, Rect{40.3f, 20.6f, 60, 24}, natural, room, 6.0f), meas);
+                            DrawList dl;
+                            render::PaintOptions po{};
+                            po.dpi_scale = dpi; po.measurer = &meas; po.glyphs = &glyphs;
+                            render::paint(card, dl, po);
+                            const Rect f = card.frame().scale(dpi);
+                            ++cards;
+                            for (const Instance& i : dl.instances())
+                                if (i.kind == static_cast<std::uint32_t>(ShapeKind::glyph) && out.empty() &&
+                                    (i.rect.x < f.left() - 1 || i.rect.y < f.top() - 1 || i.rect.x + i.rect.z > f.right() + 1 || i.rect.y + i.rect.w > f.bottom() + 1))
+                                    out = "font " + std::to_string(fs) + " dpi " + std::to_string(dpi) + " keys '" + keys + "': " + s.substr(0, 60);
+                        }
+        check(out.empty(), std::to_string(cards) + " tooltips: every glyph drawn inside its card" + (out.empty() ? "" : " -- not: " + out));
+
+        // what was wrong underneath: a box narrower than its room by its own max_width
+        using namespace dsl;
+        const auto capped = (h(text_owned(endless.substr(0, 200)) | font(14.0f) | wrap_text | shrink() | min_size(0, 0)) | max_size(300.0f, 1e4f)).build();
+        const auto fixed = (h(text_owned(endless.substr(0, 200)) | font(14.0f) | wrap_text | shrink() | min_size(0, 0)) | width(300.0f)).build();
+        const layout::Constraints c{1600, 1000};
+        check(layout::measure(capped, c, meas).y == layout::measure(fixed, c, meas).y, "a box with a max_width is as tall as its text is at that width");
     }
 
     std::printf("\n%s  %d checks, %d failures\n",
