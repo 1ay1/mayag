@@ -103,8 +103,11 @@ inline constexpr int tip_lines = 12;
     };
     // No wider than its longest line, a pixel to spare -- where that breaks
     // the words as the full width does (at exactly the longest line's width
-    // they may break once more).
-    const TextStyle ts = said(left).style().text;
+    // they may break once more). Measured as the cascade leaves them: the
+    // theme's face reaches the words only there.
+    Node as_drawn = said(left);
+    cascade_static(as_drawn, t, room);
+    const TextStyle ts = as_drawn.style().text;
     const Vec2 full = tm.measure(words, ts, left);
     float w = num::min(std::ceil(full.x) + 1.0f, left);
     if (tm.measure(words, ts, w).y > full.y) w = left;

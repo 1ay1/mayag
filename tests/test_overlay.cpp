@@ -196,7 +196,7 @@ int main() {
             "Close (esc)",
             "hand \u00B7 nvim \u00B7 ~/Projects/hand/external/mayag/include/mayag/widget",
             "APCA lightness contrast: 90 fluent text, 75 body text, 60 content, 45 large text, 30 the least for text",
-            "/home/ayush/Projects/hand/external/mayag/third_party/jaal/include/jaal/platform/display_clock_with_a_long_name.hpp",
+            "/home/someone/Projects/hand/external/mayag/third_party/icons/include/icons/display/clock_with_a_long_name.hpp",
             "two\nlines",
             "\u7AEF\u672B\u306E\u30BF\u30D6\u306E\u540D\u524D\u304C\u3068\u3066\u3082\u9577\u3044\u5834\u5408\u306F\u6298\u308A\u8FD4\u3055\u308C\u308B\u306F\u305A\u3067\u3059\u3002\u7AEF\u672B\u306E\u30BF\u30D6",
         };
@@ -229,6 +229,33 @@ int main() {
                                     out = "font " + std::to_string(fs) + " dpi " + std::to_string(dpi) + " keys '" + keys + "': " + s.substr(0, 60);
                         }
         check(out.empty(), std::to_string(cards) + " tooltips: every glyph drawn inside its card" + (out.empty() ? "" : " -- not: " + out));
+
+        // ... and no wider than they need, whichever face the theme gives them
+        // (two faces of known widths: the machine may have only one)
+        struct TwoFaces final : layout::TextMeasurer {
+            float advance(std::string_view s, const TextStyle& st) const override {
+                return static_cast<float>(s.size()) * (st.family == FontFamily::mono ? 8.0f : 5.0f);
+            }
+            Vec2 measure(std::string_view s, const TextStyle& st, float max_width) const override {
+                const float w = advance(s, st);
+                return {num::min(w, max_width), w > max_width ? 40.0f : 20.0f};
+            }
+            float ascent(const TextStyle&) const override { return 10.0f; }
+        };
+        const TwoFaces two;
+        const std::string said = "a copy of this scheme, as your own";
+        for (const FontFamily face : {FontFamily::ui, FontFamily::mono}) {
+            Theme th{};
+            th.font_family = face;
+            const Vec2 room{1600, 1000};
+            Node card = detail::tooltip_card(th, said, "", room, two);
+            cascade_static(card, th, room);
+            TextStyle ts{};
+            ts.family = face;
+            const float spare = layout::measure(card, layout::Constraints{room.x, room.y}, two).x - 2.0f * th.spaced(9) - two.advance(said, ts);
+            check(spare >= 0.0f && spare < 4.0f, std::string{"a tooltip's card is as wide as its words in the theme's face ("} +
+                  (face == FontFamily::ui ? "ui" : "mono") + "): " + std::to_string(spare) + " px to spare");
+        }
 
         // what was wrong underneath: a box narrower than its room by its own max_width
         using namespace dsl;
