@@ -689,6 +689,12 @@ if(MAYAG_BUILD_TESTS)
     target_compile_options(mayag_overlay_tests PRIVATE ${MAYAG_WARNINGS})
     add_test(NAME mayag_overlay_tests COMMAND mayag_overlay_tests)
 
+    # A box laid over a scrolled list covers it: pixels, the GPU plan, the GPU.
+    add_executable(mayag_overlay_order_tests tests/test_overlay_order.cpp)
+    target_link_libraries(mayag_overlay_order_tests PRIVATE mayag)
+    target_compile_options(mayag_overlay_order_tests PRIVATE ${MAYAG_WARNINGS})
+    add_test(NAME mayag_overlay_order_tests COMMAND mayag_overlay_order_tests)
+
     # Editing must operate on graphemes, not codepoints.
     add_executable(mayag_text_edit_tests tests/test_text_edit.cpp)
     target_link_libraries(mayag_text_edit_tests PRIVATE mayag)

@@ -103,9 +103,7 @@ void scales(const char* what, Build build) {
 /// Paint: glyphs under nested backdrops (a list of cards, each with its own
 /// text backdrop, inside one window), at N and 8N. Linear means ~8x time;
 /// the quadratic bugs were 64x and worse.
-double paint_ms(int cards) {
-    DrawList dl;
-    const auto t0 = std::chrono::steady_clock::now();
+void paint_cards(DrawList& dl, int cards) {
     dl.fill_rect(Rect{0, 0, 2000, 20000}, rgb<0x101010>);
     dl.set_text_backdrop(rgb<0x101010>);
     for (int i = 0; i < cards; ++i) {
@@ -117,6 +115,16 @@ double paint_ms(int cards) {
             dl.glyph(Rect{static_cast<float>(g) * 9.0f, y + 6.0f, 8, 14}, Rect{0, 0, 1, 1}, rgb<0xEEEEEE>);
         dl.restore_text_backdrop(outer);
     }
+}
+/// The time to paint `cards` into a list that has held them before, as a
+/// frame's list has: what is timed is the painting, not the allocator. (A
+/// fresh list of 84 MB is mapped page by page from the kernel and one of 10
+/// MB comes back out of the heap, so on a runner where a page fault is dear
+/// eight times the cards read as fifty-eight times the time.)
+double paint_ms(DrawList& dl, int cards) {
+    dl.clear();
+    const auto t0 = std::chrono::steady_clock::now();
+    paint_cards(dl, cards);
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 }  // namespace
@@ -146,11 +154,15 @@ int main() {
     scales("code_view", code_at);
     // Both sizes are far past the caches (82k and 656k commands), so the ratio
     // is the algorithm's and not the machine's: 500 against 4000 cards put the
-    // small list in L2 and the big one out of it, and a loaded runner read 24x
-    // for a linear list. Best of a few: noise only ever adds.
+    // small list in L2 and the big one out of it. Best of a few: noise only ever adds.
     double small = 1e9, big = 1e9;
-    for (int r = 0; r < 7; ++r) { small = std::min(small, paint_ms(2000)); big = std::min(big, paint_ms(16000)); }
-    check(big < small * 32.0, "DrawList: 8x the cards costs " + std::to_string(big / std::max(small, 1e-6)).substr(0, 4) +
+    {
+        DrawList few, many;
+        paint_cards(few, 2000);     // their storage, once
+        paint_cards(many, 16000);
+        for (int r = 0; r < 7; ++r) { small = std::min(small, paint_ms(few, 2000)); big = std::min(big, paint_ms(many, 16000)); }
+    }
+    check(big < small * 24.0, "DrawList: 8x the cards costs " + std::to_string(big / std::max(small, 1e-6)).substr(0, 4) +
                                   "x the time (linear ~8x; the quadratic bugs were 64x+)");
     std::printf("%s  %d checks, %d failures\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;

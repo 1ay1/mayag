@@ -139,12 +139,21 @@ struct Hammer {
 
     static Sub subscribe(const Model& m) {
         // Fast, to keep the window between "stop checked" and "sent" wide, but
-        // with a yield every 64 sends so a slow (TSAN) loop isn't buried.
+        // with a pause every 64 sends so a slow (TSAN) loop isn't buried: a
+        // yield there, on a runner with fewer cores than threads, came straight
+        // back, the loop's fold of what was pending never reached the end of
+        // it, and the job was killed at ten minutes (fold_pending, under the
+        // first Bump). Under TSan the producer sleeps instead: 64 000 a second
+        // at most, which the slowest loop folds.
         return Sub::stream("hammer:" + std::to_string(m.epoch),
                            [](mayag::Sink<Msg> out, std::stop_token st, int e) {
             for (int i = 0; !st.stop_requested(); ++i) {
                 (void)out.send(Value{e});
+#if defined(__SANITIZE_THREAD__)
+                if ((i & 63) == 63) std::this_thread::sleep_for(1ms);
+#else
                 if ((i & 63) == 63) std::this_thread::yield();
+#endif
             }
         }, m.epoch);
     }

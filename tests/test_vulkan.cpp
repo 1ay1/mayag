@@ -502,7 +502,7 @@ int main() {
             }
             const auto& in = dl.instances();
             const auto box = [&](std::size_t i) {
-                const float pad = kernel::quad_pad(in[i].kind, in[i].flags, in[i].params.x);
+                const float pad = ink_pad(in[i]);
                 const float x0 = std::max(in[i].rect.x - pad, 0.0f), y0 = std::max(in[i].rect.y - pad, 0.0f);
                 return std::array<float, 4>{x0, y0, std::min(in[i].rect.x + in[i].rect.z + pad, 400.0f), std::min(in[i].rect.y + in[i].rect.w + pad, 400.0f)};
             };
@@ -596,7 +596,7 @@ int main() {
             for (std::uint32_t b = 0; b < dl.batches().size(); ++b)
                 for (std::uint32_t k = 0; k < dl.batches()[b].count; ++k) batch[dl.batches()[b].first + k] = b;
             const auto box = [&](std::size_t i) {
-                float pad = kernel::quad_pad(in[i].kind, in[i].flags, in[i].params.x);
+                float pad = ink_pad(in[i]);
                 if (in[i].kind == static_cast<std::uint32_t>(ShapeKind::backdrop)) pad = kernel::backdrop_reach(in[i].params.x);
                 std::array<float, 4> r{in[i].rect.x - pad, in[i].rect.y - pad, in[i].rect.x + in[i].rect.z + pad, in[i].rect.y + in[i].rect.w + pad};
                 const Rect& c = dl.batches()[batch[i]].clip;

@@ -140,6 +140,37 @@ inline constexpr std::uint32_t glyph_lcd         = kernel::FLAG_GLYPH_LCD;
 inline constexpr std::uint32_t glyph_linear      = kernel::FLAG_GLYPH_LINEAR;
 }  // namespace instance_flags
 
+/// How far past its rect an instance can leave INK, in px: what decides
+/// whether two instances share a pixel, and so whether the order they are
+/// drawn in can be seen. (kernel::quad_pad is how far its QUAD reaches --
+/// what a rasteriser must visit; every backend drops a fragment whose
+/// coverage is under 0.001, so a quad's skirt with no coverage is nothing.)
+///
+///   * a coverage glyph has none: its bitmap holds its own antialiasing and
+///     the skirt is empty by definition (kernel::glyph_coverage);
+///   * a plain rectangle on whole pixels has none: the pixels of its skirt
+///     have their centres half a pixel outside it, where the exact area
+///     coverage (kernel::shape_edge_coverage) is zero;
+///   * anything else may ramp across the skirt: the quad's own reach.
+///
+/// A frame planner that took the quad's reach for the ink's put each row of
+/// a terminal above the row before -- its background's skirt on the text
+/// over it, a pixel of nothing -- a layer and a render pass per row until
+/// the layers ran out: a screen of coloured cells was seventeen passes
+/// where two draw the same pixels.
+[[nodiscard]] inline float ink_pad(const Instance& i) noexcept {
+    const auto kind = static_cast<ShapeKind>(i.kind);
+    if (kind == ShapeKind::glyph && (i.flags & instance_flags::glyph_sdf) == 0) return 0.0f;
+    constexpr std::uint32_t only_ink = instance_flags::gradient | instance_flags::gradient_radial | instance_flags::gradient_angular |
+                                       instance_flags::gradient_srgb;
+    const auto whole = [](float v) { return v == std::floor(v); };
+    if (kind == ShapeKind::rounded_box && (i.flags & ~only_ink) == 0 &&
+        i.radii.x == 0.0f && i.radii.y == 0.0f && i.radii.z == 0.0f && i.radii.w == 0.0f && i.params.x == 0.0f && i.params.y == 0.0f &&
+        whole(i.rect.x) && whole(i.rect.y) && whole(i.rect.z) && whole(i.rect.w))
+        return 0.0f;
+    return kernel::quad_pad(i.kind, i.flags, i.params.x);
+}
+
 /// A contiguous run of instances sharing render state.
 struct Batch {
     std::uint32_t first = 0;
@@ -233,7 +264,7 @@ class DrawList {
     /// Instances that lie together in the list and belong together on the
     /// screen: [first, first + count) are of one batch and one kind -- a line
     /// of plain glyphs (`text`), or many shapes in a row (a minimap's bars, a
-    /// chart's points) -- inside this box (each one's quad with its skirt). A
+    /// chart's points) -- inside this box (each one's ink: ink_pad). A
     /// frame planner places the group, not each of its instances.
     struct Group { std::uint32_t first = 0, count = 0; float x0 = 0, y0 = 0, x1 = 0, y1 = 0; bool text = false; };
     /// Shapes are grouped from this many on: fewer are placed one by one,
@@ -376,6 +407,7 @@ class DrawList {
                                       [](const Group& x, std::size_t f) { return x.first < f; });
         for (const auto& r : out.runs) {
             Group g{};
+            float line0 = 0.0f, line1 = 0.0f;   // the group's rows, skirts included: what "on one line" is told by
             const auto flush = [&] { if (g.count >= (g.text ? 2u : group_shapes_from)) out.groups.push_back(g); g = {}; };
             for (std::size_t k = at; k < at + r.count; ++k) {
                 while (known != groups_.end() && known->first < first + k) ++known;
@@ -396,14 +428,20 @@ class DrawList {
                 const float x0 = i.rect.x - pad, y0 = i.rect.y - pad, x1 = i.rect.x + i.rect.z + pad, y1 = i.rect.y + i.rect.w + pad;
                 if (!any) { out.x0 = x0; out.y0 = y0; out.x1 = x1; out.y1 = y1; any = true; }
                 else { out.x0 = std::min(out.x0, x0); out.y0 = std::min(out.y0, y0); out.x1 = std::max(out.x1, x1); out.y1 = std::max(out.y1, y1); }
-                // text: while it stays on the line so far; shapes: while they follow one another
-                if (g.count != 0 && g.text == text && (!text || (y0 < g.y1 && y1 > g.y0))) {
+                // text: while it stays on the line so far; shapes: while they follow one another.
+                // (A line's glyphs need not share a row of pixels -- a quote and an underscore --
+                // so the line is told by their quads, as it always was; its box is their ink.)
+                const float ink = ink_pad(i);
+                const float ix0 = i.rect.x - ink, iy0 = i.rect.y - ink, ix1 = i.rect.x + i.rect.z + ink, iy1 = i.rect.y + i.rect.w + ink;
+                if (g.count != 0 && g.text == text && (!text || (y0 < line1 && y1 > line0))) {
                     ++g.count;
-                    g.x0 = std::min(g.x0, x0); g.y0 = std::min(g.y0, y0); g.x1 = std::max(g.x1, x1); g.y1 = std::max(g.y1, y1);
+                    g.x0 = std::min(g.x0, ix0); g.y0 = std::min(g.y0, iy0); g.x1 = std::max(g.x1, ix1); g.y1 = std::max(g.y1, iy1);
+                    line0 = std::min(line0, y0); line1 = std::max(line1, y1);
                     continue;
                 }
                 flush();
-                g = {static_cast<std::uint32_t>(k), 1, x0, y0, x1, y1, text};
+                g = {static_cast<std::uint32_t>(k), 1, ix0, iy0, ix1, iy1, text};
+                line0 = y0; line1 = y1;
             }
             flush();
             at += r.count;

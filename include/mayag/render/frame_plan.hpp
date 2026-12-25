@@ -175,12 +175,13 @@ class FramePlanner {
         }
     }
 
-    /// Pixels an instance can touch, conservatively: the quad the vertex
-    /// shader emits (1 px antialiasing skirt, a drop shadow's blur reach),
-    /// intersected with its batch clip and the target.
+    /// Pixels an instance can leave ink on, conservatively: its rect and
+    /// what of its skirt can hold coverage (ink_pad: an antialiased edge's
+    /// ramp, a drop shadow's blur reach; nothing for a glyph or a rectangle
+    /// on whole pixels), intersected with its batch clip and the target.
     [[nodiscard]] static Box bounds(const Instance& in, const Batch& b, std::uint32_t vw, std::uint32_t vh) noexcept {
         const auto kind = static_cast<ShapeKind>(in.kind);
-        float pad = kernel::quad_pad(in.kind, in.flags, in.params.x);
+        float pad = ink_pad(in);
         if (kind == ShapeKind::backdrop) pad = kernel::backdrop_reach(in.params.x);
         return clipped(Box{in.rect.x - pad, in.rect.y - pad, in.rect.x + in.rect.z + pad, in.rect.y + in.rect.w + pad}, b, vw, vh);
     }

@@ -31,6 +31,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -359,10 +361,51 @@ template <ControlContext C>
         if constexpr (requires { c.memoize_with(memo_fp, memo_ia, std::uint64_t{}, key, build); }) return c.memoize_with(memo_fp, memo_ia, 0, key, build);
         else return memo(key, build);
     };
+    // A row is two subtrees: what lies under its text (its mark, its cells'
+    // backgrounds, the characters drawn as geometry) and its text (glyphs,
+    // decorations) -- and the screen is every row's first half, then every
+    // row's second. Row by row, each background lay over the row before: a
+    // descender that reaches a pixel into the next cell was cut off where
+    // that cell had a colour and showed where it had none, and whoever plans
+    // the frame for a GPU had to keep that order -- row 2's backgrounds above
+    // row 1's text, its text above those -- a layer and a render pass a row
+    // until the layers ran out: a screen of coloured cells (an editor with a
+    // theme, a file manager) was seventeen passes, planned anew and presented
+    // whole each frame. Backgrounds under all the text is two passes, and no
+    // glyph is cut by a neighbour's colour. One walk of the row's cells makes
+    // both halves (`build`: the half not asked for is kept for the other's
+    // memo, which misses when this one does -- their keys differ by a word).
+    // A row with nothing under its text -- most rows of a shell -- is one
+    // subtree, as it always was: `under_of` remembers which rows those are.
+    const bool halves = o.layer == TermViewOptions::Layer::all;
+    // row key -> has it an under half? What a key says of its row never
+    // changes (the key is everything the row draws from), so this is known
+    // from the frame the row was built on. Two generations: the rows in view
+    // are asked for every frame and move to the newer one, the rest go.
+    struct UnderOf {
+        std::unordered_map<std::uint64_t, bool> now, before;
+        [[nodiscard]] std::optional<bool> find(std::uint64_t k) {
+            if (const auto it = now.find(k); it != now.end()) return it->second;
+            const auto it = before.find(k);
+            if (it == before.end()) return std::nullopt;
+            const bool v = it->second;
+            put(k, v);
+            return v;
+        }
+        void put(std::uint64_t k, bool v) {
+            if (now.size() >= 1024) { before.swap(now); now.clear(); }
+            now[k] = v;
+        }
+    };
+    static thread_local UnderOf under_of;
+    std::vector<Node> text_halves;
+    if (halves) text_halves.reserve(static_cast<std::size_t>(std::max(nrows, 0)));
     for (int r = 0; r < nrows; ++r) {
         const auto& row = g.lines[static_cast<std::size_t>(r)];
         constexpr float y = 0.0f;   // the row's own top: it is placed below (Node::place_at)
-        Node row_node = row_memo(row_key(r, row), [&]() -> Node {
+        const std::uint64_t key = row_key(r, row);
+        std::optional<Node> spare_under, spare_text;
+        const auto build = [&](TermViewOptions::Layer part) -> Node {
         layers.clear();
         const int ncols = std::min(g.cols, static_cast<int>(row.cells.size()));
 
@@ -514,7 +557,7 @@ template <ControlContext C>
                         const auto [has_bg, ub] = cell_bg(k);
                         fc = mix(has_bg ? ub : rgb_of(th.bg), Color<Srgb>{fa.c0, fa.c1, fa.c2, 1.0f}, fa.a);
                     }
-                    over->cells.push_back({k, cp, fc});
+                    (halves ? below : over)->cells.push_back({k, cp, fc});   // (no glyph shares its cell: under the text when the row is in halves)
                 }
             }
             constexpr int kGap = 4;   // this many blank cells end a segment
@@ -644,6 +687,26 @@ template <ControlContext C>
             c0 = c1;
         }
         (void)runs;
+        // sized by the GRID, not the view: a view resized around an unchanged
+        // grid (a pane edge being dragged) keeps every row's layout and paint
+        // (out of flow at no place of its own: where it goes is not the row's to know)
+        const auto boxed = [&](std::vector<Node> ls) { return (z(h_list(std::move(ls))) | size(row_w, ch) | absolute(0.0f, 0.0f)).build(); };
+        if (halves) {
+            std::vector<Node> text_layers(std::make_move_iterator(layers.begin() + static_cast<std::ptrdiff_t>(below_at)), std::make_move_iterator(layers.end()));
+            layers.resize(below_at);
+            if (!below->empty()) layers.push_back(term_row_canvas(std::move(below), ox, y));
+            if (!glyphs->empty()) text_layers.push_back(term_row_canvas(std::move(glyphs), ox, y));
+            if (!over->empty()) text_layers.push_back(term_row_canvas(std::move(over), ox, y));
+            const bool has_under = !layers.empty();
+            under_of.put(key, has_under);
+            // (backgrounds alone, no mark: the canvas is the half -- a box around it was a node a row for nothing)
+            Node under_half = !has_under ? Node{} : layers.size() == 1 && below_at == 0 ? std::move(layers.front()) : boxed(std::move(layers));
+            const bool lone_text = text_layers.size() == 1 && text_layers.front().canvas() == &term_detail::paint_row;
+            Node text_half = lone_text ? std::move(text_layers.front()) : boxed(std::move(text_layers));
+            if (part == TermViewOptions::Layer::backgrounds) { spare_text = std::move(text_half); return under_half; }
+            if (has_under) spare_under = std::move(under_half);
+            return text_half;
+        }
         if (o.layer == TermViewOptions::Layer::backgrounds) {   // the cell colours (and the mark) alone
             layers.resize(below_at);
             if (!below->empty()) layers.push_back(term_row_canvas(std::move(below), ox, y));
@@ -655,14 +718,31 @@ template <ControlContext C>
             if (!glyphs->empty()) layers.push_back(term_row_canvas(std::move(glyphs), ox, y));
             if (!over->empty()) layers.push_back(term_row_canvas(std::move(over), ox, y));
         }
-        // sized by the GRID, not the view: a view resized around an unchanged
-        // grid (a pane edge being dragged) keeps every row's layout and paint
-        // (out of flow at no place of its own: where it goes is not the row's to know)
-        return (z(h_list(std::move(layers))) | size(row_w, ch) | absolute(0.0f, 0.0f)).build();
-      });
-        row_node.place_at(Vec2{0.0f, row_y(r) + (r == 0 ? snap(o.first_row_dy) : 0.0f) + (r == nrows - 1 ? snap(o.last_row_dy) : 0.0f)});
-        all_layers.push_back(std::move(row_node));
+        return boxed(std::move(layers));
+      };
+        const Vec2 at{0.0f, row_y(r) + (r == 0 ? snap(o.first_row_dy) : 0.0f) + (r == nrows - 1 ? snap(o.last_row_dy) : 0.0f)};
+        // (the text first: a row built now says whether it has an under half)
+        Node row_node = row_memo(key, [&]() -> Node {
+            if (spare_text) return std::move(*spare_text);
+            return build(TermViewOptions::Layer::text);
+        });
+        // (a half that is one canvas starts at the grid's left; a box of layers at the view's)
+        const auto put = [&](Node& n) { n.place_at(n.canvas() == &term_detail::paint_row ? Vec2{ox + at.x, at.y} : at); };
+        put(row_node);
+        if (halves && under_of.find(key).value_or(true)) {
+            Node under_node = row_memo(static_cast<std::uint64_t>(MemoKey{}.add(key).add(0x756E646572)), [&]() -> Node {
+                if (spare_under) return std::move(*spare_under);
+                return build(TermViewOptions::Layer::backgrounds);
+            });
+            if (under_of.find(key).value_or(true)) {   // (asked of a row nobody remembered, and it has none: nothing to place)
+                put(under_node);
+                all_layers.push_back(std::move(under_node));
+            }
+        }
+        if (halves) text_halves.push_back(std::move(row_node));
+        else all_layers.push_back(std::move(row_node));
     }
+    for (Node& n : text_halves) all_layers.push_back(std::move(n));
     layers = std::move(all_layers);
     if (o.layer == TermViewOptions::Layer::backgrounds)
         return (z(h_list(std::move(layers))) | grow() | width(pct(100)) | height(pct(100)) | min_size(0, 0) | clip
