@@ -454,6 +454,11 @@ struct TermRowPaint {
     std::vector<Cell> cells;   ///< drawn characters (term_drawn)
     std::vector<Line> lines;   ///< decorations
     std::vector<Text> texts;   ///< glyph runs
+    /// Said by a row's text, of the row: something of it is drawn under all
+    /// the text (backgrounds, a mark, drawn characters), in a subtree of its
+    /// own. Not painted; a view that finds this row's text in last frame's
+    /// tree reads here whether to look for that other half.
+    bool has_under = false;
     [[nodiscard]] bool empty() const noexcept { return fills.empty() && cells.empty() && lines.empty() && texts.empty(); }
 };
 

@@ -291,6 +291,19 @@ int main() {
         check(plain_rows == static_cast<std::size_t>(g.rows) && coloured_rows == 2 * static_cast<std::size_t>(g.rows),
               "...and a row with no colour under it is one subtree, not two (" + std::to_string(plain_rows) + " for " + std::to_string(g.rows) +
                   " plain rows, " + std::to_string(coloured_rows) + " coloured)");
+        {   // a row whose text half is a box of layers (glyphs and an underline) still has its backgrounds
+            TermGrid u = g;
+            for (auto& row : u.lines)
+                for (auto& cell : row.cells) cell.ul_style = TermUnderline::single;
+            Node t = (z(node(terminal_view(c, "term", u, th, o))) | size(static_cast<float>(W) * 1.6f, static_cast<float>(H))).build();
+            layout::layout_tree(t, {static_cast<float>(W) * 1.6f, static_cast<float>(H)}, fonts.meas);
+            DrawList ul;
+            render::paint(t, ul, po);
+            int fills = 0;
+            for (const Instance& i : ul.instances())
+                fills += i.kind != static_cast<std::uint32_t>(ShapeKind::glyph) && i.rect.w >= tm.cell_h - 0.5f && i.rect.z >= tm.cell_w * 2.0f ? 1 : 0;
+            check(fills >= g.rows, "...and an underlined row keeps its backgrounds (" + std::to_string(fills) + " fills for " + std::to_string(g.rows) + " rows)");
+        }
     }
     std::printf("%s  %d checks, %d failures\n", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;

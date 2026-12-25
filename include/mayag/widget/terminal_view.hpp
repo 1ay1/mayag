@@ -376,28 +376,20 @@ template <ControlContext C>
     // both halves (`build`: the half not asked for is kept for the other's
     // memo, which misses when this one does -- their keys differ by a word).
     // A row with nothing under its text -- most rows of a shell -- is one
-    // subtree, as it always was: `under_of` remembers which rows those are.
+    // subtree, as it always was: its text half says so (TermRowPaint::has_under,
+    // on the glyphs' canvas, which a row in halves always has).
     const bool halves = o.layer == TermViewOptions::Layer::all;
-    // row key -> has it an under half? What a key says of its row never
-    // changes (the key is everything the row draws from), so this is known
-    // from the frame the row was built on. Two generations: the rows in view
-    // are asked for every frame and move to the newer one, the rest go.
-    struct UnderOf {
-        std::unordered_map<std::uint64_t, bool> now, before;
-        [[nodiscard]] std::optional<bool> find(std::uint64_t k) {
-            if (const auto it = now.find(k); it != now.end()) return it->second;
-            const auto it = before.find(k);
-            if (it == before.end()) return std::nullopt;
-            const bool v = it->second;
-            put(k, v);
-            return v;
-        }
-        void put(std::uint64_t k, bool v) {
-            if (now.size() >= 1024) { before.swap(now); now.clear(); }
-            now[k] = v;
-        }
+    const auto has_under = [](const Node& half) {
+        const auto find = [](auto&& self, const Node& n, int depth) -> const TermRowPaint* {
+            if (n.canvas() == &term_detail::paint_row) return static_cast<const TermRowPaint*>(n.canvas_user());
+            if (depth > 0)
+                for (const Node& k : n.children())
+                    if (const TermRowPaint* p = self(self, k, depth - 1)) return p;
+            return nullptr;
+        };
+        const TermRowPaint* p = find(find, half, 2);   // (the canvas itself, or one of a box's list of layers)
+        return p == nullptr || p->has_under;           // (nobody to say: ask for it)
     };
-    static thread_local UnderOf under_of;
     std::vector<Node> text_halves;
     if (halves) text_halves.reserve(static_cast<std::size_t>(std::max(nrows, 0)));
     for (int r = 0; r < nrows; ++r) {
@@ -694,17 +686,17 @@ template <ControlContext C>
         if (halves) {
             std::vector<Node> text_layers(std::make_move_iterator(layers.begin() + static_cast<std::ptrdiff_t>(below_at)), std::make_move_iterator(layers.end()));
             layers.resize(below_at);
+            const bool under = below_at != 0 || !below->empty();
+            glyphs->has_under = over->has_under = under;
             if (!below->empty()) layers.push_back(term_row_canvas(std::move(below), ox, y));
-            if (!glyphs->empty()) text_layers.push_back(term_row_canvas(std::move(glyphs), ox, y));
+            text_layers.push_back(term_row_canvas(std::move(glyphs), ox, y));   // (always, a blank row's too: it says whether the row has an under half)
             if (!over->empty()) text_layers.push_back(term_row_canvas(std::move(over), ox, y));
-            const bool has_under = !layers.empty();
-            under_of.put(key, has_under);
             // (backgrounds alone, no mark: the canvas is the half -- a box around it was a node a row for nothing)
-            Node under_half = !has_under ? Node{} : layers.size() == 1 && below_at == 0 ? std::move(layers.front()) : boxed(std::move(layers));
-            const bool lone_text = text_layers.size() == 1 && text_layers.front().canvas() == &term_detail::paint_row;
+            Node under_half = !under ? Node{} : layers.size() == 1 && below_at == 0 ? std::move(layers.front()) : boxed(std::move(layers));
+            const bool lone_text = text_layers.size() == 1;
             Node text_half = lone_text ? std::move(text_layers.front()) : boxed(std::move(text_layers));
             if (part == TermViewOptions::Layer::backgrounds) { spare_text = std::move(text_half); return under_half; }
-            if (has_under) spare_under = std::move(under_half);
+            if (under) spare_under = std::move(under_half);
             return text_half;
         }
         if (o.layer == TermViewOptions::Layer::backgrounds) {   // the cell colours (and the mark) alone
@@ -721,7 +713,7 @@ template <ControlContext C>
         return boxed(std::move(layers));
       };
         const Vec2 at{0.0f, row_y(r) + (r == 0 ? snap(o.first_row_dy) : 0.0f) + (r == nrows - 1 ? snap(o.last_row_dy) : 0.0f)};
-        // (the text first: a row built now says whether it has an under half)
+        // (the text first: it says whether the row has an under half)
         Node row_node = row_memo(key, [&]() -> Node {
             if (spare_text) return std::move(*spare_text);
             return build(TermViewOptions::Layer::text);
@@ -729,15 +721,13 @@ template <ControlContext C>
         // (a half that is one canvas starts at the grid's left; a box of layers at the view's)
         const auto put = [&](Node& n) { n.place_at(n.canvas() == &term_detail::paint_row ? Vec2{ox + at.x, at.y} : at); };
         put(row_node);
-        if (halves && under_of.find(key).value_or(true)) {
+        if (halves && has_under(row_node)) {
             Node under_node = row_memo(static_cast<std::uint64_t>(MemoKey{}.add(key).add(0x756E646572)), [&]() -> Node {
                 if (spare_under) return std::move(*spare_under);
                 return build(TermViewOptions::Layer::backgrounds);
             });
-            if (under_of.find(key).value_or(true)) {   // (asked of a row nobody remembered, and it has none: nothing to place)
-                put(under_node);
-                all_layers.push_back(std::move(under_node));
-            }
+            put(under_node);
+            all_layers.push_back(std::move(under_node));
         }
         if (halves) text_halves.push_back(std::move(row_node));
         else all_layers.push_back(std::move(row_node));
