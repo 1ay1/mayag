@@ -72,12 +72,14 @@ jobs:
       # Rendering with no GPU is the whole point of the software backend.
       # (--png: one frame to a file. With no flag an example opens a window,
       # which a runner has none of -- and on Windows it opened one and sat
-      # there until the job's six hours ran out.)
+      # there until the job's six hours ran out. --last-resort: the face mayag
+      # carries, not the runner's own -- DejaVu Sans here, the System Font
+      # there, Segoe UI on Windows: three typefaces were compared byte for byte.)
       - name: Render examples headlessly
         timeout-minutes: 5
         run: |
-          ./build/examples/mayag_dashboard --png dashboard.png
-          ./build/examples/mayag_gallery --png gallery.png
+          ./build/examples/mayag_dashboard --last-resort --png dashboard.png
+          ./build/examples/mayag_gallery --last-resort --png gallery.png
         shell: bash
 
       - uses: actions/upload-artifact@v4

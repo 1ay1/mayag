@@ -309,6 +309,12 @@ endif()
 # past the 65k sections of the default object format (C1128).
 if(MSVC)
     target_compile_options(mayag INTERFACE /utf-8 /bigobj)
+else()
+    # The same pixels on every machine: a*b+c is a multiply and an add, each
+    # rounded, unless the source says fma. GCC fuses them where the CPU has
+    # the instruction (arm64 always: seven pixels of an Oklch gradient came out
+    # a step off on macOS; x86-64 with -mfma the same seven).
+    target_compile_options(mayag INTERFACE -ffp-contract=off)
 endif()
 
 # ── warnings ─────────────────────────────────────────────────────────────
