@@ -1345,7 +1345,6 @@ class VulkanDevice {
         if (cmd_pool_) api_->DestroyCommandPool(device_, cmd_pool_, nullptr);
         api_->DestroyDevice(device_, nullptr);
         if (surface_) api_->DestroySurfaceKHR(instance_, surface_, nullptr);
-        if (instance_) api_->DestroyInstance(instance_, nullptr);
         device_ = nullptr; instance_ = nullptr; surface_ = nullptr;
         swapchain_ = nullptr; valid_ = false;
     }
@@ -1359,7 +1358,30 @@ class VulkanDevice {
         const vk::Api& a = vk::api();
         if (!a.ok) return false;
         api_ = &a;
+        instance_ = process_instance(want_surface);
+        if (instance_ == nullptr) return false;
+        load_instance_procs();
+        return api_->EnumeratePhysicalDevices != nullptr;
+    }
 
+    /// The process's instance (one without a surface, one with), made when it
+    /// is first wanted and kept until the process ends. A window has a device
+    /// of its own, but never an instance of its own: NVIDIA's driver drops
+    /// process-wide state in vkDestroyInstance, and the next present or
+    /// swapchain destroy of any OTHER window then calls through a null
+    /// pointer. So closing one of two windows crashed the one that stayed.
+    /// (A window prepares its device on a worker: a function's static is made
+    /// once whoever comes first.)
+    [[nodiscard]] static vk::VkInstance process_instance(bool want_surface) {
+        if (want_surface) {
+            static const vk::VkInstance windowed = make_instance(true);
+            return windowed;
+        }
+        static const vk::VkInstance offscreen = make_instance(false);
+        return offscreen;
+    }
+
+    [[nodiscard]] static vk::VkInstance make_instance(bool want_surface) {
         vk::VkApplicationInfo app{};
         app.sType = vk::VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.pApplicationName = "mayag";
@@ -1395,9 +1417,8 @@ class VulkanDevice {
         ci.enabledExtensionCount = static_cast<std::uint32_t>(exts.size());
         ci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
 
-        if (a.CreateInstance(&ci, nullptr, &instance_) != vk::VK_SUCCESS) return false;
-        load_instance_procs();
-        return api_->EnumeratePhysicalDevices != nullptr;
+        vk::VkInstance made = nullptr;
+        return vk::api().CreateInstance(&ci, nullptr, &made) == vk::VK_SUCCESS ? made : nullptr;
     }
 
     void load_instance_procs() {
