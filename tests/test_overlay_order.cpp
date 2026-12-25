@@ -8,9 +8,14 @@
 // (pixels) and in the plan (order), at several scroll offsets, with the rows
 // memoized and not, and on the GPU when there is one.
 
+#include <mayag/core/target.hpp>
 #include <mayag/mayag.hpp>
+#include <mayag/render/frame_plan.hpp>
 #include <mayag/widget/scroll_view.hpp>
 #include <mayag/widget/terminal_view.hpp>
+#if MAYAG_GPU_VULKAN
+#include <mayag/backend/vulkan.hpp>
+#endif
 
 #include <cmath>
 #include <cstdio>
@@ -193,9 +198,13 @@ std::vector<std::vector<std::uint8_t>> page_frames(bool rows) {
 int main() {
     std::printf("mayag: a box over a scrolled list\n");
     Fonts fonts;
+#if MAYAG_GPU_VULKAN
     backend::VulkanDevice dev;
     const bool gpu = dev.init_offscreen();
     std::printf("gpu: %s\n", gpu ? dev.device_name() : "none (the GPU half is skipped)");
+#else
+    std::printf("gpu: this build has no Vulkan (the GPU half is skipped)\n");
+#endif
     for (const bool round : {false, true})
         for (const bool clip_bar : {false, true})
             for (const float off : {0.0f, 7.0f, 19.5f, 40.0f, 133.25f, 600.0f}) {
@@ -206,6 +215,7 @@ int main() {
                 check(d == 0, tag + ": the bar's pixels are its own in the software reference (worst " + std::to_string(d) + ")");
                 const std::string fault = plan_fault(with.dl);
                 check(fault.empty(), tag + ": planned for a GPU, no glyph under the bar is drawn after it" + (fault.empty() ? "" : " (" + fault + ")"));
+#if MAYAG_GPU_VULKAN
                 if (gpu && !round) {
                     dev.sync_atlas(fonts.stack->atlas());
                     std::vector<std::uint8_t> a, b;
@@ -213,6 +223,7 @@ int main() {
                     const int g = drew ? bar_diff(a, b) : 255;
                     check(drew && g == 0, tag + ": ...nor on the GPU (worst " + std::to_string(g) + ")");
                 }
+#endif
             }
     {
         const auto with = page_frames(true), without = page_frames(false);
