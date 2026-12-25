@@ -87,9 +87,11 @@ class FramePlanner {
         // saying so is a walk of the list's groups, not their placing: a
         // tenth of a frame in which one cell changed.
         sign(dl, vw, vh, encoded_text);
-        if (signed_ && sig_next_ == sig_) return plan_;
+        if (signed_ && sig_next_ == sig_) { stats = {}; return plan_; }
         sig_.swap(sig_next_);
         signed_ = true;
+        stats = {};
+        stats.planned = true;
         plan_.clear();
         if (n == 0 || batches.empty()) return plan_;
 
@@ -116,6 +118,12 @@ class FramePlanner {
     static constexpr std::uint32_t no_batch = 0xFFFFFFFFu;
     static constexpr int tile = 32;
 
+  public:
+    /// What the last plan() cost (MAYAG_GPU_TRACE): groups and lone
+    /// instances placed, wide boxes and tile entries compared with them.
+    struct Stats { bool planned = false; std::uint32_t items = 0, wide_read = 0, tile_read = 0, tiles = 0; } stats;
+
+  private:
     struct Box { float x0 = 0, y0 = 0, x1 = 0, y1 = 0; };
 
     /// Everything plan() reads of a list, into sig_next_: the target, the
@@ -133,9 +141,9 @@ class FramePlanner {
         s.insert(s.end(), {vw, vh, encoded_text ? 1u : 0u, n, static_cast<std::uint32_t>(batches.size())});
         for (const Batch& b : batches)
             s.insert(s.end(), {b.first, b.count, static_cast<std::uint32_t>(b.blend), bits(b.clip.origin.x), bits(b.clip.origin.y), bits(b.clip.size.x), bits(b.clip.size.y)});
-        const bool away = dl.any_away();
         auto g = groups.begin();
         std::uint32_t at = 0;
+        DrawList::Reader read{dl};
         for (std::uint32_t i = 0; i < n;) {
             while (at < batches.size() && batches[at].first + batches[at].count <= i) ++at;
             if (at == batches.size() || batches[at].first > i) { ++i; continue; }   // in no batch: never drawn (the batches say which)
@@ -149,8 +157,7 @@ class FramePlanner {
                 i += g->count;
                 continue;
             }
-            Instance held;
-            const Instance& in = away ? (held = dl.at(i)) : insts[i];
+            const Instance& in = read.at(i);
             const Box r = bounds(in, bt, vw, vh);
             const std::uint32_t kind = (is_text(in, bt) ? 1u : 0u) | (static_cast<ShapeKind>(in.kind) == ShapeKind::backdrop ? 2u : 0u);
             s.insert(s.end(), {i, 1u, kind, bits(r.x0), bits(r.y0), bits(r.x1), bits(r.y1)});
@@ -188,14 +195,9 @@ class FramePlanner {
         if (begin >= end) return;
         const auto& insts = dl.instances();
         const auto& batches = dl.batches();
-        // (a span that is away has its instances with its recording: DrawList::at)
-        const bool away = dl.any_away();
-        Instance held;
-        const auto inst = [&](std::uint32_t i) -> const Instance& {
-            if (!away) return insts[i];
-            held = dl.at(i);
-            return held;
-        };
+        // (a span that is away has its instances with its recording)
+        DrawList::Reader read{dl};
+        const auto inst = [&](std::uint32_t i) -> const Instance& { return read.at(i); };
 
         // Instances are asked about in list order, and so are their batches:
         // the one an instance is in is the one the search stands at, or none.
@@ -353,6 +355,7 @@ class FramePlanner {
                         const int wide_bound = as_text ? std::max(band.top_text, band.top_shape + 1) : std::max(band.top_shape, band.top_text + 1);
                         for (std::uint32_t k = band.head; k != no_link && need < wide_bound; k = links_[k].next) {
                             const Entry& en = entries_[links_[k].id];
+                            ++stats.wide_read;
                             if (en.b.x0 >= r.x1 || en.b.x1 <= r.x0 || en.b.y0 >= r.y1 || en.b.y1 <= r.y0) continue;
                             need = raise(need, en.layer, as_text);
                         }
@@ -361,12 +364,14 @@ class FramePlanner {
                         for (int tx = tx0; tx <= tx1; ++tx) {
                             const Cell& here = grid_[static_cast<std::size_t>(ty) * gw_ + tx];
                             const Cell& cell = here.stamp == stamp_ && here.gen == band.gen ? here : none;
+                            ++stats.tiles;
                             const int bound = as_text ? std::max(cell.top_text, cell.top_shape + 1)
                                                       : std::max(cell.top_shape, cell.top_text + 1);
                             if (cell.floor >= 0 && r.x1 > static_cast<float>(tx * tile) && r.y1 > static_cast<float>(ty * tile))
                                 need = raise(need, cell.floor, as_text);
                             for (std::uint32_t k = cell.head; k != no_link && need < bound; k = links_[k].next) {   // latest first: the highest, usually
                                 const Entry& en = entries_[links_[k].id];
+                                ++stats.tile_read;
                                 if (en.b.x0 >= r.x1 || en.b.x1 <= r.x0 || en.b.y0 >= r.y1 || en.b.y1 <= r.y0) continue;
                                 need = raise(need, en.layer, as_text);
                             }
@@ -376,6 +381,7 @@ class FramePlanner {
                 };
                 std::uint16_t L = place(text);
                 if (text && L > max_text_layer) L = place(false);   // draw with the shapes
+                ++stats.items;
 
                 put(L);
                 top = std::max(top, L);

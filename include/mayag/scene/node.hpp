@@ -280,6 +280,16 @@ class Node {
         for (auto& c : children_) c.translate(d);
     }
 
+    /// Where this node goes in its parent's padding box, said of the node
+    /// itself this frame rather than by its style: for an out-of-flow node,
+    /// in place of the style's offset. A memo subtree comes back with the
+    /// style it was built with, so one that is somewhere else every frame
+    /// (a terminal's row, as the screen scrolls) had a box around it to say
+    /// where -- built, styled, laid out, painted and torn down for every row
+    /// of every frame, most of what a row that did not change cost.
+    void place_at(Vec2 at) noexcept { memo_state_.place = at; memo_state_.placed = true; }
+    [[nodiscard]] const Vec2* placed_at() const noexcept { return memo_state_.placed ? &memo_state_.place : nullptr; }
+
   private:
     NodeKind          kind_ = NodeKind::box;
     StyleBox          style_{};
@@ -297,6 +307,8 @@ class Node {
         std::uint64_t path = 0;
         bool          reused = false;
         bool          result = false;
+        bool          placed = false;   // place_at()
+        Vec2          place{};
         const Node*   cascaded = nullptr;
         mutable MemoSize      sizes[4]{};
         mutable std::uint8_t  n = 0, next = 0;

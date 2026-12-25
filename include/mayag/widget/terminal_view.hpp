@@ -361,9 +361,8 @@ template <ControlContext C>
     };
     for (int r = 0; r < nrows; ++r) {
         const auto& row = g.lines[static_cast<std::size_t>(r)];
-        constexpr float y = 0.0f;   // the row's own top: the wrapper below places it
-        std::vector<Node> placed;
-        placed.push_back(row_memo(row_key(r, row), [&]() -> Node {
+        constexpr float y = 0.0f;   // the row's own top: it is placed below (Node::place_at)
+        Node row_node = row_memo(row_key(r, row), [&]() -> Node {
         layers.clear();
         const int ncols = std::min(g.cols, static_cast<int>(row.cells.size()));
 
@@ -633,9 +632,11 @@ template <ControlContext C>
         }
         // sized by the GRID, not the view: a view resized around an unchanged
         // grid (a pane edge being dragged) keeps every row's layout and paint
-        return (z(h_list(std::move(layers))) | size(row_w, ch)).build();
-      }));
-        all_layers.push_back((z(h_list(std::move(placed))) | size(row_w, ch) | absolute(0.0f, row_y(r) + (r == 0 ? snap(o.first_row_dy) : 0.0f) + (r == nrows - 1 ? snap(o.last_row_dy) : 0.0f))).build());
+        // (out of flow at no place of its own: where it goes is not the row's to know)
+        return (z(h_list(std::move(layers))) | size(row_w, ch) | absolute(0.0f, 0.0f)).build();
+      });
+        row_node.place_at(Vec2{0.0f, row_y(r) + (r == 0 ? snap(o.first_row_dy) : 0.0f) + (r == nrows - 1 ? snap(o.last_row_dy) : 0.0f)});
+        all_layers.push_back(std::move(row_node));
     }
     layers = std::move(all_layers);
     if (o.layer == TermViewOptions::Layer::backgrounds)

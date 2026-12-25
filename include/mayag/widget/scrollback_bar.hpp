@@ -33,6 +33,7 @@
 #include "../render/draw_list.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -175,16 +176,23 @@ template <ControlContext C>
         const auto build_runs = [&] {
             struct Bars {
                 float w = 0, h = 0;                         // logical size the bars are laid out in
-                std::vector<DrawList::RectFill> bars;
+                std::vector<DrawList::RectInk> bars;
             };
             auto data = std::make_shared<Bars>();
             data->w = w; data->h = height_px;
             data->bars.reserve(s.runs.size());
+            // A map's thousands of bars are a palette's few colours, lit or
+            // not: each ink is worked out once here, not once a bar each
+            // time the bars are painted.
+            std::array<std::pair<std::uint32_t, Vec4>, 64> inks{};
             for (const auto& r : s.runs) {
                 const bool in_view = r.row >= vis0 && r.row <= vis1;
                 const float a = open ? (in_view ? 0.95f : 0.55f) : (in_view ? 0.55f : 0.22f);
                 const float x0 = x_l + r.x0 * (x_r - x_l), x1 = std::max(x_l + r.x1 * (x_r - x_l), x0 + 1.0f);
-                data->bars.push_back({Rect{x0, static_cast<float>(r.row) * bh, x1 - x0, row_h}, rgb(r.rgb, a)});
+                const std::uint32_t key = (r.rgb & 0xFFFFFFu) | (in_view ? 0x1000000u : 0u) | 0x2000000u;
+                auto& slot = inks[((key * 0x9E3779B1u) >> 26) & 63u];
+                if (slot.first != key || (r.rgb >> 24) != 0) slot = {key, DrawList::ink(rgb(r.rgb, a))};
+                data->bars.push_back({Rect{x0, static_cast<float>(r.row) * bh, x1 - x0, row_h}, slot.second});
             }
             Style st;
             st.layout.width = px(w);
@@ -192,7 +200,7 @@ template <ControlContext C>
             const CanvasFn paint = [](DrawList& dl, const Rect& f, const void* u) {
                 const auto& d = *static_cast<const Bars*>(u);
                 const float sx = d.w > 0 ? f.width() / d.w : 1.0f, sy = d.h > 0 ? f.height() / d.h : 1.0f;
-                dl.fill_rects(d.bars, f.origin, {sx, sy});
+                dl.fill_inked_rects(d.bars, f.origin, {sx, sy});
             };
             return (z(Node::make_canvas(paint, std::shared_ptr<const void>(std::move(data)), std::move(st)))
                     | size(w, height_px) | absolute(0.0f, 0.0f)).build();

@@ -554,14 +554,16 @@ inline void arrange_children(Node& node, const Rect& content, const TextMeasurer
 
     // ---- out-of-flow children ------------------------------------------
     // Absolute children resolve against the padding box; `offset` is their
-    // top-left, and auto sizes fall back to their intrinsic measurement.
+    // top-left (or where the node itself was placed: Node::place_at), and
+    // auto sizes fall back to their intrinsic measurement.
     for (auto& kid : kids) {
         if (in_flow(kid)) continue;
         const LayoutStyle& kl = kid.style().layout;
         const Vec2 base = measure(kid, Constraints::tight(content.size), tm);
         const float w = kl.width.resolve(content.size.x, base.x);
         const float hgt = kl.height.resolve(content.size.y, base.y);
-        arrange(kid, Rect{content.origin + kl.offset, Vec2{w, hgt}}, tm);
+        const Vec2* placed = kid.placed_at();
+        arrange(kid, Rect{content.origin + (placed != nullptr ? *placed : kl.offset), Vec2{w, hgt}}, tm);
     }
 }
 

@@ -56,6 +56,11 @@ struct DamageBox {
         DamageBox box{std::max(static_cast<std::int32_t>(std::floor(r.left())), 0), std::max(static_cast<std::int32_t>(std::floor(r.top())), 0),
                       std::min(static_cast<std::int32_t>(std::ceil(r.right())), w), std::min(static_cast<std::int32_t>(std::ceil(r.bottom())), h)};
         if (box.x1 <= box.x0 || box.y1 <= box.y0) return;
+        // held by one that is there: nothing to do (a screen that moved is
+        // one box after its first rows, and every row after them was taken
+        // out, joined with it and put back)
+        for (const DamageBox& o : out)
+            if (o.x0 <= box.x0 && o.y0 <= box.y0 && o.x1 >= box.x1 && o.y1 >= box.y1) return;
         // boxes that touch are one
         for (std::size_t i = 0; i < out.size();) {
             const DamageBox& o = out[i];

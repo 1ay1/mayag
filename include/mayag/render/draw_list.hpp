@@ -367,10 +367,25 @@ class DrawList {
         out.x0 = out.y0 = out.x1 = out.y1 = 0;
         bool any = false, glass = false;
         std::size_t at = 0;
+        // A strip of bars the list knows as one already (fill_rects: its
+        // Group, with the box of them all) is taken as the list has it --
+        // not found again bar by bar, thousands of them, each time a
+        // minimap is drawn anew.
+        auto known = std::lower_bound(groups_.begin(), groups_.end(), first,
+                                      [](const Group& x, std::size_t f) { return x.first < f; });
         for (const auto& r : out.runs) {
             Group g{};
             const auto flush = [&] { if (g.count >= (g.text ? 2u : group_shapes_from)) out.groups.push_back(g); g = {}; };
             for (std::size_t k = at; k < at + r.count; ++k) {
+                while (known != groups_.end() && known->first < first + k) ++known;
+                if (known != groups_.end() && known->first == first + k && !known->text && known->count >= group_shapes_from &&
+                    k + known->count <= at + r.count && g.count == 0) {
+                    out.groups.push_back({static_cast<std::uint32_t>(k), known->count, known->x0, known->y0, known->x1, known->y1, false});
+                    if (!any) { out.x0 = known->x0; out.y0 = known->y0; out.x1 = known->x1; out.y1 = known->y1; any = true; }
+                    else { out.x0 = std::min(out.x0, known->x0); out.y0 = std::min(out.y0, known->y0); out.x1 = std::max(out.x1, known->x1); out.y1 = std::max(out.y1, known->y1); }
+                    k += known->count - 1;
+                    continue;
+                }
                 const Instance& i = out.instances[k];
                 if (is_backdrop(i)) { glass = true; flush(); continue; }   // reads what is under it: never one of a group
                 // as a frame planner tells text from shapes (FramePlanner::is_text)
@@ -522,6 +537,29 @@ class DrawList {
         return instances_[i];
     }
     [[nodiscard]] bool backdrop_at(std::size_t i) const noexcept { return away_at(i) == nullptr && is_backdrop(instances_[i]); }
+    /// at(), for one who asks in rising order (a planner going down the
+    /// list): the span an instance may be away in is the one the last was
+    /// in or one after it, not searched for again each time.
+    class Reader {
+      public:
+        explicit Reader(const DrawList& dl) noexcept : dl_{dl}, away_{!dl.kept_.empty()} {}
+        [[nodiscard]] const Instance& at(std::size_t i) noexcept {
+            if (!away_) return dl_.instances_[i];
+            const auto& sp = dl_.spans_;
+            if (i < last_) k_ = 0;   // (asked out of order: from the top again)
+            last_ = i;
+            while (k_ < sp.size() && (sp[k_].away == 0 || static_cast<std::size_t>(sp[k_].first) + sp[k_].count <= i)) ++k_;
+            if (k_ == sp.size() || sp[k_].first > i) return dl_.instances_[i];
+            held_ = dl_.kept(sp[k_]).instances[i - sp[k_].first];
+            translate(held_, sp[k_].d);
+            return held_;
+        }
+      private:
+        const DrawList& dl_;
+        bool            away_;
+        std::size_t     k_ = 0, last_ = 0;
+        Instance        held_;
+    };
     /// Put every span that is away into the list: the list as it would be
     /// had none stayed away, for a reader of instances().
     void settle() {
@@ -733,38 +771,71 @@ class DrawList {
     // on. Everything funnels into `push`.
 
     void fill_rect(const Rect& r, Color<Srgb> c, Corners radii = {}) {
+        fill_inked(r, premultiplied(c), radii);
+    }
+    /// What a shape of colour `c` is drawn with (Instance::color): linear,
+    /// premultiplied. For a caller that draws a few colours thousands of
+    /// times and keeps them so (RectInk).
+    [[nodiscard]] static Vec4 ink(Color<Srgb> c) noexcept {
+        return {linear(c.c0) * c.a, linear(c.c1) * c.a, linear(c.c2) * c.a, c.a};
+    }
+
+  private:
+    void fill_inked(const Rect& r, Vec4 ink_, Corners radii = {}) {
         Instance i{};
         i.kind  = static_cast<std::uint32_t>(ShapeKind::rounded_box);
         i.rect  = {r.origin.x, r.origin.y, r.size.x, r.size.y};
         i.radii = radii.clamp_to(r.size).as_vec4();
-        i.color = premultiplied(c);
+        i.color = ink_;
         i.params = {0.0f, 1.0f, 0.0f, 0.0f};
         push(i);
     }
 
+  public:
     /// Many square-cornered rects at once: the instances fill_rect() would
     /// push for each, laid out from `at` and scaled. A minimap's thousands of
     /// bars every frame: each push checked the batch and converted its colour.
     struct RectFill { Rect rect; Color<Srgb> color; };
     void fill_rects(std::span<const RectFill> rects, Vec2 at, Vec2 scale = {1.0f, 1.0f}) {
+        fill_rects_as(rects, at, scale, [this](Color<Srgb> c) { return premultiplied(c); });
+    }
+    /// The same, each in the ink it is drawn with (ink()): the caller made
+    /// the few inks of its thousands of bars once, when it made the bars.
+    struct RectInk { Rect rect; Vec4 ink; };
+    void fill_inked_rects(std::span<const RectInk> rects, Vec2 at, Vec2 scale = {1.0f, 1.0f}) {
+        fill_rects_as(rects, at, scale, [](Vec4 v) { return v; });
+    }
+
+  private:
+    template <class R, class InkOf>
+    void fill_rects_as(std::span<const R> rects, Vec2 at, Vec2 scale, InkOf&& ink_of) {
         if (rects.empty()) return;
         const auto placed = [&](const Rect& r) {
             return Rect{at.x + r.left() * scale.x, at.y + r.top() * scale.y, r.width() * scale.x, r.height() * scale.y};
         };
-        fill_rect(placed(rects[0].rect), rects[0].color);   // opens or joins the batch
+        {
+            const auto& [rect0, color0] = rects[0];
+            fill_inked(placed(rect0), ink_of(color0));   // opens or joins the batch
+        }
         const auto more = rects.subspan(1);
         const std::size_t base = instances_.size();
-        Instance i = instances_.back();
-        instances_.reserve(std::max(base + more.size(), instances_.capacity()));
+        const Instance proto = instances_.back();
         covers_.reserve(std::max(covers_.size() + more.size(), covers_.capacity()));
         Group g{static_cast<std::uint32_t>(base - 1), static_cast<std::uint32_t>(rects.size()),
-                i.rect.x, i.rect.y, i.rect.x + i.rect.z, i.rect.y + i.rect.w, false};
+                proto.rect.x, proto.rect.y, proto.rect.x + proto.rect.z, proto.rect.y + proto.rect.w, false};
+        // Each is written where it lies, whole: the one before it with its
+        // own rect and ink (KeepBytes: the resize writes nothing).
+        instances_.resize(base + more.size());
+        Instance* out = instances_.data() + base;
         for (const auto& [rect, color] : more) {
             const Rect r = placed(rect);
+            Instance& i = *out++;
+            i = proto;
             i.rect  = {r.origin.x, r.origin.y, r.size.x, r.size.y};
-            i.color = premultiplied(color);
-            note_cover(i);
-            instances_.push_back(i);
+            i.color = ink_of(color);
+            // (note_cover: none is a glyph, and the first is among the covers already)
+            cover_bound_ = cover_bound_.unite(r);
+            covers_.push_back(r);
             g.x0 = std::min(g.x0, i.rect.x); g.y0 = std::min(g.y0, i.rect.y);
             g.x1 = std::max(g.x1, i.rect.x + i.rect.z); g.y1 = std::max(g.y1, i.rect.y + i.rect.w);
         }
@@ -772,12 +843,13 @@ class DrawList {
         // They are one thing to whoever orders the frame (Group): a strip of
         // thousands of bars that changes every frame was placed bar by bar.
         if (g.count >= group_shapes_from) {
-            const float pad = kernel::quad_pad(i.kind, i.flags, i.params.x);
+            const float pad = kernel::quad_pad(proto.kind, proto.flags, proto.params.x);
             g.x0 -= pad; g.y0 -= pad; g.x1 += pad; g.y1 += pad;
             groups_.push_back(g);
         }
     }
 
+  public:
     void stroke_rect(const Rect& r, float width, Color<Srgb> c, Corners radii = {},
                      StrokeAlign align = StrokeAlign::inside) {
         // Normalise every alignment to an inside stroke on an adjusted rect,

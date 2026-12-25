@@ -466,9 +466,11 @@ class VulkanDevice {
             for (const DrawList::Group& g : list.groups()) grouped += g.count;
             for (const DrawList::Span& s : list.spans()) { spanned += s.count; if (s.away != 0) away += s.count; }
             draws = draws_recorded_;
-            ::mayag::diag::say("gpu: fence %.2f  acquire %.2f  record %.2f  submit+present %.2f ms  (%zu inst: %zu in %zu groups, %zu in %zu spans, %zu kept; sent %zu + %zu; %zu draws; changed: %s)\n",
+            const auto& ps = planner_.stats;
+            ::mayag::diag::say("gpu: fence %.2f  acquire %.2f  record %.2f  submit+present %.2f ms  (%zu inst: %zu in %zu groups, %zu in %zu spans, %zu kept; sent %zu + %zu; %zu draws; plan: %s %u placed, %u wide + %u in %u tiles read; changed: %s)\n",
                          fence_ms_, acquire_ms_, ms(t2, t3), ms(t3, tclk::now()), list.instances().size(),
                          grouped, list.groups().size(), spanned, list.spans().size(), away, sent_list_, sent_kept_, draws,
+                         ps.planned ? "new," : "kept,", ps.items, ps.wide_read, ps.tile_read, ps.tiles,
                          pi.pNext == nullptr ? "all" : (std::to_string(present_rects_.size()) + " boxes").c_str());
         }
         last_presented_ = image_index;

@@ -394,7 +394,9 @@ inline void paint_node(const Node& node, DrawList& dl, const PaintOptions& opts,
 /// Paint a laid-out tree into `dl`. Does not clear the list, so multiple roots
 /// (an app plus an overlay layer) can share one frame.
 inline void paint(const Node& root, DrawList& dl, const PaintOptions& opts = {}) {
-    dl.reserve(root.count() * 3);
+    // (a list that has held a frame has room for the next: counting every
+    // node of the tree to reserve what is there already was a walk of it)
+    if (dl.instances().capacity() == 0) dl.reserve(root.count() * 3);
     const auto before = dl.text_backdrop();
     if (opts.clear_color.a >= 0.999f && dl.size() == 0) dl.set_text_backdrop(opts.clear_color);
     detail::paint_node(root, dl, opts, 1.0f, detail::Frame2{});
