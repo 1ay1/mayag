@@ -184,7 +184,10 @@ void test_key_repeat() {
     check(wldetail::resolve_key(58, 0xff1b) == Key::escape, "caps:escape is Escape");
     check(wldetail::resolve_key(1, 'a') == Key::a, "a virtual keymap's `a` on code 1 is A, not Esc");
     check(wldetail::resolve_key(28, 'Z') == Key::z, "...and its `Z` on code 28 is Z, not Enter");
-    check(wldetail::resolve_key(1, 0x6c1) == Key::escape, "a non-Latin keysym on a named key keeps the position");
+    check(wldetail::resolve_key(1, 0x6c1) == Key::unknown, "a letter on Escape's code types the letter: it is not Escape");
+    check(wldetail::resolve_key(14, '"') == Key::unknown, "...nor is a virtual keymap's `\"` on code 14 Backspace");
+    check(wldetail::resolve_key(14, 0xff08) == Key::backspace && wldetail::resolve_key(40, '"') == Key::quote,
+          "the real Backspace and the real quote key are themselves");
     // the rest of a full keyboard, for a terminal that reports every key
     check(wldetail::key_from_keysym(0xffca) == Key::f13 && wldetail::key_from_keysym(0xffd5) == Key::f24, "F13..F24");
     check(wldetail::resolve_key(71, 0xffb7) == Key::n7 && wldetail::location_of(71, 0xffb7) == KeyLocation::keypad,

@@ -1493,24 +1493,55 @@ struct LoadedFamily {
         }
     return out;
 }
+/// A family that isn't installed, by its files (a web font's): `family` is
+/// "files:" and then PATH;WEIGHT;ITALIC for each cut, '|' between them, the
+/// regular first. It is named by that whole text.
+[[nodiscard]] inline LoadedFamily load_files(std::string_view family) {
+    LoadedFamily out;
+    out.name = family;
+    for (std::string_view rest = family.substr(6); !rest.empty();) {
+        const std::size_t cut = rest.find('|');
+        const std::string_view one = rest.substr(0, cut);
+        rest = cut == std::string_view::npos ? std::string_view{} : rest.substr(cut + 1);
+        const std::size_t a = one.find(';'), b = one.rfind(';');
+        if (a == std::string_view::npos || a == b) continue;
+        int weight = 0;
+        for (const char c : one.substr(a + 1, b - a - 1))
+            if (c >= '0' && c <= '9') weight = weight * 10 + (c - '0');
+        if (auto face = Face::from_file(std::string(one.substr(0, a))))
+            out.cuts.push_back({std::move(face), static_cast<std::uint16_t>(weight), one.substr(b + 1) == "1"});
+    }
+    return out;
+}
 [[nodiscard]] inline LoadedFamily load_family(std::string_view family, bool all_cuts = true) {
+    if (family.starts_with("files:")) return load_files(family);
     const std::array<std::string_view, 1> one{family};
     return load_family(one, all_cuts);
 }
 
+namespace detail {
+/// `f`'s other cuts as siblings of the face at `at`: the ones it has not got
+/// yet (a web font's weights come one file after another).
+inline void add_cuts(FontStack& stack, std::size_t at, const LoadedFamily& f) {
+    for (std::size_t i = 1; i < f.cuts.size(); ++i)
+        if (!stack.has_sibling(at, f.cuts[i].face.get())) stack.add_sibling(at, f.cuts[i].face, f.cuts[i].weight, f.cuts[i].italic);
+}
+}  // namespace detail
+
 /// Put a loaded family in `stack` as `role` (the stack's owner, on its
-/// thread). Nothing when `f` is empty. Faces the stack already holds (the
-/// same family attached before, from a cache) are reused, not added again.
+/// thread). Nothing when `f` is empty. Faces the stack already holds (this
+/// family attached before: the same objects, or others of the same files)
+/// are reused, not added again: a stack only ever grows.
 inline std::optional<AttachedFamily> attach_loaded(FontStack& stack, FontFamily role, const LoadedFamily& f) {
     if (f.empty()) return std::nullopt;
-    if (const auto have = stack.face_index(f.cuts.front().face.get())) {
-        (void)stack.select_family(role, *have);   // its siblings came with it the first time
+    if (const auto have = stack.face_index(f.cuts.front().face.get()); have && stack.select_family(role, *have)) {
+        detail::add_cuts(stack, *have, f);
         stack.name_family(role, f.name);
         return AttachedFamily{f.name, *have};
     }
     const std::size_t at = stack.add_family(role, f.cuts.front().face);
     stack.name_family(role, f.name);
-    for (std::size_t i = 1; i < f.cuts.size(); ++i) stack.add_sibling(at, f.cuts[i].face, f.cuts[i].weight, f.cuts[i].italic);
+    detail::add_cuts(stack, at, f);
     return AttachedFamily{f.name, at};
 }
 
@@ -1554,10 +1585,8 @@ inline std::string attach_fallbacks(FontStack& stack, FontFamily role, std::span
         if (f.empty()) continue;
         std::size_t i = 0;
         if (const auto have = stack.face_index(f.cuts.front().face.get())) i = *have;
-        else {
-            i = stack.add_exclusive(f.cuts.front().face);
-            for (std::size_t k = 1; k < f.cuts.size(); ++k) stack.add_sibling(i, f.cuts[k].face, f.cuts[k].weight, f.cuts[k].italic);
-        }
+        else i = stack.add_exclusive(f.cuts.front().face);
+        detail::add_cuts(stack, i, f);
         at.push_back(i);
         names += (names.empty() ? "" : ", ") + f.name;
     }

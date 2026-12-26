@@ -577,6 +577,16 @@ class Face {
     /// The current normalised variation coordinates (empty for static faces).
     [[nodiscard]] const var::Coords& coords() const noexcept { return coords_; }
 
+    /// Opened from the same file, with the same bytes in it: a family loaded
+    /// twice is two Face objects of one font (FontStack::face_index).
+    [[nodiscard]] bool same_source(const Face& o) const noexcept {
+        if (this == &o) return true;
+        if (source_path_.empty() || source_index_ != o.source_index_ || source_path_ != o.source_path_ || !bytes_ || !o.bytes_) return false;
+        const auto a = (*bytes_)->span();
+        const auto b = (*o.bytes_)->span();
+        return a.size() == b.size() && (a.data() == b.data() || std::memcmp(a.data(), b.data(), a.size()) == 0);
+    }
+
     /// True when this face can express italic through its OWN design space (a
     /// slnt or ital axis). If false, `italic` must be synthesised by shearing.
     [[nodiscard]] bool has_slant_axis() const noexcept {
@@ -1330,13 +1340,22 @@ class FontStack : public Shaper {
     [[nodiscard]] const std::vector<std::size_t>& family_fallbacks(FontFamily role) const noexcept {
         return family_fallbacks_[index_of(role)];
     }
-    /// Where `face` already sits in the stack, if it does: re-attaching a
-    /// family that was loaded before reuses its faces instead of adding them
-    /// again (a typeface menu being browsed back and forth).
+    /// Where `face`, or another Face of the same file, already sits in the
+    /// stack as a role's face (add_family, add_exclusive): re-attaching a
+    /// family reuses it instead of adding it again (a typeface menu browsed
+    /// back and forth; a web font every page of a site asks for).
     [[nodiscard]] std::optional<std::size_t> face_index(const Face* face) const noexcept {
-        for (std::size_t i = 0; i < faces_.size(); ++i)
-            if (faces_[i].get() == face) return i;
+        if (face == nullptr) return std::nullopt;
+        for (const std::size_t i : exclusive_)
+            if (faces_[i]->same_source(*face)) return i;
         return std::nullopt;
+    }
+    /// Whether `of` has `face` (or another Face of its file) as a sibling.
+    [[nodiscard]] bool has_sibling(std::size_t of, const Face* face) const noexcept {
+        if (face == nullptr) return false;
+        for (const auto& s : siblings_)
+            if (s.of == of && faces_[s.at]->same_source(*face)) return true;
+        return false;
     }
 
     /// Register another weight/style of an already-added face (Menlo Bold for
@@ -1914,7 +1933,7 @@ class FontStack : public Shaper {
             if (params.axes[a].tag == ot::tag("opsz")) emoji_pt = params.axes[a].value;
         const Face::BitmapBox ebox = face.bitmap_box(emoji_pt);
         const bool emoji_box = ebox.scale != 1.0f || ebox.bottom != 0.0f;
-        const auto fi8 = static_cast<std::uint8_t>(num::min<std::size_t>(face_idx, 255));
+        const auto fi = static_cast<std::uint16_t>(num::min<std::size_t>(face_idx, 65535));
         // The tofu face (last_resort.hpp) draws a labelled box for what no font
         // has; the glyph is visible, but it is still a missing character.
         const bool tofu = face.family() == "mayag Tofu";
@@ -1924,7 +1943,7 @@ class FontStack : public Shaper {
             ShapedGlyph g;
             g.glyph_id = gi.gid;
             g.cluster = gi.cluster;
-            g.face_index = fi8;
+            g.face_index = fi;
             g.missing = (gi.gid == 0 || tofu) && !ot::is_default_ignorable(gi);
             g.advance = gp.x_advance * scale;
             g.offset = Vec2{gp.x_offset * scale, -gp.y_offset * scale};   // y-up font units -> y-down px

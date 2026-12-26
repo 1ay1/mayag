@@ -1317,9 +1317,11 @@ class window_host {
             } else if (std::holds_alternative<MouseDown>(ev) && !s.overlays.empty()) {
                 auto gone = s.overlays.dismissed_by(pos);
                 if (!gone.empty()) {
+                    bool eaten = false;
+                    for (std::uint64_t oid : gone) eaten = eaten || s.overlays.eats_press(oid);
                     for (std::uint64_t oid : gone) (void)emit(cx, Left{oid});
                     s.dirty = dirty_ = true;
-                    return;
+                    if (eaten) return;   // a click-through popup closed: the press lands too
                 }
                 if (s.overlays.captures_input()) return;
             }
@@ -1384,7 +1386,7 @@ class window_host {
                 for (auto& o : items) {
                     const Node* a = o.anchor_id != 0 ? s.tree.find(o.anchor_id) : nullptr;
                     for (std::size_t k = 0; a == nullptr && o.anchor_id != 0 && k < placed.size(); ++k) a = placed[k]->find(o.anchor_id);
-                    const Rect anchor = o.anchor_id != 0 ? (a ? a->frame() : Rect{}) : Rect{Vec2{}, s.size};
+                    const Rect anchor = o.anchor_rect ? *o.anchor_rect : o.anchor_id != 0 ? (a ? a->frame() : Rect{}) : Rect{Vec2{}, s.size};
                     const Vec2 natural = layout::measure(o.content, layout::Constraints{s.size.x, s.size.y}, measurer);
                     const Node* w = o.within_id != 0 ? s.tree.find(o.within_id) : nullptr;
                     Rect placed_r = w ? overlay::resolve_within(o.placement, anchor, natural, w->frame(), o.offset, o.at.value_or(s.input.cursor()), o.may_cover_anchor)
@@ -1868,7 +1870,7 @@ class window_host {
                         // so the click lands on what it was aimed at (one click, not two).
                         bool closed = false;
                         for (const auto& o : overlays_.items())
-                            if (o.layer > over->layer && o.dismiss == Dismiss::on_click_outside &&
+                            if (o.layer > over->layer && closes_outside(o.dismiss) &&
                                 !o.content.frame().contains(*pos) && !on_anchor(o, *pos)) {
                                 (void)emit(cx, Left{o.id});
                                 closed = true;
@@ -1893,9 +1895,13 @@ class window_host {
                         return false;
                     });
                     if (!gone.empty()) {
+                        bool eaten = false;
+                        for (std::uint64_t id : gone) eaten = eaten || overlays_.eats_press(id);
                         for (std::uint64_t id : gone) (void)emit(cx, Left{id});
                         dirty_ = true;
-                        return;
+                        // a click-through popup (Dismiss::on_click_through) closed: the
+                        // press goes on to what it was aimed at
+                        if (eaten) return;
                     }
                     // ...so it reaches the trigger, even though that menu captures
                     // every other press (a select in a page, not inside a modal)
@@ -2543,7 +2549,7 @@ class window_host {
             const Node* a = o.anchor_id != 0 ? tree_.find(o.anchor_id) : nullptr;
             for (std::size_t k = 0; a == nullptr && o.anchor_id != 0 && k < placed_roots.size(); ++k)
                 a = placed_roots[k]->find(o.anchor_id);
-            const Rect anchor = o.anchor_id != 0 ? (a ? a->frame() : Rect{}) : Rect{Vec2{}, size_};
+            const Rect anchor = o.anchor_rect ? *o.anchor_rect : o.anchor_id != 0 ? (a ? a->frame() : Rect{}) : Rect{Vec2{}, size_};
             const Vec2 natural = layout::measure(o.content, layout::Constraints{size_.x, size_.y}, measurer);
             const Node* w = o.within_id != 0 ? tree_.find(o.within_id) : nullptr;
             Rect placed = w ? overlay::resolve_within(o.placement, anchor, natural, w->frame(), o.offset, o.at.value_or(input_.cursor()), o.may_cover_anchor)

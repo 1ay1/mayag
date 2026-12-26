@@ -28,3 +28,6 @@ platform/macos_loop.hpp: static Class cls = [] {
 platform/macos_window.hpp: static Class cls = [] {
 platform/macos_window.hpp: static bool done = false;
 platform/win32_window.hpp: static Win32BringUp p;
+# The GPU begun before any window (gpu_prestart): main thread only, moved into
+# the first window that opens.
+platform/wayland.hpp: static VulkanBringUp p;

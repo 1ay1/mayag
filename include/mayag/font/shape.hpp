@@ -764,8 +764,10 @@ struct ShapedGlyph {
     /// Positional adjustment from the pen origin, in pixels.
     Vec2          offset{};
     /// Which face in the fallback chain produced this glyph. Index 0 is the
-    /// primary font; anything else came from a fallback.
-    std::uint8_t  face_index = 0;
+    /// primary font; anything else came from a fallback. (Sixteen bits: a
+    /// stack that web pages add fonts to passes 255 faces in a long session,
+    /// and a clamped index draws one font's glyph ids with another's outlines.)
+    std::uint16_t face_index = 0;
     /// True when no face in the chain had this codepoint — drawn as .notdef.
     bool          missing = false;
     /// Bidi embedding level of the run this glyph belongs to (odd = RTL).

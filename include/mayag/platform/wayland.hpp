@@ -469,7 +469,14 @@ struct TextInputState {
     if (sym == 0) return pos;
     if (const Key named = key_from_keysym(sym); named != Key::unknown) return named;
     // Latin keysyms are their ASCII code points: the shared character rule
-    return layout_key(pos, sym);
+    const Key key = layout_key(pos, sym);
+    // A key that types a character is not Backspace or Enter, whatever its
+    // code: a virtual keyboard (on-screen, remote desktop, wtype) puts `"` on
+    // any, and the press must not also erase or submit. (Letters at letter
+    // positions keep them: ctrl+c on a Russian layout.)
+    const bool types = (sym >= 0x20 && sym < 0xfd00) || (sym & 0xff000000u) == 0x01000000u;
+    if (key == pos && types && !is_char_key(pos)) return Key::unknown;
+    return key;
 }
 
 /// Which of a doubled key evdev code `code` (keysym `sym`) is: the left or
@@ -581,7 +588,8 @@ class WaylandWindow {
         // Driver init (instance + device) takes tens of ms and needs no
         // window, so it runs on a worker while we talk to the compositor.
         const bool allow_gpu = backend::gpu_policy::allows(backend::gpu_policy::Choice::vulkan);
-        if (allow_gpu) bringup_.start(std::move(gpu_));   // platform/gpu_bringup.hpp
+        if (auto& pre = prestart(); pre.pending()) bringup_ = std::move(pre);   // under way since gpu_prestart()
+        else if (allow_gpu) bringup_.start(std::move(gpu_));   // platform/gpu_bringup.hpp
 #endif
 
         cfg_    = cfg;
@@ -3598,7 +3606,14 @@ class WaylandWindow {
             return d;
         }
     };
-    GpuBringUp<backend::VulkanDevice, PrepareVulkan> bringup_;
+    using VulkanBringUp = GpuBringUp<backend::VulkanDevice, PrepareVulkan>;
+    VulkanBringUp bringup_;
+    /// The bring-up begun by gpu_prestart(), before any window exists; the
+    /// first window to open adopts it. Main thread only.
+    static VulkanBringUp& prestart() {
+        static VulkanBringUp p;
+        return p;
+    }
     const void* atlas_ = nullptr;
     std::function<void(backend::VulkanDevice&)> atlas_sync_;
     // A second, offscreen device just for read_pixels()/screenshots on the GPU
@@ -3633,10 +3648,30 @@ class WaylandWindow {
 
     ~WaylandWindow() = default;
 
+    /// Start the GPU's instance and device NOW, before the app has anything
+    /// to show: they need no window, and they are the longest single thing
+    /// before the first frame (NVIDIA: 0.2 - 0.4 s). An app calls this first
+    /// thing in main(); the window it opens adopts the result.
+    static void gpu_prestart() {
+#if MAYAG_GPU_VULKAN
+        if (!backend::gpu_policy::allows(backend::gpu_policy::Choice::vulkan)) return;
+        if (auto& pre = Impl::prestart(); !pre.pending()) pre.start(std::make_unique<backend::VulkanDevice>());
+#endif
+    }
+
     [[nodiscard]] static std::optional<WaylandWindow> open(const WindowConfig& cfg) {
         WaylandWindow w;
         w.p_ = std::make_unique<Impl>();
-        if (!w.p_->boot(cfg)) return std::nullopt;
+        if (!w.p_->boot(cfg)) {
+#if MAYAG_GPU_VULKAN
+            // No window will adopt the device gpu_prestart() began. Let it go
+            // now, while its driver is loaded: left to the static's destructor
+            // it is destroyed inside exit(), after the driver's own teardown,
+            // and the program that only had no display to open ends in a crash.
+            if (auto d = Impl::prestart().finish()) d->destroy();
+#endif
+            return std::nullopt;
+        }
         return w;
     }
 
@@ -3805,7 +3840,7 @@ static_assert(check_capabilities<WaylandWindow, caps<cap::event_fd, cap::replace
                                                             cap::reports_display_timing, cap::repeats_keys, cap::asks_for_redraw,
                                                             cap::owes_redraw, cap::knows_sight, cap::fullscreens, cap::manages_itself, cap::uploads_images,
                                                             cap::patches_images, cap::takes_text_input, cap::measures_photons,
-                                                            cap::pipes_clipboard>>());
+                                                            cap::prestarts_gpu, cap::pipes_clipboard>>());
 
 /// Whether this desktop can show a popover (WindowConfig::popover): KDE, sway,
 /// Hyprland, niri, COSMIC can, GNOME can't. Connects to it to find out.

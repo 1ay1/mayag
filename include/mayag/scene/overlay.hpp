@@ -52,7 +52,18 @@ enum class Dismiss : std::uint8_t {
     /// Modal: everything outside is blocked but nothing is dismissed except
     /// by the app.
     modal,
+    /// Clicking outside closes it, and that click still LANDS on what it was
+    /// aimed at: one click, not two. An editor's menus and completion popups,
+    /// where the next click is the next thing the user means to do (close a
+    /// tab, place the caret); a click that only closed the popup reads as a
+    /// dead mouse.
+    on_click_through,
 };
+
+/// Does a press outside close an overlay of this kind?
+[[nodiscard]] constexpr bool closes_outside(Dismiss d) noexcept {
+    return d == Dismiss::on_click_outside || d == Dismiss::on_click_through;
+}
 
 struct Overlay {
     Node          content;
@@ -60,6 +71,11 @@ struct Overlay {
 
     /// Node this is attached to; 0 means "viewport" (modals, toasts).
     std::uint64_t anchor_id = 0;
+
+    /// The anchor as a rect (window coordinates) when it is not a node: a
+    /// word in an editor's text, a mark on a chart. Placed and flipped
+    /// against it exactly as against a node's frame; wins over anchor_id.
+    std::optional<Rect> anchor_rect = std::nullopt;
 
     Placement placement = Placement::below_start;
     Dismiss   dismiss   = Dismiss::on_click_outside;
@@ -115,7 +131,7 @@ class OverlayList {
     /// True when any overlay blocks input to the content beneath it.
     [[nodiscard]] bool captures_input() const noexcept {
         for (const auto& o : items_) {
-            if (o.dismiss != Dismiss::never) return true;
+            if (o.dismiss != Dismiss::never && o.dismiss != Dismiss::on_click_through) return true;
         }
         return false;
     }
@@ -135,11 +151,17 @@ class OverlayList {
     [[nodiscard]] std::vector<std::uint64_t> dismissed_by(Vec2 p) const {
         std::vector<std::uint64_t> out;
         for (const auto& o : items_) {
-            if (o.dismiss == Dismiss::on_click_outside && !o.content.frame().contains(p)) {
+            if (closes_outside(o.dismiss) && !o.content.frame().contains(p)) {
                 out.push_back(o.id);
             }
         }
         return out;
+    }
+    /// Does closing overlay `id` by a press outside use that press up?
+    [[nodiscard]] bool eats_press(std::uint64_t id) const noexcept {
+        for (const auto& o : items_)
+            if (o.id == id) return o.dismiss != Dismiss::on_click_through;
+        return false;
     }
 
   private:

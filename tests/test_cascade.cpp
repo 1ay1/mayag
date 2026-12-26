@@ -440,6 +440,42 @@ struct Hover {
     }
 };
 
+// Letter spacing is a length like the font size: it scales with the display.
+struct TrackedText {
+    struct Model {};
+    using Msg = std::variant<std::monostate>;
+    using Cmd = mayag::Cmd<Msg>;
+    using Sub = mayag::Sub<Msg>;
+    static Cmd init(Model&) { return {}; }
+    static Cmd update(Model&, std::monostate) { return {}; }
+    static Node view(const Model&) {
+        return v(h(text<"TRACKED"> | font(20) | tracking(6) | fg(colors::white)) | pad(10)) | size(300, 80) | bg(colors::black);
+    }
+};
+
+static void test_tracking_scales() {
+    section("tracking at 2x");
+    AppConfig cfg;
+    cfg.size = {300, 80};
+    (void)run_headless<TrackedText>(cfg, [](auto& rt) {
+        // the last logical column with ink on it
+        const auto extent = [&] {
+            rt.tick();
+            float last = -1;
+            for (float x = 0; x < 300; x += 0.5f)
+                for (float y = 4; y < 60; y += 1)
+                    if (rt.window().pixel({x, y}).c0 > 0.5f) last = x;
+            return last;
+        };
+        const float one = extent();
+        rt.window().resize({300, 80}, 2.0f);
+        rt.tick();
+        const float two = extent();
+        if (one > 0) check(std::abs(one - two) < 3.0f, "a tracked line is as wide at 2x as at 1x (" + std::to_string(one) + " vs " + std::to_string(two) + ")");
+        return 0;
+    });
+}
+
 static void test_live_app() {
     section("live headless app");
     AppConfig cfg;
@@ -491,6 +527,7 @@ int main() {
     test_transitions();
     test_painter_transform();
     test_live_app();
+    test_tracking_scales();
     std::printf("%d checks, %d failures\n%s\n", checks, failures, failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
 }

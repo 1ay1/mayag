@@ -122,6 +122,51 @@ std::vector<std::vector<std::uint8_t>> run_script() {
     return frames;
 }
 
+// An editor's rows: each memoised, placed by hand in a clipped pane, with one
+// or two beyond each edge. A row painted past the edge paints nothing; the
+// paint cache must not replay that nothing once the row has scrolled in.
+struct Pane {
+    struct Model { float top = 0; };
+    struct By { float dy; };
+    using Msg = std::variant<By>;
+    using Cmd = mayag::Cmd<Msg>;
+    using Sub = mayag::Sub<Msg>;
+    static Cmd init(Model&) { return {}; }
+    static Cmd update(Model& m, By b) { m.top += b.dy; return {}; }
+    static Node view(const Model& m) {
+        constexpr float kRow = 20;
+        std::vector<Node> layers;
+        const int first = static_cast<int>(m.top / kRow);
+        for (int i = std::max(0, first - 2); i < first + 9; ++i) {
+            const auto build = [&] {
+                return (h(text_owned("line " + std::to_string(i)) | fg(var::text_primary),
+                          h(text<"in a clip of its own"> | fg(var::text_secondary)) | size(60, 14) | clip)
+                        | height(kRow)).build();
+            };
+            Node row = g_memo ? memo(static_cast<std::uint64_t>(i) + 100, build)
+                              : [&] { Node w{NodeKind::box}; w.add_child(build()); return w; }();
+            layers.push_back((h(node(std::move(row))) | absolute(4, static_cast<float>(i) * kRow - m.top)).build());
+        }
+        return (v(h_list(std::move(layers)) | size(260, 130) | clip | bg(var::surface)) | pad(30) | bg(var::background)).build();
+    }
+};
+
+std::vector<std::vector<std::uint8_t>> run_pane() {
+    std::vector<std::vector<std::uint8_t>> frames;
+    AppConfig cfg;
+    cfg.size = {320, 200};
+    (void)run_headless<Pane>(cfg, [&](auto& rt) {
+        const auto shot = [&] { rt.tick(); frames.push_back(rt.window().read_pixels()); };
+        shot(), shot();
+        for (const float dy : {10.f, 0.f, 10.f, 20.f, 0.f, 40.f, 0.f, 13.f, 0.f, 20.f, -20.f, 0.f, -40.f, -10.f, 0.f, -20.f, 0.f}) {
+            rt.send(Pane::By{dy});
+            shot();
+        }
+        return 0;
+    });
+    return frames;
+}
+
 }  // namespace
 
 int main() {
@@ -206,6 +251,15 @@ int main() {
                 }
             std::printf("        differs in x %d..%d y %d..%d (w %d)\n", x0, x1, y0, y1, w);
         }
+    }
+    {
+        g_memo = false;
+        const auto want = run_pane();
+        g_memo = true;
+        const auto got = run_pane();
+        check(want.size() == got.size() && want.size() > 10 && want[1] != want[2], "the pane scrolled");
+        for (std::size_t i = 0; i < want.size() && i < got.size(); ++i)
+            check(want[i] == got[i], "pane frame " + std::to_string(i) + ": rows scrolled in from past the edge are drawn");
     }
     std::printf("\n%s  %d checks, %d failures\n", failures == 0 ? "PASS" : "FAIL", checks, failures);
     return failures == 0 ? 0 : 1;

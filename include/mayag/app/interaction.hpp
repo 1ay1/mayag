@@ -288,6 +288,13 @@ class Interaction {
                 std::uint64_t target = 0;
                 Vec2 local{};
                 scroll_target(root, e.position, target, local);
+                if (target == 0) {
+                    // Nothing here scrolls: the innermost named node hears the
+                    // wheel, so a list that moves a selection (a palette, a
+                    // menu, a tab strip) can act on it.
+                    target = identify(root, e.position);
+                    if (const Node* n = target != 0 ? root.find(target) : nullptr) local = e.position - n->frame().origin;
+                }
 
                 if (target != 0) {
                     out.push_back(Gesture{Gesture::Kind::scroll, target, e.position, local,

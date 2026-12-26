@@ -45,6 +45,10 @@ struct PaintOptions {
     /// The opaque colour the frame is cleared to, which text drawn on no fill
     /// of its own sits on (alpha 0 = unknown). See DrawList::set_text_backdrop.
     Color<Srgb>          clear_color{0.0f, 0.0f, 0.0f, 0.0f};
+    /// While a PaintCache records a subtree: the clip it is painted under,
+    /// and set true when that clip cost the recording anything.
+    const Rect*          outer_clip = nullptr;
+    bool*                cut        = nullptr;
 };
 
 namespace detail {
@@ -131,6 +135,7 @@ inline void canvas_text(DrawList& dl, std::string_view s, const Rect& box, TextS
     ts.variations.auto_optical_size(own.size);   // logical, before DPI scaling
     ts.size = own.size * cx->dpi * cx->xf.sy;
     ts.cell_px = own.cell_px * cx->dpi * cx->xf.sx;
+    ts.letter_spacing = own.letter_spacing * cx->dpi * cx->xf.sx;
     ts.color = detail::apply_opacity(own.color, cx->opacity);
     const Rect at{Vec2{cx->frame.origin.x + box.origin.x, cx->frame.origin.y + box.origin.y}, box.size};
     cx->glyphs->draw_text(dl, s, cx->xf.map(at.scale(cx->dpi)), ts);
@@ -203,7 +208,12 @@ class PaintCache {
             Entry& e = it->second;
             const Vec2 d{whole.x - e.origin.x, whole.y - e.origin.y};
             const Rect moved{Vec2{e.bounds.origin.x + d.x, e.bounds.origin.y + d.y}, e.bounds.size};
-            if (!bounded || e.bounds.size.x <= 0.0f || cur.intersect(moved) == moved) {
+            // Painted partly (or wholly) outside its clip, a recording lacks
+            // what was culled: a row that has scrolled into view since must
+            // not replay the nothing it painted below the edge.
+            const bool usable = e.cut ? d.x == 0.0f && d.y == 0.0f && cur == e.clip
+                                      : !bounded || e.bounds.size.x <= 0.0f || cur.intersect(moved) == moved;
+            if (usable) {
                 e.frame = frame_;
                 if (verify_) verify(n, dl, opts, opacity, xf, *e.rec, d);
                 dl.replay(e.rec, d);
@@ -216,10 +226,15 @@ class PaintCache {
         const DrawList::Mark before = dl.mark();
         PaintOptions inner = opts;
         inner.cache = nullptr;   // nested memo roots are part of this recording
+        bool cut = false;
+        inner.outer_clip = &cur;
+        inner.cut = &cut;
         detail::paint_node(n, dl, inner, opacity, xf);
         Entry& e = entries_[k];
         e.frame = frame_;
         e.origin = whole;
+        e.cut = cut;
+        e.clip = cur;
         // (a list that drew the last one may still hold it: Span::away)
         if (e.rec == nullptr || e.rec.use_count() > 1) e.rec = std::make_shared<DrawList::Recording>();
         dl.record_since(first, cur, *e.rec, ++last_id_);
@@ -274,7 +289,7 @@ class PaintCache {
         dl.rewind(m);
     }
     bool verify_ = false;
-    struct Entry { std::shared_ptr<DrawList::Recording> rec; Vec2 origin{}; Rect bounds{}; std::uint64_t frame = 0; };
+    struct Entry { std::shared_ptr<DrawList::Recording> rec; Vec2 origin{}; Rect bounds{}; Rect clip{}; bool cut = false; std::uint64_t frame = 0; };
     std::unordered_map<std::uint64_t, Entry> entries_;
     std::uint64_t frame_ = 0, atlas_epoch_ = ~0ull;
     /// The names of what this cache recorded (DrawList::Recording::id): each
@@ -322,7 +337,12 @@ inline void paint_node(const Node& node, DrawList& dl, const PaintOptions& opts,
         // Off-screen and nothing below that could be elsewhere: done. (A
         // clipping node hides its subtree; a leaf has none.) Text, the bulk
         // of any list, is always a leaf.
-        if (!own_visible && (st.clip || node.children().empty())) return;
+        if (!own_visible && (st.clip || node.children().empty())) {
+            // (inside the outer clip, it was one of the subtree's own that
+            // hid it, and that moves with it)
+            if (opts.cut != nullptr && opts.outer_clip->intersect(frame) != frame) *opts.cut = true;
+            return;
+        }
     }
 
     // ── outer shadows ───────────────────────────────────────────────────
@@ -372,7 +392,10 @@ inline void paint_node(const Node& node, DrawList& dl, const PaintOptions& opts,
 
     // ── children ─────────────────────────────────────────────────────────────────────
     const bool clipping = st.clip && !node.children().empty();
-    if (clipping) dl.push_clip(frame);
+    if (clipping) {
+        if (opts.cut != nullptr && opts.outer_clip->intersect(frame) != frame) *opts.cut = true;
+        dl.push_clip(frame);
+    }
 
     // A scroll viewport's content lands on whole device pixels. Trackpads
     // scroll by fractional pixels; painting at the fractional offset would
@@ -418,6 +441,10 @@ inline void paint_node(const Node& node, DrawList& dl, const PaintOptions& opts,
         ts.variations.auto_optical_size(st.text.size);   // logical, before DPI scaling
         ts.size  = st.text.size * opts.dpi_scale * xf.sy;
         ts.cell_px = st.text.cell_px * opts.dpi_scale * xf.sx;   // the grid is in the same pixels as the glyphs
+        // ...and so is tracking: left in logical pixels it was half as strong at
+        // 2x, so a tightened title drew wider than layout measured and was cut
+        // short with an ellipsis ("Settin...")
+        ts.letter_spacing = st.text.letter_spacing * opts.dpi_scale * xf.sx;
         ts.color = apply_opacity(st.text.color, alpha);
         opts.glyphs->draw_text(dl, node.text(), xf.map(deflate(unmapped, st.layout.padding)), ts);
     }
