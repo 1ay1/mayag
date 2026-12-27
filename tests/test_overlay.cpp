@@ -116,6 +116,20 @@ int main() {
               "a menu keeps every item, slid inside the window");
     }
 
+    section("a menu that has to slide back in keeps clear of the edge");
+    {
+        const Vec2 size{200.0f, 300.0f};
+        const Vec2 corner{kViewport.x - 20.0f, kViewport.y - 20.0f};
+        const Rect flat = overlay::resolve(Placement::cursor, {}, size, kViewport, 0.0f, corner);
+        check(flat.right() == kViewport.x && flat.bottom() == kViewport.y, "with no margin asked for it is flat against the edge");
+        const Rect r = overlay::resolve(Placement::cursor, {}, size, kViewport, 0.0f, corner, false, 6.0f);
+        check(r.right() == kViewport.x - 6.0f && r.bottom() == kViewport.y - 6.0f, "with one, that far from both");
+        const Rect in = overlay::resolve(Placement::cursor, {}, size, kViewport, 0.0f, {2.0f, 2.0f}, false, 6.0f);
+        check(in.left() == 2.0f && in.top() == 2.0f, "one that fits where it was put stays there");
+        const Rect big = overlay::resolve(Placement::cursor, {}, {kViewport.x, kViewport.y}, kViewport, 0.0f, {50.0f, 50.0f}, false, 6.0f);
+        check(big.left() == 0.0f && big.top() == 0.0f, "one as large as the window is not pushed off it");
+    }
+
     section("a submenu with no room right opens left");
     {
         const Rect anchor{kViewport.x - 50.0f, 100.0f, 40.0f, 24.0f};

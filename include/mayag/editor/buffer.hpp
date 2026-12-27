@@ -1520,7 +1520,7 @@ class EditorState {
         const auto A = static_cast<std::ptrdiff_t>(a);
         // states: the one line a starts in stays; the removed+1 after it go, `added` after it come
         ol_state_.erase(ol_state_.begin() + A + 1, ol_state_.begin() + A + 1 + removed + 1);
-        ol_state_.insert(ol_state_.begin() + A + 1, static_cast<std::size_t>(added), LineState{0xFF, 0xFF, 0xFF});   // unknown: never equal
+        ol_state_.insert(ol_state_.begin() + A + 1, static_cast<std::size_t>(added), LineState{.block_comment = 0xFF, .string = 15, .fence = 3, .tag = 3});   // unknown: never equal
         ol_sym_.erase(ol_sym_.begin() + A, ol_sym_.begin() + A + removed + 1);
         ol_sym_.insert(ol_sym_.begin() + A, static_cast<std::size_t>(added), -1);
         ol_valid_ = std::min(ol_valid_, a);

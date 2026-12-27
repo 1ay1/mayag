@@ -309,7 +309,7 @@ static void test_syntax() {
     }
     check(lifetime && mac, "rust lifetimes and macros");
 
-    check(language_for("src/main.rs").name == "Rust" && language_for("a.tsx").name == "TypeScript" &&
+    check(language_for("src/main.rs").name == "Rust" && language_for("a.tsx").name == "TSX" && language_for("a.ts").name == "TypeScript" &&
           language_for("README").name == "Plain Text", "language from file extension");
     check(language_for("/etc/nginx/nginx.conf").name == "Config" && language_for("deploy/k8s.yaml").name == "YAML" &&
           language_for("x/CMakeLists.txt").name == "CMake" && language_for("Dockerfile.dev").name == "Dockerfile" &&
@@ -321,6 +321,188 @@ static void test_syntax() {
         for (const auto& x : kinds(y, "  - name: web  # svc").first) key = key || (x.kind == Tok::property && x.end - x.start == 4);
         for (const auto& x : kinds(y, "http://x").first) url_key = url_key || x.kind == Tok::property;
         check(key && !url_key, "yaml: `- key:` is a property, a URL is not");
+    }
+    {
+        const auto has = [&](const Language& l, std::string_view text, std::string_view word, Tok k, LineState in = {}) {
+            std::vector<Span> out;
+            highlight_line(l, text, in, out);
+            const auto at = text.find(word);
+            for (const auto& x : out) if (x.start <= at && at < x.end) return x.kind == k;
+            return k == Tok::text;
+        };
+        const auto& cm = language_named("CMake");
+        std::vector<Span> none;
+        const LineState open = highlight_line(cm, "#[[ one", {}, none);
+        check(open.block_comment == 1 && has(cm, "two ]] set(V main.cpp) # x", "two", Tok::comment, open) &&
+              has(cm, "two ]] set(V main.cpp) # x", "set", Tok::function, open) &&
+              has(cm, "two ]] set(V main.cpp) # x", "cpp", Tok::text, open), "cmake: a bracket comment takes lines; main.cpp is a file");
+        check(has(language_named("Shell"), "tar xf a.tgz", "tgz", Tok::text) && has(cpp, "n = a.size;", "size", Tok::property),
+              "a.b is a member where the language has members");
+        check(has(language_named("TOML"), "[[bin]]", "]]", Tok::type), "toml: [[table]] is one header");
+        Language ml = mayag::editor::detail::sorted(Language{.name = "ML", .line_comment = "--", .juxtaposed = true, .pod = true, .line_string = "\\\\"});
+        check(has(ml, "x = Just (y) + go(z)", "Just", Tok::type) && has(ml, "x = Just (y) + go(z)", "go", Tok::function),
+              "where a function stands before its argument, only f(x) is a call");
+        const LineState doc = highlight_line(ml, "=head1 NAME", {}, none);
+        check(doc.block_comment == 1 && has(ml, "sub f", "sub", Tok::comment, doc) &&
+              highlight_line(ml, "=cut", doc, none).block_comment == 0 && has(ml, "x =pod", "pod", Tok::text),
+              "documentation runs from =word to =cut");
+        check(has(ml, "s = \\\\one -- two", "two", Tok::string), "a line string takes the rest of its line");
+        Language dl = mayag::editor::detail::sorted(Language{.name = "D", .line_comment = "//", .block_open = "/*", .block_close = "*/",
+                                                             .block_open2 = "/+", .block_close2 = "+/"});
+        const LineState deep = highlight_line(dl, "/+ a /+ b +/", {}, none);
+        check(deep.block_comment == 1 && deep.more == 1 && has(dl, "c +/ x /* d */ y", "c", Tok::comment, deep) &&
+              has(dl, "c +/ x /* d */ y", "x", Tok::text, deep) && has(dl, "c +/ x /* d */ y", "d", Tok::comment, deep) &&
+              highlight_line(dl, "c +/ x", deep, none) == LineState{}, "a second block comment nests and takes lines");
+        const LineState rawst = highlight_line(rs, "let s = r#\"a \"b\"", {}, none);
+        check(rawst.string == 5 && rawst.more == 1 && has(rs, "c \" d\"# + 1; // e", "d", Tok::string, rawst) &&
+              has(rs, "c \" d\"# + 1; // e", "e", Tok::comment, rawst) &&
+              highlight_line(rs, "c\"# x", rawst, none) == LineState{} && has(rs, "f(br\"x\", r)", "x", Tok::string),
+              "rust: a raw string ends at its own count of #");
+        check(has(language_named("Go"), "type shape struct {", "shape", Tok::type) &&
+              has(language_named("Python"), "class point(base):", "point", Tok::type) &&
+              has(language_named("TypeScript"), "function pick<T>(x: T) {}", "pick", Tok::function) &&
+              has(cpp, "struct point { int x; };", "point", Tok::type), "the name a keyword introduces is what it says");
+        const auto& mk = language_named("Makefile");
+        check(has(mk, "\t$(CC) -o $@ $(shell ls)", "CC", Tok::special) && has(mk, "\t$(CC) -o $@ $(shell ls)", "@", Tok::special) &&
+              has(mk, "\t$(CC) -o $@ $(shell ls)", "shell", Tok::text), "make: $(NAME) and $@ are variables");
+
+        // what a line leaves the next one in: a heredoc, a raw string, a literal of words
+        const auto& sh = language_named("Shell");
+        const LineState here = highlight_line(sh, "cat <<-EOF # note", {}, none);
+        check(here.string == mayag::editor::detail::str_heredoc && has(sh, "cat <<-EOF # note", "note", Tok::comment) &&
+              has(sh, "if x", "if", Tok::string, here) && highlight_line(sh, "EOFS", here, none) == here &&
+              highlight_line(sh, "\tEOF", here, none) == LineState{} &&
+              highlight_line(sh, "cat <<< word", {}, none) == LineState{} && highlight_line(sh, "x=$((1<<2))", {}, none) == LineState{},
+              "shell: a heredoc runs to the line that is its terminator");
+        const LineState rawcpp = highlight_line(cpp, "auto s = R\"x(a )\" b", {}, none);
+        check(rawcpp.string == mayag::editor::detail::str_paren_raw && has(cpp, "c )y\" d )x\" + e;", "d", Tok::string, rawcpp) &&
+              has(cpp, "c )y\" d )x\" + e;", "e", Tok::text, rawcpp) && has(cpp, "f(R\"(a \"b\" c)\", g)", "b", Tok::string) &&
+              has(cpp, "f(R\"(a \"b\" c)\", g)", "g", Tok::text), "c++: a raw string ends at its own delimiter");
+        const auto& ts = language_named("TypeScript");
+        check(has(ts, "if (!/^\\d+\"$/.test(s)) x = a / 2 / b;", "d+", Tok::string) &&
+              has(ts, "if (!/^\\d+\"$/.test(s)) x = a / 2 / b;", "test", Tok::function) &&
+              has(ts, "if (!/^\\d+\"$/.test(s)) x = a / 2 / b;", "b;", Tok::text) && has(ts, "<b>x</b> + y / 2", "y", Tok::text),
+              "a / where a value could begin opens a regular expression");
+        Language rb = mayag::editor::detail::sorted(Language{.name = "Rb", .line_comment = "#", .percent_literals = true, .sigils = true,
+                                                             .quote_words = true});
+        const LineState words = highlight_line(rb, "x = %w[a [b", {}, none);
+        check(words.string == mayag::editor::detail::str_delimited && has(rb, "c] d] + e", "d", Tok::string, words) &&
+              has(rb, "c] d] + e", "e", Tok::text, words) && has(rb, "y = n % w", "w", Tok::text) &&
+              has(rb, "~r/a b/i + c", "b", Tok::string) && has(rb, "~r/a b/i + c", "c", Tok::text) &&
+              has(rb, "x = s/a b/c d/g + e", "d", Tok::string) && has(rb, "x = s/a b/c d/g + e", "e", Tok::text) &&
+              has(rb, "$h{s} / k", "k", Tok::text), "delimited literals nest their brackets and take lines");
+        const auto& md = language_named("Markdown");
+        const LineState fenced = highlight_line(md, "```cpp", {}, none);
+        check(fenced.inner != 0 && md.embedded.numbered(fenced.inner) == &cpp && sizeof(LineState) == 8 &&
+              has(md, "int x; // c", "int", Tok::type, fenced) && has(md, "int x; // c", "c", Tok::comment, fenced) &&
+              highlight_line(md, "/* open", fenced, none).block_comment == 1 &&
+              highlight_line(md, "```", highlight_line(md, "/* open", fenced, none), none) == LineState{} &&
+              highlight_line(md, "~~~ what", {}, none).inner == 0 && has(md, "int x;", "int", Tok::string, highlight_line(md, "~~~ what", {}, none)),
+              "markdown: a fence's code is read as the language it names");
+        Language page = mayag::editor::detail::sorted(Language{
+            .name = "Page", .markup = true,
+            .embedded = {[](std::string_view name) -> std::uint16_t { return name == "javascript" || name == "ts" ? 7 : 0; },
+                         [](std::uint16_t number) -> const Language* { return number == 7 ? &language_named("TypeScript") : nullptr; }}});
+        const LineState script = highlight_line(page, "<p>a</p><script defer>let a = 1;", {}, none);
+        check(script.inner == 7 && has(page, "<p>a</p><script defer>let a = 1;", "let", Tok::keyword) &&
+              has(page, "const b = '</p>'; // c </script><i id=x>let</i>", "const", Tok::keyword, script) &&
+              has(page, "const b = '</p>'; // c </script><i id=x>let</i>", "</p>", Tok::string, script) &&
+              has(page, "const b = '</p>'; // c </script><i id=x>let</i>", "id", Tok::property, script) &&
+              has(page, "const b = '</p>'; // c </script><i id=x>let</i>", "let", Tok::text, script) &&
+              highlight_line(page, "x </script>", script, none) == LineState{} &&
+              highlight_line(page, "<style>a {", {}, none) == LineState{} && highlight_line(page, "<script src=x />", {}, none) == LineState{},
+              "markup: a script is read as its language, to its closing tag");
+
+        // what a string holds that is code: `${x}` over lines, "#{x}", f"{x}", "$name"
+        const std::string_view tpl = "const s = `one ${two + 3} four ${f(`five ${six}`)} seven` + eight;";
+        const LineState tin = highlight_line(ts, "s = `one ${two +", {}, none);
+        const LineState tin2 = highlight_line(ts, "  { a: 3 }.a} four", tin, none);
+        check(has(ts, tpl, "one", Tok::string) && has(ts, tpl, "two", Tok::text) && has(ts, tpl, "3", Tok::number) &&
+              has(ts, tpl, "four", Tok::string) && has(ts, tpl, "five", Tok::string) && has(ts, tpl, "six", Tok::text) &&
+              has(ts, tpl, "seven", Tok::string) && has(ts, tpl, "eight", Tok::text) && has(ts, tpl, "${", Tok::special) &&
+              highlight_line(ts, tpl, {}, none) == LineState{} && tin != LineState{} && tin.string == 0 &&
+              has(ts, "  { a: 3 }.a} four", "3", Tok::number, tin) && has(ts, "  { a: 3 }.a} four", "four", Tok::string, tin) &&
+              tin2 != LineState{} && has(ts, "five` + six", "five", Tok::string, tin2) &&
+              has(ts, "five` + six", "six", Tok::text, tin2) && highlight_line(ts, "five` + six", tin2, none) == LineState{} &&
+              highlight_line(ts, "if (a) { b(`c`); }", {}, none) == LineState{},
+              "a template's ${ } is code, however the two nest and whatever lines they take");
+        const std::string_view fs = "x = rb'\\d' + f\"{name!r} is {{raw}} {d['key']}\" + rest";
+        const LineState ftriple = highlight_line(py, "s = f\"\"\"a {b}", {}, none);
+        check(has(py, fs, "rb", Tok::string) && has(py, fs, "name", Tok::text) && has(py, fs, "raw", Tok::string) &&
+              has(py, fs, "key", Tok::string) && has(py, fs, " is", Tok::string) && has(py, fs, "rest", Tok::text) &&
+              has(py, "buf = 1", "buf", Tok::text) && has(py, "s = \"{x}\"", "x", Tok::string) &&
+              ftriple.string == mayag::editor::detail::str_triple_double && ftriple.more == 1 &&
+              has(py, "s = f\"\"\"a {b}", "b", Tok::text) && has(py, "c {d} \"\"\" + e", "c", Tok::string, ftriple) &&
+              has(py, "c {d} \"\"\" + e", "d", Tok::text, ftriple) && has(py, "c {d} \"\"\" + e", "e", Tok::text, ftriple) &&
+              highlight_line(py, "c {d} \"\"\" + e", ftriple, none) == LineState{},
+              "python: r, b and f begin a string, and an f-string's { } is code");
+        const LineState hdoc = highlight_line(sh, "cat <<EOF", {}, none);
+        const LineState hraw = highlight_line(sh, "cat <<'EOF'", {}, none);
+        check(has(sh, "echo \"hi $USER in ${HOME}/x\" y", "hi", Tok::string) && has(sh, "echo \"hi $USER in ${HOME}/x\" y", "USER", Tok::special) &&
+              has(sh, "echo \"hi $USER in ${HOME}/x\" y", "HOME", Tok::special) && has(sh, "echo \"hi $USER in ${HOME}/x\" y", "/x", Tok::string) &&
+              has(sh, "echo 'hi $USER'", "USER", Tok::string) && has(sh, "a $X b", "X", Tok::special, hdoc) &&
+              has(sh, "a $X b", "b", Tok::string, hdoc) && has(sh, "a $X b", "X", Tok::string, hraw) &&
+              has(sh, "echo \"at $(date +%s) now\" z", "date", Tok::text) && has(sh, "echo \"at $(date +%s) now\" z", "now", Tok::string) &&
+              has(sh, "echo \"at $((1 + 2)) now\" z", "now", Tok::string) && has(sh, "echo \"at $((1 + 2)) now\" z", "z", Tok::text),
+              "shell: \"$name\" is a variable in a string and in a heredoc, not in '..' nor <<'EOF'");
+        Language kt = mayag::editor::detail::sorted(Language{.name = "Kt", .keywords = {"if"}, .line_comment = "//", .triple_quotes = true,
+                                                             .heredocs = 3, .interpolation = "${", .interpolating = "\"", .dollar_names = true});
+        Language sw = mayag::editor::detail::sorted(Language{.name = "Sw", .line_comment = "//", .interpolation = "\\(", .interpolating = "\""});
+        const std::string_view ks = "val s = \"a ${m[\"k\"].n} $z b } c\" + d";
+        const LineState two = highlight_line(kt, "f(<<~A, <<~B)", {}, none);
+        check(has(kt, ks, "a ", Tok::string) && has(kt, ks, "m[", Tok::text) && has(kt, ks, "k", Tok::string) && has(kt, ks, "n}", Tok::property) &&
+              has(kt, ks, "z", Tok::special) && has(kt, ks, "b }", Tok::string) && has(kt, ks, "c", Tok::string) && has(kt, ks, "d", Tok::text) &&
+              has(kt, "'${x}'", "x", Tok::string) && has(kt, "\"${unclosed\" + y", "y", Tok::text) &&
+              has(sw, "\"a \\(b + 1) c\" + d", "b", Tok::text) && has(sw, "\"a \\(b + 1) c\" + d", "c", Tok::string) &&
+              has(sw, "\"a \\(b + 1) c\" + d", "d", Tok::text) &&
+              two.string == mayag::editor::detail::str_heredoc && highlight_line(kt, "A", two, none) == two &&
+              has(kt, "if", "if", Tok::string, two) && highlight_line(kt, "B", two, none) == LineState{},
+              "\"${x}\", \"$x\" and \"\\(x)\" are code in a string; two heredocs on a line end at the second");
+        Language lua = mayag::editor::detail::sorted(Language{.name = "Lu", .line_comment = "--", .block_open = "--[[", .block_close = "]]",
+                                                              .string_open = "[[", .string_close = "]]", .long_brackets = true});
+        const LineState lstr = highlight_line(lua, "x = [==[ a", {}, none);
+        const LineState lcom = highlight_line(lua, "y = 1 --[=[ a", {}, none);
+        check(has(lua, "x = [==[ a ]] b ]==] + c", "b", Tok::string) && has(lua, "x = [==[ a ]] b ]==] + c", "c", Tok::text) &&
+              has(lua, "x = t[u[1]] + [[s]] -- c", "u", Tok::text) && has(lua, "x = t[u[1]] + [[s]] -- c", "s", Tok::string) &&
+              has(lua, "x = t[u[1]] + [[s]] -- c", "c", Tok::comment) && lstr.string == mayag::editor::detail::str_long && lstr.more == 2 &&
+              has(lua, "b ]] ]=] c ]==] d", "c", Tok::string, lstr) && has(lua, "b ]] ]=] c ]==] d", "d", Tok::text, lstr) &&
+              highlight_line(lua, "b ]==] d", lstr, none) == LineState{} && has(lua, "b ]] c ]=] d", "c", Tok::comment, lcom) &&
+              has(lua, "b ]] c ]=] d", "d", Tok::text, lcom) && highlight_line(lua, "--[[ a ]] b", {}, none) == LineState{} &&
+              highlight_line(lua, "--[[ a", {}, none).string == mayag::editor::detail::str_long,
+              "lua: a long bracket closes at its own level, string or comment");
+        check(has(rs, "for i in 0..len { }", "len", Tok::text) && has(rs, "for i in 0..len { }", "0", Tok::number) &&
+              has(rs, "let x = 1.max(2) + 1.5e-3 + 0x1e+y + 1_000.0f32;", "max", Tok::function) &&
+              has(rs, "let x = 1.max(2) + 1.5e-3 + 0x1e+y + 1_000.0f32;", "-3", Tok::number) &&
+              has(rs, "let x = 1.max(2) + 1.5e-3 + 0x1e+y + 1_000.0f32;", "y", Tok::text) &&
+              has(rs, "let x = 1.max(2) + 1.5e-3 + 0x1e+y + 1_000.0f32;", "f32", Tok::number) &&
+              has(cpp, "auto n = 1'000'000 + 1.f + 2.;", "'000'", Tok::number) && has(cpp, "auto n = 1'000'000 + 1.f + 2.;", ".f", Tok::number),
+              "a number ends before a range's .. and a method's dot");
+
+        // JSX: an element where a value could begin, its children text, {x} code again
+        const auto& tsx = language_named("TSX");
+        const std::string_view el = "return <div className=\"x\" on={() => go(1)}>Hello don't {who} <b>bold</b> /usr</div>; let y = 1";
+        const LineState open_tag = highlight_line(tsx, "  <Button", {}, none);
+        const LineState in_tag = highlight_line(tsx, "    onClick={() => {", open_tag, none);
+        const LineState children = highlight_line(tsx, "    }} disabled>", in_tag, none);
+        const LineState list = highlight_line(tsx, "  {items.map(item => (", children, none);
+        check(has(tsx, el, "div", Tok::keyword) && has(tsx, el, "className", Tok::property) && has(tsx, el, "\"x\"", Tok::string) &&
+              has(tsx, el, "go", Tok::function) && has(tsx, el, "Hello", Tok::text) && has(tsx, el, "'t", Tok::text) &&
+              has(tsx, el, "who", Tok::text) && has(tsx, el, "bold", Tok::text) && has(tsx, el, "/usr", Tok::text) &&
+              has(tsx, el, "let", Tok::keyword) && highlight_line(tsx, el, {}, none) == LineState{} &&
+              has(tsx, "a &amp; b & c", "amp", Tok::constant, children) && has(tsx, "a &amp; b & c", "c", Tok::text, children) &&
+              has(tsx, "  <Button", "Button", Tok::type) && open_tag != LineState{} && has(tsx, "    onClick={() => {", "onClick", Tok::property, open_tag) &&
+              has(tsx, "    }} disabled>", "disabled", Tok::property, in_tag) && has(tsx, "  it's if text", "if", Tok::text, children) &&
+              has(tsx, "  it's if text", "'s", Tok::text, children) && has(tsx, "  {items.map(item => (", "map", Tok::function, children) &&
+              has(tsx, "    <li key={item.id}>if {item.name}</li>", "key", Tok::property, list) &&
+              has(tsx, "    <li key={item.id}>if {item.name}</li>", "if", Tok::text, list) &&
+              highlight_line(tsx, "    <li key={item.id}>if {item.name}</li>", list, none) == list &&
+              highlight_line(tsx, "  ))}", list, none) == children && highlight_line(tsx, "  </Button>", children, none) == LineState{} &&
+              highlight_line(tsx, "  <br/> <>a</>", children, none) == children &&
+              highlight_line(tsx, "const f = <T,>(x: T) => x; const g = <T extends U>(x: T) => x;", {}, none) == LineState{} &&
+              highlight_line(tsx, "type F = <T>(x: T) => T; if (a < b && c > d) x = new Map<string, Foo>();", {}, none) == LineState{} &&
+              highlight_line(tsx, "function pick<T>(x: Array<T>): Promise<T> { return a <b> c; }", {}, none) == LineState{} &&
+              highlight_line(ts, "const f = <T>(x: T) => x; const el = <b>x</b>;", {}, none) == LineState{},
+              "tsx: an element's attributes, its text and its {code}, over lines; a generic is no element");
     }
 
     // Incremental cache: an edit far down does not need the top relexed.

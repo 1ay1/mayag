@@ -111,6 +111,11 @@ struct Overlay {
     /// the anchor and stays whole, instead of being shortened to fit one
     /// side (a dropdown's trigger must stay clickable; a menu's row need not).
     bool may_cover_anchor = false;
+
+    /// Kept this far from the window's edge when it has to slide back in (a
+    /// context menu opened near the bottom): a menu pressed flat against the
+    /// edge reads as cut off. One placed there on purpose stays where it is.
+    float edge = 0.0f;
 };
 
 /// The overlay layer for one frame.
@@ -178,7 +183,7 @@ namespace overlay {
 /// system does this and it is the first thing users notice missing.
 [[nodiscard]] inline Rect resolve(Placement placement, const Rect& anchor,
                                   Vec2 size, Vec2 viewport, float gap,
-                                  Vec2 cursor = {}, bool may_cover_anchor = false) {
+                                  Vec2 cursor = {}, bool may_cover_anchor = false, float edge = 0.0f) {
     Vec2 pos{};
 
     switch (placement) {
@@ -223,8 +228,11 @@ namespace overlay {
     }
 
     // ---- slide back on screen ----
-    pos.x = num::clamp(pos.x, 0.0f, num::max(viewport.x - size.x, 0.0f));
-    pos.y = num::clamp(pos.y, 0.0f, num::max(viewport.y - size.y, 0.0f));
+    {
+        const float max_x = num::max(viewport.x - size.x, 0.0f), max_y = num::max(viewport.y - size.y, 0.0f);
+        pos.x = pos.x > max_x ? num::max(max_x - edge, 0.0f) : pos.x < 0.0f ? num::min(edge, max_x) : pos.x;
+        pos.y = pos.y > max_y ? num::max(max_y - edge, 0.0f) : pos.y < 0.0f ? num::min(edge, max_y) : pos.y;
+    }
 
     // ---- never cover the anchor ----
     // A dropdown taller than the room on either side would otherwise slide
@@ -249,9 +257,9 @@ namespace overlay {
 /// The same, kept inside `bounds` (an editor's code area, say) rather than
 /// the window: placement, flipping and clamping all happen in that rect.
 [[nodiscard]] inline Rect resolve_within(Placement placement, const Rect& anchor, Vec2 size, const Rect& bounds,
-                                         float gap, Vec2 cursor = {}, bool may_cover_anchor = false) {
+                                         float gap, Vec2 cursor = {}, bool may_cover_anchor = false, float edge = 0.0f) {
     const Vec2 o = bounds.origin;
-    Rect r = resolve(placement, Rect{anchor.origin - o, anchor.size}, size, bounds.size, gap, cursor - o, may_cover_anchor);
+    Rect r = resolve(placement, Rect{anchor.origin - o, anchor.size}, size, bounds.size, gap, cursor - o, may_cover_anchor, edge);
     r.origin = r.origin + o;
     return r;
 }

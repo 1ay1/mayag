@@ -1389,8 +1389,8 @@ class window_host {
                     const Rect anchor = o.anchor_rect ? *o.anchor_rect : o.anchor_id != 0 ? (a ? a->frame() : Rect{}) : Rect{Vec2{}, s.size};
                     const Vec2 natural = layout::measure(o.content, layout::Constraints{s.size.x, s.size.y}, measurer);
                     const Node* w = o.within_id != 0 ? s.tree.find(o.within_id) : nullptr;
-                    Rect placed_r = w ? overlay::resolve_within(o.placement, anchor, natural, w->frame(), o.offset, o.at.value_or(s.input.cursor()), o.may_cover_anchor)
-                                      : overlay::resolve(o.placement, anchor, natural, s.size, o.offset, o.at.value_or(s.input.cursor()), o.may_cover_anchor);
+                    Rect placed_r = w ? overlay::resolve_within(o.placement, anchor, natural, w->frame(), o.offset, o.at.value_or(s.input.cursor()), o.may_cover_anchor, o.edge)
+                                      : overlay::resolve(o.placement, anchor, natural, s.size, o.offset, o.at.value_or(s.input.cursor()), o.may_cover_anchor, o.edge);
                     placed_r.origin = placed_r.origin + o.shift;
                     layout::arrange(o.content, placed_r, measurer);
                     placed.push_back(&o.content);
@@ -2552,9 +2552,9 @@ class window_host {
             const Rect anchor = o.anchor_rect ? *o.anchor_rect : o.anchor_id != 0 ? (a ? a->frame() : Rect{}) : Rect{Vec2{}, size_};
             const Vec2 natural = layout::measure(o.content, layout::Constraints{size_.x, size_.y}, measurer);
             const Node* w = o.within_id != 0 ? tree_.find(o.within_id) : nullptr;
-            Rect placed = w ? overlay::resolve_within(o.placement, anchor, natural, w->frame(), o.offset, o.at.value_or(input_.cursor()), o.may_cover_anchor)
+            Rect placed = w ? overlay::resolve_within(o.placement, anchor, natural, w->frame(), o.offset, o.at.value_or(input_.cursor()), o.may_cover_anchor, o.edge)
                             : overlay::resolve(o.placement, anchor, natural, size_,
-                                               o.offset, o.at.value_or(input_.cursor()), o.may_cover_anchor);
+                                               o.offset, o.at.value_or(input_.cursor()), o.may_cover_anchor, o.edge);
             placed.origin = placed.origin + o.shift;
             layout::arrange(o.content, placed, measurer);
             placed_roots.push_back(&o.content);
