@@ -943,7 +943,7 @@ class DrawList {
         i.color  = premultiplied(first);
         i.color2 = premultiplied(last);
         i.axis   = {f.from.x, f.from.y, f.to.x, f.to.y};
-        i.params = {0.0f, 1.0f, f.radius, 0.0f};
+        i.params = {0.0f, 1.0f, f.radius, f.dither};
 
         i.flags = instance_flags::gradient;
         if (f.kind == FillKind::radial_gradient)  i.flags |= instance_flags::gradient_radial;

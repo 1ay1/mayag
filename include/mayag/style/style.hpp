@@ -59,6 +59,7 @@ struct Fill {
     Vec2  to{0.0f, 1.0f};
     float radius = 0.5f;             ///< radial/angular extent
     bool  interpolate_srgb = false;  ///< opt out of perceptual interpolation
+    float dither = 0.0f;             ///< a gradient's light is moved this much from pixel to pixel, so a faint one has no steps (kernel::dithered)
 
     friend constexpr bool operator==(const Fill&, const Fill&) = default;
 

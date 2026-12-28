@@ -923,6 +923,7 @@ class Software {
                 }
 
                 Vec4 color = by_row ? row_colour : by_col ? col_colour[static_cast<std::size_t>(x - x0)] : shade(inst, kind, p, shape);
+                if (is_gradient && kind == ShapeKind::rounded_box) color = kernel::dithered(color, inst.params.w, p);
                 if (!simple_blend) color = apply_blend(color, fb.at(x, y), blend);
                 fb.blend(x, y, color, cov);
             }

@@ -154,6 +154,39 @@ int main() {
         std::printf("  gradient: mean|d|=%.3f max=%d\n", d.mean, d.max);
         check(d.mean < 4.0, "gradient interpolation agrees within tolerance");
     }
+    {   // a glow a few steps of 8 bits tall: dithered, each 8x8 block is on average what was asked for, not the nearest step
+        const int W = 64, H = 400;
+        constexpr auto paper = rgb<0x282C34>;
+        const auto faint = [&](float amount) {
+            return laid_out(box() | size(64, 400) | linear_gradient(colors::white.fade(0.0154f), colors::white.fade(0.0f)) | dither(amount), W, H);
+        };
+        const auto worst_block = [&](const Node& n) {
+            DrawList dl;
+            render::PaintOptions po{};
+            po.clear_color = paper;
+            render::paint(n, dl, po);
+            std::vector<std::uint8_t> px;
+            if (!dev.render_offscreen(dl, W, H, paper, px)) return 1e9;
+            double worst = 0.0;
+            for (int by = 160; by + 8 <= H; by += 8) {   // the slow part of the ramp, a step many rows tall: where bands are seen
+                double got = 0.0, want = 0.0;
+                for (int y = by; y < by + 8; ++y) {
+                    const float t = (static_cast<float>(y) + 0.5f) / static_cast<float>(H), under = mayag::detail::srgb_to_linear(paper.c0);
+                    const auto lit = kernel::mix_oklch({0.0154f, 0.0154f, 0.0154f, 0.0154f}, {}, t);
+                    want += static_cast<double>(mayag::detail::linear_to_srgb(under * (1.0f - lit.w) + lit.x)) * 255.0 * 8.0;
+                    for (int x = 0; x < 8; ++x) got += px[static_cast<std::size_t>((y * W + x) * 4)];
+                }
+                worst = std::max(worst, std::abs(got - want) / 64.0);
+            }
+            return worst;
+        };
+        const Node plain = faint(0.0f), soft = faint(dither_step(paper));
+        const double steps = worst_block(plain), smooth = worst_block(soft);
+        const Diff d = compare(dev, soft, W, H, paper);
+        std::printf("  a faint glow: off by %.2f of a step at worst, dithered %.2f; GPU and CPU max=%d\n", steps, smooth, d.max);
+        check(steps > 0.4 && smooth < 0.25, "a faint gradient dithered has no steps");   // (a card's own blend rounds by up to 0.17)
+        check(d.max <= 1, "...and the same pattern on the GPU and the CPU");
+    }
     {   // a cursor's comet: a quad fading from its head to its tail (the ramp's ends ride in params)
         const int W = 200, H = 80;
         std::vector<Node> layers;

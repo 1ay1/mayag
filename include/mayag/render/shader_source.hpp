@@ -325,6 +325,18 @@ inline float mg_shape_cov(Varyings v, float px) {
     return mg_box_halfplane(-d / px, gx / gl, gy / gl);
 }
 
+// kernel::dither_at / dithered, verbatim.
+inline float mg_dither_at(float2 frag) {
+    uint x = uint(frag.x), y = uint(frag.y);
+    uint e = x ^ y;
+    uint m = ((e & 1u) << 5u) | ((y & 1u) << 4u) | ((e & 2u) << 2u) | ((y & 2u) << 1u) | ((e & 4u) >> 1u) | ((y & 4u) >> 2u);
+    return (float(m) + 0.5) / 64.0 - 0.5;
+}
+inline float4 mg_dithered(float4 c, float amount, float2 frag) {
+    if (amount <= 0.0 || c.w <= 0.0) return c;
+    return float4(max(c.rgb + mg_dither_at(frag) * amount, float3(0.0)), c.w);
+}
+
 fragment float4 mayag_fragment(Varyings v [[stage_in]],
                                texture2d<float> atlas [[texture(0)]],
                                texture2d<float> color_atlas [[texture(1)]],
@@ -430,6 +442,7 @@ fragment float4 mayag_fragment(Varyings v [[stage_in]],
         color = ((v.flags & FLAG_SRGB) != 0u)
               ? mix(v.color, v.color2, t)
               : mg_mix_oklch(v.color, v.color2, t);
+        if (v.kind == KIND_ROUNDED_BOX) color = mg_dithered(color, v.params.w, v.position.xy);
     }
 
     // A user image (the batch's own texture, an _SRGB format: the hardware

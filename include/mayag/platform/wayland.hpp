@@ -966,7 +966,7 @@ class WaylandWindow {
             }
 #endif
             resize_needed_ = false;
-            pending_.push_back(ResizeEvent{logical_, scale_});
+            pending_.push_back(ResizeEvent{logical_, scale_, {}});
         }
 
         return std::move(pending_);

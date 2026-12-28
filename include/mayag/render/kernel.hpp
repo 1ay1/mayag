@@ -613,6 +613,26 @@ struct Env {
     return shape_edge_coverage(f);
 }
 
+/// A pixel's place in an 8x8 ordered dither, evenly over -0.5..0.5. Whole
+/// numbers only, so every backend lays the very same pattern.
+[[nodiscard]] inline f32 dither_at(vec2 frag) noexcept {
+    const u32 x = static_cast<u32>(frag.x);
+    const u32 y = static_cast<u32>(frag.y);
+    const u32 e = x ^ y;
+    const u32 m = ((e & 1u) << 5u) | ((y & 1u) << 4u) | ((e & 2u) << 2u) | ((y & 2u) << 1u) | ((e & 4u) >> 1u) | ((y & 4u) >> 2u);
+    return (static_cast<f32>(m) + 0.5f) / 64.0f - 0.5f;
+}
+
+/// `c` (linear premultiplied) with its light moved by up to half of `amount`
+/// either way: a ramp too faint for the target's 8 bits is then fewer and
+/// fewer lit pixels, not steps -- `amount` one such step, in linear light. Its
+/// alpha stays, and where there is no light there is no pattern.
+[[nodiscard]] inline vec4 dithered(vec4 c, f32 amount, vec2 frag) noexcept {
+    if (amount <= 0.0f || c.w <= 0.0f) return c;
+    const f32 d = dither_at(frag) * amount;
+    return vec4{mg::max(c.x + d, 0.0f), mg::max(c.y + d, 0.0f), mg::max(c.z + d, 0.0f), c.w};
+}
+
 /// Resolve the fill colour, applying any gradient. LINEAR PREMULTIPLIED in,
 /// LINEAR PREMULTIPLIED out.
 [[nodiscard]] inline vec4 fill_color(const Fragment& f) noexcept {
@@ -636,11 +656,15 @@ struct Env {
 
     // Perceptual (Oklch) by default; FLAG_SRGB opts into the naive ramp for
     // designs authored against CSS.
+    vec4 c{};
     if ((f.flags & FLAG_SRGB) != 0u) {
-        return vec4{mg::mix(f.color.x, f.color2.x, t), mg::mix(f.color.y, f.color2.y, t),
-                    mg::mix(f.color.z, f.color2.z, t), mg::mix(f.color.w, f.color2.w, t)};
+        c = vec4{mg::mix(f.color.x, f.color2.x, t), mg::mix(f.color.y, f.color2.y, t),
+                 mg::mix(f.color.z, f.color2.z, t), mg::mix(f.color.w, f.color2.w, t)};
+    } else {
+        c = mix_oklch(f.color, f.color2, t);
     }
-    return mix_oklch(f.color, f.color2, t);
+    if (f.kind == KIND_ROUNDED_BOX) c = dithered(c, f.params.w, f.frag);   // (a quad's params are its ramp's ends)
+    return c;
 }
 
 /// DirectWrite's grayscale text alpha, exactly as Microsoft implements it

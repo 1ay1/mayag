@@ -543,6 +543,23 @@ void test_pixels() {
         check(right > left + 0.3f, "horizontal gradient ramps left to right");
     }
 
+    // The dither of a faint gradient: every one of 64 levels once in 8x8, even about zero, and none unless asked for.
+    {
+        float sum = 0.0f, light = 0.0f;
+        std::uint64_t levels = 0;
+        for (int y = 0; y < 8; ++y)
+            for (int x = 0; x < 8; ++x) {
+                const kernel::vec2 at{static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f};
+                const float d = kernel::dither_at(at);
+                sum += d;
+                levels |= std::uint64_t{1} << static_cast<int>((d + 0.5f) * 64.0f);
+                light += kernel::dithered({0.01f, 0.01f, 0.01f, 0.01f}, 0.004f, at).x;
+            }
+        check(levels == ~std::uint64_t{0} && std::abs(sum) < 1e-4f, "dither: 64 levels, even about zero");
+        check(std::abs(light / 64.0f - 0.01f) < 1e-6f, "dither: the light is as much as it was");
+        check(kernel::dithered({0.1f, 0.2f, 0.3f, 0.4f}, 0.0f, {3.5f, 2.5f}).x == 0.1f && Fill{}.dither == 0.0f, "dither: only where asked for");
+    }
+
     // Multi-stop radial gradient: bright centre, dark rim. The centre pixel
     // must be brighter than the corners, and a mid-radius stop must land
     // between the two — proving the 3-stop radial builder wires end to end.

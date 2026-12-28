@@ -348,7 +348,7 @@ class Headless {
 
     void resize(Vec2 s, float dpi = 1.0f) {
         size_ = s; dpi_ = dpi;
-        push(ResizeEvent{s, dpi});
+        push(ResizeEvent{s, dpi, {}});
     }
 
     /// Advance the synthetic clock without an event.

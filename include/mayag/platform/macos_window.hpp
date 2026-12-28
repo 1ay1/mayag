@@ -452,7 +452,7 @@ class MacWindow {
             announced_ = true;
             size_ = now_size;
             dpi_ = now_dpi;
-            out.push_back(ResizeEvent{size_, dpi_});
+            out.push_back(ResizeEvent{size_, dpi_, {}});
         }
 
         if (pull_) {
@@ -492,7 +492,7 @@ class MacWindow {
             const bool vis = (msg<unsigned long>(window_, sel("occlusionState")) & occlusion_visible) != 0;
             if (vis != visible_) {
                 visible_ = vis;
-                if (vis) out.push_back(ResizeEvent{size_, dpi_});
+                if (vis) out.push_back(ResizeEvent{size_, dpi_, {}});
             }
         }
 

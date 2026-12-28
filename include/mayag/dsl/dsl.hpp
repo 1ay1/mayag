@@ -1410,6 +1410,26 @@ struct SrgbInterp {
 };
 inline constexpr SrgbInterp srgb_interpolation{};
 
+/// Dither a faint gradient, whose ramp is fewer steps of the target's 8 bits
+/// than it is pixels long. `light`: one such step, linear, over what is under
+/// it (dither_step works it out).
+struct DitherGradient {
+    MAYAG_MODIFIER(DitherGradient, caps::gradient, caps::none, caps::none, "dither");
+    float v;
+    constexpr void apply(Style& s) const { s.fill.dither = v; }
+};
+[[nodiscard]] constexpr DitherGradient dither(float light) { return {light}; }
+
+/// The linear light that moves `under` (at `opacity`) by one step of an 8-bit
+/// sRGB target: the least of the three channels', so none is moved by more.
+[[nodiscard]] constexpr float dither_step(Color<Srgb> under, float opacity = 1.0f) {
+    const auto step = [&](float c) {
+        const float at = ::mayag::detail::srgb_to_linear(c) * opacity;
+        return ::mayag::detail::srgb_to_linear(::mayag::detail::linear_to_srgb(at) + 1.0f / 255.0f) - at;
+    };
+    return num::min(step(under.c0), num::min(step(under.c1), step(under.c2)));
+}
+
 struct Border {
     MAYAG_MODIFIER(Border, caps::none, caps::stroke, caps::none, "border");
     Stroke v;
