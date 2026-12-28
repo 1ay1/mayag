@@ -484,7 +484,7 @@ class Interaction {
     std::uint64_t focused_ = 0;
     bool          focus_by_key_ = false;
     bool          press_inside_ = true;
-    Vec2          cursor_{};
+    Vec2          cursor_{-1.0f, -1.0f};   ///< off the window until the pointer comes in (where the platforms park one that left): nothing at the corner starts hovered
     Vec2          press_origin_{};
     Vec2          drag_last_{};   // where the last drag gesture was (its delta's start)
     MouseButton   press_button_ = MouseButton::left;

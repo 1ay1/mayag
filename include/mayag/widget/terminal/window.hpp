@@ -19,8 +19,9 @@ namespace mayag::dsl {
 
 /// A window with no title bar and no tab strip still needs its buttons:
 /// three small cells floating in a top corner over the content (right by
-/// default, `left` for the top-left) -- quiet until the pointer is on them,
-/// then full strength (close in danger).
+/// default, `left` for the top-left) -- faint until the pointer is on them,
+/// for there may be text under them, then full strength on a ground of their
+/// own (close in danger).
 /// Interaction: Clicked on part_id(id, tab_part_window + 0/1/2).
 struct CornerControlsProps {
     float width = 0.0f;         ///< the window's width (they sit flush in its corner)
@@ -61,7 +62,7 @@ inline void corner_controls(const C& c, std::string_view id, const CornerControl
     c.overlay(Overlay{
         .content = (h_list(std::move(cells)) | size(total, p.cell)
                     | bg(any ? mix(t.background, t.text_primary, 0.05f) : t.background.fade(0.0f))
-                    | opacity(any ? 1.0f : 0.45f)
+                    | opacity(any ? 1.0f : 0.35f)
                     | role(a11y::Role::group) | label("window") | id_of(id)).build(),
         .id = part_id(id, part_menu),
         .placement = Placement::cursor,

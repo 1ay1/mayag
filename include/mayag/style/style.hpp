@@ -541,6 +541,10 @@ struct Style {
     /// hands it to the platform so the input method's candidate window opens
     /// AT the caret instead of in a screen corner.
     Rect caret_rect{};
+    /// What is typed goes here while no text entry has keyboard focus (a
+    /// terminal, an app's one editor): the input method is on for it, at its
+    /// `caret_rect`, without a click first.
+    bool takes_typing = false;
 
     /// Stable identity for hit-testing and animation matching. Zero means
     /// "anonymous"; the DSL assigns one when you name a node.

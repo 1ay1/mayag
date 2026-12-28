@@ -1696,7 +1696,8 @@ class window_host {
     /// its caret is: that enables the input method (fcitx5/ibus on Wayland)
     /// and puts its candidate window at the caret. A node counts as text
     /// entry by role (`text_field`, set by text_field / code_view /
-    /// terminal_view, or by `| role(...)` on a custom one).
+    /// terminal_view, or by `| role(...)` on a custom one). With none
+    /// focused, the node that `takes_typing` is it, if the view has one.
     void sync_text_input() {
         if constexpr (platform::has<W, platform::cap::takes_text_input>) {
             const std::uint64_t f = input_.focused();
@@ -1705,7 +1706,8 @@ class window_host {
                 for (const auto& o : overlays_.items())
                     if (const Node* m = o.content.find(f)) { n = m; break; }
             }
-            const bool entry = n != nullptr && n->style().a11y_role == a11y::Role::text_field;
+            if (n == nullptr || n->style().a11y_role != a11y::Role::text_field) n = typed_into(tree_);
+            const bool entry = n != nullptr;
             Rect caret{};
             if (entry) {
                 const Rect fr = n->frame();   // logical px, like the protocol
@@ -1716,6 +1718,13 @@ class window_host {
             }
             window_.set_text_input(entry, caret);
         }
+    }
+
+    [[nodiscard]] static const Node* typed_into(const Node& n) noexcept {
+        if (n.style().takes_typing) return &n;
+        for (const auto& c : n.children())
+            if (const Node* at = typed_into(c)) return at;
+        return nullptr;
     }
 
     /// The view asked to be drawn again at change_at_ (seconds since start).

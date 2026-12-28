@@ -158,6 +158,7 @@ struct TermViewOptions {
     float origin_y = -1.0f;
     bool  focused = true;
     bool  cursor_on = true;         ///< blink phase (the app's clock)
+    bool  takes_typing = false;     ///< what is typed goes here with nothing else focused: the input method is on, at the cursor (Style::takes_typing)
     float dim_unfocused = 0.0f;     ///< 0..1 darken when not focused (splits)
     float veil = 0.0f;              ///< 0..1 every colour of the grid this far toward the paper, and no cursor: a still of a screen, not a live one
     float bell = 0.0f;              ///< 0..1 visual-bell flash strength
@@ -193,10 +194,13 @@ struct TermViewOptions {
     /// one extra row above the viewport and a negative offset of up to a row,
     /// so the grid slides by sub-row amounts; the view clips the rest).
     float y_offset = 0.0f;
-    /// The first / last row alone drawn this many px lower (an app that runs a
-    /// program's bar on into the padding centres its text in the taller bar).
-    /// Where the rows ARE does not move: hit testing, the cursor, the overlays.
-    float first_row_dy = 0.0f, last_row_dy = 0.0f;
+    /// The first row's ground reaches this many px above its cells, the last
+    /// row's this many below (an app that runs a program's bar on to the edge
+    /// of its room): its colours, a selection on it and the characters that
+    /// draw a shape fill the taller row; its text, and the cursor and hints on
+    /// it, stand in the middle (TermRowPaint::rise, term_fill_row,
+    /// term_edge_shift). Which row is where does not move: hit testing.
+    float first_row_rise = 0.0f, last_row_drop = 0.0f;
     /// Glow under the cursor (0..1), for a cursor that reads as a light source.
     float cursor_glow = 0.0f;
     /// What to draw: everything, or one half of the grid so a host can slot
@@ -206,6 +210,16 @@ struct TermViewOptions {
     enum class Layer : std::uint8_t { all, backgrounds, text };
     Layer layer = Layer::all;
 };
+
+/// How far the text of view row `row` (fractional: a cursor on its way) stands
+/// from its cells, `rows` of them, when the first row reaches `rise` px above
+/// its own and the last `drop` px below: half of each, eased over the row beside.
+[[nodiscard]] inline float term_edge_shift(float row, int rows, float rise, float drop, float dpr) noexcept {
+    const auto mid = [&](float v) { return std::round(v * 0.5f * dpr) / dpr; };
+    if (rows == 1) return mid(rise + drop) - rise;
+    const float first = std::clamp(1.0f - row, 0.0f, 1.0f), last = std::clamp(row - static_cast<float>(rows - 2), 0.0f, 1.0f);
+    return (mid(rise) - rise) * first + mid(drop) * last;
+}
 
 /// Geometry of the last draw, for hit testing and for sizing the pty
 /// (cols/rows that fit). Written by the view, like ScrollState.
@@ -299,6 +313,8 @@ template <ControlContext C>
     };
 
     const int nrows = std::min(g.rows, static_cast<int>(g.lines.size()));
+    const float rise = std::max(snap(o.first_row_rise), 0.0f), drop = std::max(snap(o.last_row_drop), 0.0f);
+    const auto text_y = [&](float row) { return oy + yoff + row * ch + term_edge_shift(row, nrows, rise, drop, dpr); };   // where a row's text stands
     // ── rows, each one memoised subtree ──
     // A typed character changes one row: the other rows come back from last
     // frame already cascaded and laid out, and paint reuses them too. The key
@@ -395,7 +411,8 @@ template <ControlContext C>
     for (int r = 0; r < nrows; ++r) {
         const auto& row = g.lines[static_cast<std::size_t>(r)];
         constexpr float y = 0.0f;   // the row's own top: it is placed below (Node::place_at)
-        const std::uint64_t key = row_key(r, row);
+        const float up = r == 0 ? rise : 0.0f, down = r == nrows - 1 ? drop : 0.0f, row_h = ch + up + down;
+        const std::uint64_t cells_key = row_key(r, row), key = row_h == ch ? cells_key : static_cast<std::uint64_t>(MemoKey{}.add(cells_key).add(up).add(down));
         std::optional<Node> spare_under, spare_text;
         const auto build = [&](TermViewOptions::Layer part) -> Node {
         layers.clear();
@@ -405,7 +422,7 @@ template <ControlContext C>
         if (o.marks && row.mark != TermMark::none) {
             const std::uint32_t mc = row.mark == TermMark::error ? th.mark_error : row.mark == TermMark::ok ? th.mark_ok
                                    : row.mark == TermMark::running ? th.mark_running : th.mark_prompt;
-            rect(ox - margin + 2, y + 2, 3, ch - 4, rgb_of(mc), 1.5f);   // in the gutter left of column 0, clear of the window's edge
+            rect(ox - margin + 2, y + up + 2, 3, ch - 4, rgb_of(mc), 1.5f);   // in the gutter left of column 0, clear of the window's edge
         }
 
         // ── backgrounds: merged runs of equal colour, painted with the
@@ -415,6 +432,8 @@ template <ControlContext C>
         auto over = std::make_shared<TermRowPaint>();    // above it: drawn characters, decorations
         below->m = glyphs->m = over->m = cm;
         below->cols = glyphs->cols = over->cols = g.cols;
+        below->rise = glyphs->rise = over->rise = up;
+        below->drop = glyphs->drop = over->drop = down;
         const std::size_t below_at = layers.size();
         int run_start = 0;
         Color<Srgb> run_bg{};
@@ -664,7 +683,7 @@ template <ControlContext C>
             // with a pointer cursor. Clicks pass through to the grid (no id);
             // only the pointer's shape changes, as in every modern terminal.
             if (a.link != 0)
-                layers.push_back((box() | size(run_w, ch) | absolute(col_x(c0), y)
+                layers.push_back((box() | size(run_w, row_h) | absolute(col_x(c0), y)
                                   | cursor(CursorShape::pointer)).build());
             const bool link_hover = a.link != 0 && a.link == g.hover_link;
             const TermUnderline ul = link_hover ? TermUnderline::single : a.ul_style;
@@ -679,10 +698,11 @@ template <ControlContext C>
             c0 = c1;
         }
         (void)runs;
+        if (row_h != ch) term_fill_row((halves ? below : over)->cells);
         // sized by the GRID, not the view: a view resized around an unchanged
         // grid (a pane edge being dragged) keeps every row's layout and paint
         // (out of flow at no place of its own: where it goes is not the row's to know)
-        const auto boxed = [&](std::vector<Node> ls) { return (z(h_list(std::move(ls))) | size(row_w, ch) | absolute(0.0f, 0.0f)).build(); };
+        const auto boxed = [&](std::vector<Node> ls) { return (z(h_list(std::move(ls))) | size(row_w, row_h) | absolute(0.0f, 0.0f)).build(); };
         if (halves) {
             std::vector<Node> text_layers(std::make_move_iterator(layers.begin() + static_cast<std::ptrdiff_t>(below_at)), std::make_move_iterator(layers.end()));
             layers.resize(below_at);
@@ -712,7 +732,7 @@ template <ControlContext C>
         }
         return boxed(std::move(layers));
       };
-        const Vec2 at{0.0f, row_y(r) + (r == 0 ? snap(o.first_row_dy) : 0.0f) + (r == nrows - 1 ? snap(o.last_row_dy) : 0.0f)};
+        const Vec2 at{0.0f, row_y(r) - up};
         // (the text first: it says whether the row has an under half)
         Node row_node = row_memo(key, [&]() -> Node {
             if (spare_text) return std::move(*spare_text);
@@ -741,15 +761,16 @@ template <ControlContext C>
     // ── cursor ──
     const bool moving = std::fabs(o.cursor_dx) > 0.02f || std::fabs(o.cursor_dy) > 0.02f;
     if (o.focused && o.cursor_trail_a > 0.0f) {   // the trail: a comet from where it was to the cell, fading to its tail
-        const auto at = [&](int i) { return Vec2{ox + o.cursor_trail_x[i] * cw, oy + yoff + o.cursor_trail_y[i] * ch}; };
+        const float shift = term_edge_shift(static_cast<float>(g.cursor_row), nrows, rise, drop, dpr);   // the head meets the cursor where it stands
+        const auto at = [&](int i) { return Vec2{ox + o.cursor_trail_x[i] * cw, oy + yoff + o.cursor_trail_y[i] * ch + shift}; };
         const float a = std::clamp(o.cursor_trail_a, 0.0f, 1.0f);
         // corners: tail +, head +, head -, tail -; their midpoints are the ends' centres
         const Vec2 head = (at(1) + at(2)) * 0.5f, tail = (at(0) + at(3)) * 0.5f;
         layers.push_back(quad_node(at(0), at(1), at(2), at(3), rgb_of(th.cursor, a), rgb_of(th.cursor, a * 0.002f), head, tail));
     }
     if (g.cursor_visible && o.veil <= 0.0f && g.cursor_row >= 0 && g.cursor_row < nrows && (o.cursor_on || !o.focused || moving)) {
-        const float tx = col_x(g.cursor_col), ty = row_y(g.cursor_row);
-        const float x = tx + o.cursor_dx * cw, y = ty + o.cursor_dy * ch;
+        const float tx = col_x(g.cursor_col);
+        const float x = tx + o.cursor_dx * cw, y = text_y(static_cast<float>(g.cursor_row) + o.cursor_dy);
         if (o.focused && o.cursor_glow > 0.0f)
             layers.push_back((box() | size(cw, ch) | absolute(x, y)
                               | shadow(cw * 1.2f, rgb_of(th.cursor, 0.25f * std::clamp(o.cursor_glow, 0.0f, 1.0f)), {0.0f, 0.0f})).build());
@@ -792,24 +813,29 @@ template <ControlContext C>
                                   | absolute(x + static_cast<float>(want - got) * cw * 0.5f, y)).build());
             }
         }
-        // IME preedit: underlined composition at the cursor.
-        if (!g.preedit.empty()) {
-            layers.push_back((h(text_owned(g.preedit) | font(o.font_size) | family(o.family) | fg(rgb_of(th.fg)) | underline)
-                              | height(ch) | align(Align::center) | pad(0, 2) | bg(rgb_of(th.bg))
-                              | border(1, rgb_of(th.cursor)) | absolute(x, y)).build());
-        }
+    }
+    // IME preedit: underlined composition where the cursor is -- drawn or not
+    // (blinked off, or hidden by a program that draws its own).
+    const bool cursor_here = g.cursor_row >= 0 && g.cursor_row < nrows;
+    if (!g.preedit.empty() && o.veil <= 0.0f && cursor_here) {
+        layers.push_back((h(text_owned(g.preedit) | font(o.font_size) | family(o.family) | fg(rgb_of(th.fg)) | underline)
+                          | height(ch) | align(Align::center) | pad(0, 2) | bg(rgb_of(th.bg))
+                          | border(1, rgb_of(th.cursor)) | absolute(col_x(g.cursor_col) + o.cursor_dx * cw, text_y(static_cast<float>(g.cursor_row) + o.cursor_dy))).build());
     }
 
     // ── quick-select hint labels ──
+    // In the grid's own cells, a letter to each: a label a cell and a half wide cut the letter after it in two.
     for (const auto& hnt : g.hints) {
         const bool typed = !g.hint_typed.empty() && hnt.label.rfind(g.hint_typed, 0) == 0;
         if (!g.hint_typed.empty() && !typed) continue;
+        const auto letters = [&](std::string s, std::uint32_t col) {
+            return (text_owned(std::move(s)) | font(o.font_size) | family(o.family) | bold | no_ligatures | cell_grid(cw) | fg(rgb_of(col))).build();
+        };
         std::vector<Node> parts;
-        if (typed) parts.push_back((text_owned(g.hint_typed) | font(o.font_size) | family(o.family) | bold | fg(rgb_of(th.hint_typed_fg))).build());
-        parts.push_back((text_owned(hnt.label.substr(typed ? g.hint_typed.size() : 0)) | font(o.font_size) | family(o.family) | bold
-                         | fg(rgb_of(th.hint_fg))).build());
-        layers.push_back((h(h_list(std::move(parts))) | height(ch) | align(Align::center) | pad(0, 3)
-                          | bg(rgb_of(th.hint_bg)) | radius(3) | absolute(col_x(hnt.at.col), row_y(hnt.at.row))).build());
+        if (typed) parts.push_back(letters(g.hint_typed, th.hint_typed_fg));
+        parts.push_back(letters(hnt.label.substr(typed ? g.hint_typed.size() : 0), th.hint_fg));
+        layers.push_back((h(h_list(std::move(parts))) | size(static_cast<float>(std::max<std::size_t>(hnt.label.size(), 1)) * cw, ch) | align(Align::center)
+                          | bg(rgb_of(th.hint_bg)) | absolute(col_x(hnt.at.col), text_y(static_cast<float>(hnt.at.row)))).build());
     }
 
     if (o.bell > 0.0f) rect(0, 0, 1e5f, 1e5f, colors::white.fade(0.12f * std::clamp(o.bell, 0.0f, 1.0f)));
@@ -818,9 +844,14 @@ template <ControlContext C>
     // Fit: how many cells the given size holds. The view does not know its
     // size until layout, so it reports from the last measured frame via the
     // app's Tracked rect; here only the cell metrics are known.
-    return (z(h_list(std::move(layers))) | grow() | width(pct(100)) | height(pct(100)) | min_size(0, 0) | clip
-            | bg(rgb_of(th.bg, o.opacity)) | cursor(CursorShape::text)
-            | role(a11y::Role::text_field) | label("terminal") | id_of(id)).build();
+    Node view = (z(h_list(std::move(layers))) | grow() | width(pct(100)) | height(pct(100)) | min_size(0, 0) | clip
+                 | bg(rgb_of(th.bg, o.opacity)) | cursor(CursorShape::text)
+                 | role(a11y::Role::text_field) | label("terminal") | id_of(id)).build();
+    if (o.focused && cursor_here) {   // the input method's popup opens at the cursor's cell
+        view.style().caret_rect = Rect{Vec2{col_x(g.cursor_col), text_y(static_cast<float>(g.cursor_row))}, Vec2{cw, ch}};
+        view.style().takes_typing = o.takes_typing;
+    }
+    return view;
 }
 
 /// How many columns/rows fit a pane of `size` (logical px), for resizing the

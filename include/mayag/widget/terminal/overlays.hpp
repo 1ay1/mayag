@@ -36,8 +36,15 @@ struct TermBox {
     float padding = 8.0f;
     float right_inset = 0.0f;                 ///< something docked on the right edge (a minimap)
     FontFamily family = FontFamily::mono;
+    /// The first and the last row's text stands this far from its cells (a bar
+    /// run on to the edge: term_edge_shift); `rows` is how many there are.
+    float first_shift = 0.0f, last_shift = 0.0f;
+    int   rows = 0;
     /// The top of view row `r` (fractional rows allowed).
-    [[nodiscard]] float row_y(float r) const noexcept { return origin_y + y_offset + r * cell_h; }
+    [[nodiscard]] float row_y(float r) const noexcept {
+        const float shift = r == 0.0f ? first_shift : rows > 1 && r == static_cast<float>(rows - 1) ? last_shift : 0.0f;
+        return origin_y + y_offset + r * cell_h + shift;
+    }
     [[nodiscard]] float col_x(float col) const noexcept { return origin_x + col * cell_w; }
 };
 

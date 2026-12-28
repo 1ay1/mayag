@@ -444,7 +444,7 @@ struct TermRowPaint {
     int cols = 0;   ///< the canvas spans this many cells
     enum class Deco : std::uint8_t { single, double_, curly, dotted, dashed, strike, overline };
     struct Fill { int c0 = 0, c1 = 0; Color<Srgb> col; };
-    struct Cell { int at = 0; char32_t cp = 0; Color<Srgb> col; };   ///< at: the column
+    struct Cell { int at = 0; char32_t cp = 0; Color<Srgb> col; bool tall = false; };   ///< at: the column; tall: the row's whole height, not the cell's
     struct Line { int c0 = 0, c1 = 0; Deco kind = Deco::single; Color<Srgb> col; };
     /// A shaped run, drawn as the text node it stands for would be
     /// (render::canvas_text): `x` logical px from the canvas's left, `w` its
@@ -459,6 +459,13 @@ struct TermRowPaint {
     /// own. Not painted; a view that finds this row's text in last frame's
     /// tree reads here whether to look for that other half.
     bool has_under = false;
+    /// A row whose ground reaches past its cells (TermViewOptions::first_row_rise,
+    /// last_row_drop): this many logical px above them and below. The canvas is
+    /// that much taller, its fills and `tall` cells with it; the text and the
+    /// rest stand in its middle, `lead` px down.
+    float rise = 0.0f, drop = 0.0f;
+    [[nodiscard]] float height() const noexcept { return m.cell_h + rise + drop; }
+    [[nodiscard]] float lead() const noexcept { return std::round((rise + drop) * 0.5f * m.dpr) / m.dpr; }
     [[nodiscard]] bool empty() const noexcept { return fills.empty() && cells.empty() && lines.empty() && texts.empty(); }
 };
 
@@ -468,19 +475,21 @@ inline void paint_row(DrawList& dl, const Rect& f, const void* user) {
     const TermRowPaint& p = *static_cast<const TermRowPaint*>(user);
     const TermCellMetrics& m = p.m;
     if (p.cols <= 0 || m.cell_h <= 0.0f) return;
-    const float k = f.size.y / m.cell_h;                                  // device px per logical px
+    const float k = f.size.y / p.height();                                // device px per logical px
     const float kx = f.size.x / (static_cast<float>(p.cols) * m.cell_w);
     const auto X = [&](int c) { return std::round(f.origin.x + static_cast<float>(c) * m.cell_w * kx); };
-    const float top = std::round(f.origin.y), bot = std::round(f.origin.y + f.size.y);
+    const float ground_top = std::round(f.origin.y), ground_bot = std::round(f.origin.y + f.size.y);
+    const bool bar = p.rise > 0.0f || p.drop > 0.0f;
+    const float top = bar ? std::round(f.origin.y + p.lead() * k) : ground_top, bot = bar ? top + std::round(m.cell_h * k) : ground_bot;
     const auto R = [&](float x0, float y0, float x1, float y1, Color<Srgb> c) {
         if (x1 > x0 && y1 > y0) dl.fill_rect(Rect::from_bounds({x0, y0}, {x1, y1}), c);
     };
     const std::size_t first = dl.size();
-    for (const auto& b : p.fills) R(X(b.c0), top, X(b.c1), bot, b.col);
+    for (const auto& b : p.fills) R(X(b.c0), ground_top, X(b.c1), ground_bot, b.col);
     // glyph runs: one canvas for a row's runs, not a node (and its style,
     // cascade, layout and hit ids) per run -- a row where every cell has its
     // own colours (vtebench's dense_cells) built ~300 nodes
-    for (const auto& t : p.texts) render::canvas_text(dl, t.s, Rect{t.x, 0.0f, t.w, m.cell_h}, t.st);
+    for (const auto& t : p.texts) render::canvas_text(dl, t.s, Rect{t.x, p.lead(), t.w, m.cell_h}, t.st);
     // A line being typed grows a glyph at a time, and with each one
     // everything drawn after it stood one place further on in the list: the
     // rows below and whatever lies over the screen (megabytes, under a
@@ -503,11 +512,14 @@ inline void paint_row(DrawList& dl, const Rect& f, const void* user) {
     }
 
     const float t = std::max(1.0f, std::round(m.underline_size * k));     // the font's stroke weight
-    for (const auto& c : p.cells) term_paint_cell(dl, c.cp, X(c.at), top, X(c.at + 1) - X(c.at), bot - top, t, c.col);
+    for (const auto& c : p.cells) {
+        const float y0 = c.tall ? ground_top : top, y1 = c.tall ? ground_bot : bot;
+        term_paint_cell(dl, c.cp, X(c.at), y0, X(c.at + 1) - X(c.at), y1 - y0, t, c.col);
+    }
     if (p.lines.empty()) return;
 
     // the baseline exactly where the text painter rounds it
-    const float base = std::round(f.origin.y + m.baseline() * k);
+    const float base = std::round(f.origin.y + (p.lead() + m.baseline()) * k);
     float ul = base + std::round(-m.underline_top * k);
     ul = std::min(std::max(ul, base + 1.0f), bot - t);
     const float st = std::max(1.0f, std::round(m.strike_size * k));
@@ -567,14 +579,33 @@ inline void paint_row(DrawList& dl, const Rect& f, const void* user) {
 
 }  // namespace term_detail
 
-/// A row's canvas, `p->cols` cells wide and one cell tall, at (x, y) in its
-/// parent (logical px).
+/// In a row taller than its cells, the drawn characters that fill it from top
+/// to bottom: separators, chips' caps, boxes, blocks -- in a bar one cell tall
+/// they met its edges, and a Powerline arrow shorter than the bar it divides
+/// is a notch. Braille stays the size of the text beside it (a spinner, a
+/// graph), as does a run of lower blocks of several heights: a meter, not a wall.
+inline void term_fill_row(std::vector<TermRowPaint::Cell>& cells) {
+    const auto lower = [](char32_t cp) { return cp >= 0x2581 && cp <= 0x2588; };
+    for (std::size_t i = 0; i < cells.size();) {
+        std::size_t e = i + 1;
+        bool meter = false;
+        if (lower(cells[i].cp)) {
+            const auto part = [&](char32_t cp) { return cp != 0x2584 && cp != 0x2588; };   // ▄ and █ alone are half-block art
+            meter = part(cells[i].cp);
+            for (; e < cells.size() && cells[e].at == cells[e - 1].at + 1 && lower(cells[e].cp); ++e) meter = meter || part(cells[e].cp);
+        }
+        for (; i < e; ++i) cells[i].tall = !meter && !(cells[i].cp >= 0x2800 && cells[i].cp <= 0x28FF);
+    }
+}
+
+/// A row's canvas, `p->cols` cells wide and one cell (and its rise and drop)
+/// tall, at (x, y) in its parent (logical px).
 [[nodiscard]] inline Node term_row_canvas(std::shared_ptr<TermRowPaint> p, float x, float y) {
     Style s;
     s.layout.position = Positioning::absolute;
     s.layout.offset = Vec2{x, y};
     s.layout.width = px(static_cast<float>(std::max(p->cols, 1)) * p->m.cell_w);
-    s.layout.height = px(p->m.cell_h);
+    s.layout.height = px(p->height());
     s.layout.shrink = 0.0f;
     return Node::make_canvas(&term_detail::paint_row, std::shared_ptr<const void>(std::move(p)), s);
 }
