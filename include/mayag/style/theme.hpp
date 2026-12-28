@@ -114,6 +114,13 @@ struct Theme {
     Spring motion_gentle   = {120.0f, 22.0f};
     float  motion_scale    = 1.0f;
 
+    /// What a token's fade() means for a FILL or a BORDER. Fills blend in
+    /// linear light, where 12% of a light colour over a dark one looks like a
+    /// third of it: false (the default) leaves the alpha as it is given. True:
+    /// the alpha is what it looks like -- fade(0.12) over `background` comes
+    /// out as 12% of the way there in sRGB, as design tools and CSS mean it.
+    bool   perceptual_fades = false;
+
     /// The window's own opacity: the background the window is CLEARED to
     /// is `background` at this alpha. Widgets that paint `background` stay
     /// opaque -- only the bare window shows the desktop through. Where the

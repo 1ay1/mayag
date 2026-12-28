@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <span>
 #include <unordered_map>
@@ -235,13 +236,39 @@ struct Scope {
         if (t.tint >= 0.0f) v = mix(slot(var::background), v, t.tint);
         return v.fade(t.alpha);
     }
+
+    /// The same, for what is painted as a shape (Theme::perceptual_fades).
+    [[nodiscard]] Color<Srgb> resolve_fill(const Color<Srgb>& c) const noexcept {
+        const Color<Srgb> v = resolve(c);
+        if (!theme.perceptual_fades || !var::is_token(c)) return v;
+        const float a = var::decode(c).alpha;
+        if (a <= 0.0f || a >= 1.0f) return v;
+        // In linear light each channel needs an alpha of its own to land on the
+        // sRGB mix. The largest is taken, and the colour is moved toward the
+        // background on the others, by what that is too much for them: over
+        // `background` the blend is then exactly the mix, hue and all.
+        const Color<Srgb> b = slot(var::background);
+        const std::array<float, 3> from{b.c0, b.c1, b.c2}, to{v.c0, v.c1, v.c2};
+        std::array<float, 3> lo{}, hi{}, r{};
+        float most = 0.0f;
+        for (std::size_t i = 0; i < 3; ++i) {
+            lo[i] = detail::srgb_to_linear(from[i]);
+            hi[i] = detail::srgb_to_linear(to[i]);
+            const float way = hi[i] - lo[i];
+            r[i] = std::abs(way) > 1.0e-4f ? num::saturate((detail::srgb_to_linear(from[i] + (to[i] - from[i]) * a) - lo[i]) / way) : 0.0f;
+            most = std::max(most, r[i]);
+        }
+        if (most <= 0.0f) return v;
+        const auto channel = [&](std::size_t i) { return detail::linear_to_srgb(lo[i] + (hi[i] - lo[i]) * r[i] / most); };
+        return {channel(0), channel(1), channel(2), v.a / a * most};
+    }
 };
 
 inline void resolve_colors(Style& s, const Scope& scope) {
-    s.fill.color = scope.resolve(s.fill.color);
+    s.fill.color = scope.resolve_fill(s.fill.color);
     for (std::uint8_t i = 0; i < s.fill.stop_count; ++i)
-        s.fill.stops[i].color = scope.resolve(s.fill.stops[i].color);
-    s.stroke.color = scope.resolve(s.stroke.color);
+        s.fill.stops[i].color = scope.resolve_fill(s.fill.stops[i].color);
+    s.stroke.color = scope.resolve_fill(s.stroke.color);
     for (std::uint8_t i = 0; i < s.shadow_count; ++i)
         s.shadows[i].color = scope.resolve(s.shadows[i].color);
     s.text.color = scope.resolve(s.text.color);

@@ -3160,7 +3160,7 @@ class StackGlyphRenderer final : public render::GlyphRenderer {
                 if (spaces > 0 && slack > 0.0f) word_gap = slack / static_cast<float>(spaces);
             }
 
-            const float line_start_x = pen_x;
+            float line_start_x = pen_x;
 
             // Ellipsis truncation: for a non-wrapping line that overflows the
             // box, drop the trailing glyphs that don't fit and append “…”. This
@@ -3190,6 +3190,11 @@ class StackGlyphRenderer final : public render::GlyphRenderer {
                     kept = nx;
                     draw_end = i + 1;
                 }
+                // aligned by what is drawn: by its whole width a cut line began
+                // left of its box, over whatever is there
+                if (st.align == TextAlign::center)     pen_x = box.left() + (box.width() - kept - ell_w) * 0.5f;
+                else if (st.align == TextAlign::right) pen_x = box.left() + box.width() - kept - ell_w;
+                line_start_x = pen_x;
                 ellipsis_x = pen_x + kept;
                 show_ellipsis = true;
             }
