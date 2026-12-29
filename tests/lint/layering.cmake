@@ -65,6 +65,7 @@ set(jaal_ok
     font/mapped_file.hpp                                                       # its Sendable/Frozen claim (jaal traits)
     core/sync.hpp                                                              # Cell / Frozen: jaal's thread-safety types, for every layer
     core/scope.hpp                                                             # helper threads for one call (jaal::scope)
+    core/os.hpp                                                                # processes and the reactor an app waits on: its one door to jaal/platform
     core/diag.hpp                                                              # diagnostics are written on a jaal worker, never on a frame path
     core/target.hpp)                                                           # the OS, read once for the stack (jaal/meta/target.hpp)
 
