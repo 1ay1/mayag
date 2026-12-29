@@ -17,7 +17,10 @@
 //                    signal handler; dropped, it is stopped and reaped
 //   start_detached   a program that is nobody's child (a link's browser)
 //   Pty              a program on a pseudo-terminal
-//   reap_child       how a child known by its id ended (a Pty's with keeps_exit)
+//   start_child      a child known by its id alone, for a program that execs in
+//                    place and keeps its children: start_copy, reap_child,
+//                    wait_child, end_child, signal_child
+//   exec_keeping     become another program, some handles kept open
 //   Reactor          waits on handles until one is ready or the time is up
 //   wait_once        the same for a set made anew each time; a signal ends it
 //   local_stream     a socket between this user's programs, by a path; handles
@@ -49,9 +52,17 @@ using jaal::platform::stop_scope;
 using jaal::platform::stream_to;
 
 using Pty = jaal::platform::native_pty;
-using jaal::platform::hang_up;
 using jaal::platform::pty_spec;
+
+using jaal::platform::child_signal;
+using jaal::platform::end_child;
+using jaal::platform::exec_keeping;
+using jaal::platform::given_streams;
 using jaal::platform::reap_child;
+using jaal::platform::signal_child;
+using jaal::platform::start_child;
+using jaal::platform::start_copy;
+using jaal::platform::wait_child;
 
 using Reactor = jaal::platform::native_reactor;
 using jaal::platform::interest;
