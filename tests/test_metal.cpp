@@ -678,20 +678,22 @@ int main() {
         DrawList was = page(0, -1, 0);
         (void)term.render_offscreen_damaged(was, clear, w, h);
         bool scrolled = true;
-        int moves = 0, hashed = 0, top = 0;
+        int moves = 0, hashed = 0, direct = 0, small_direct = 0, top = 0;
         for (int k = 0; k < 400; ++k) {
             const int phase = k % 100;   // 60 of scroll, 20 of blinking, 10 of a status line, 10 of nothing or a line at a time
             if (phase < 60) ++top;
             else if (phase >= 90 && k % 2 == 0) ++top;
             DrawList dl = page(top, phase >= 60 && phase < 80 && k % 2 == 0 ? 0 : -1, phase >= 80 && phase < 90 ? k : 0);
             const auto d = term.render_offscreen_damaged(dl, clear, w, h, nullptr, &was);
-            if (phase < 60) { ++moves; hashed += term.last_hashed() ? 1 : 0; }
+            if (phase < 60) { ++moves; hashed += term.last_hashed() ? 1 : 0; direct += term.last_direct() ? 1 : 0; }
+            else if (phase < 90) small_direct += term.last_direct() ? 1 : 0;
             if (k % 3 == 0 || phase >= 60) scrolled = scrolled && !d.empty() && d == gpu.render_offscreen(dl, clear, w, h);
             was = std::move(dl);
         }
         std::printf("       %d of %d scrolling frames hashed their tiles\n", hashed, moves);
         check(scrolled, "scrolling, blinking and still by turns: every pixel equals a full draw");
         check(hashed * 5 < moves, "...and a scrolling frame seldom hashes its tiles");
+        check(direct * 10 > moves * 9 && small_direct == 0, "...and goes past the kept canvas, as a small change does not");
     }
 
     std::printf("\n%s  %d checks, %d failures\n",

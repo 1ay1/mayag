@@ -34,6 +34,10 @@
 //      (rides_tick): drawn ahead of it, it took the refresh's present, the
 //      queue filled, and the tick slipped a refresh -- a smooth scroll
 //      stepped 33 ms every time an agent below printed a line.
+//   8. How early a frame must be handed over is learned from the frames shown
+//      (platform/latch.hpp), never assumed: it is the program's time, the GPU's and
+//      the compositor's together. A phone's GPU alone takes longer than the
+//      2 ms a desktop's frame needs, and each frame then shows a refresh late.
 
 #include <algorithm>
 #include <chrono>

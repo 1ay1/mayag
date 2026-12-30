@@ -456,6 +456,11 @@ class MetalDevice {
     /// Bit-identical to drawing it all: every pixel is the same function of
     /// the same inputs. MAYAG_GPU_DAMAGE=0 draws every pixel every frame.
     ///
+    /// While most of the frame changes every time (a scroll, a flood of output)
+    /// the canvas saves nothing and its copy costs: such frames go straight to
+    /// the drawable (goes_direct), on an M1 1.7 ms of GPU for 2.7 at a phone's
+    /// 1170x2532. The next small change draws the canvas whole, once.
+    ///
     /// `prev`: the list of the last submit that came back drawn or unchanged,
     /// if the caller still has it: the damage is then found from what differs
     /// between the two instead of by hashing the whole frame.
@@ -483,12 +488,18 @@ class MetalDevice {
         track(drawable, tag);
 
         id texture = msg<id>(drawable, sel("texture"));
-        if (damage_on() && ensure_canvas(static_cast<int>(msg<std::uint64_t>(texture, sel("width"))),
-                                         static_cast<int>(msg<std::uint64_t>(texture, sel("height"))))) {
-            if (!canvas_ok_) region = Rect{0.0f, 0.0f, static_cast<float>(pw), static_cast<float>(ph)};
+        const int tw = static_cast<int>(msg<std::uint64_t>(texture, sel("width"))), th = static_cast<int>(msg<std::uint64_t>(texture, sel("height")));
+        if (damage_on() && goes_direct(region, tw, th)) {
+            encode_pass(texture, list, clear, viewport_.x * dpi_, viewport_.y * dpi_, drawable, /*wait=*/false);
+            accept_keys();
+            canvas_behind_ = true;
+            damage_px_ += static_cast<double>(pw) * ph;
+        } else if (damage_on() && ensure_canvas(tw, th)) {
+            if (!canvas_ok_ || canvas_behind_) region = Rect{0.0f, 0.0f, static_cast<float>(pw), static_cast<float>(ph)};
             encode_pass(canvas_, list, clear, viewport_.x * dpi_, viewport_.y * dpi_, drawable, /*wait=*/false, &region, texture);
             accept_keys();
             canvas_ok_ = true;
+            canvas_behind_ = false;
             damage_px_ += static_cast<double>(region.size.x) * region.size.y;
         } else {
             encode_pass(texture, list, clear, viewport_.x * dpi_, viewport_.y * dpi_, drawable, /*wait=*/false);
@@ -618,9 +629,15 @@ class MetalDevice {
         dpi_ = 1.0f;
         // nothing new: a one-pixel redraw of what is there, to copy the canvas out
         Rect region = r ? *r : Rect{0.0f, 0.0f, 1.0f, 1.0f};
-        encode_pass(canvas_, list, clear, static_cast<float>(w), static_cast<float>(h), nullptr, /*wait=*/true, &region, out);
+        last_direct_ = goes_direct(region, w, h);
+        if (last_direct_) encode_pass(out, list, clear, static_cast<float>(w), static_cast<float>(h), nullptr, /*wait=*/true);
+        else {
+            if (canvas_behind_) region = Rect{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
+            encode_pass(canvas_, list, clear, static_cast<float>(w), static_cast<float>(h), nullptr, /*wait=*/true, &region, out);
+        }
         accept_keys();
         canvas_ok_ = true;
+        canvas_behind_ = last_direct_;
         viewport_ = saved_vp;
         dpi_ = saved_dpi;
         std::vector<std::uint8_t> px(static_cast<std::size_t>(w) * h * 4);
@@ -1382,6 +1399,8 @@ class MetalDevice {
     [[nodiscard]] std::uint32_t last_uploaded() const noexcept { return last_uploaded_; }
     /// Was the last frame's damage found from the one before (`prev`)?
     [[nodiscard]] bool last_stepped() const noexcept { return last_stepped_; }
+    /// Did the last render_offscreen_damaged leave the canvas out?
+    [[nodiscard]] bool last_direct() const noexcept { return last_direct_; }
     /// Did it hash every tile of the frame?
     [[nodiscard]] bool last_hashed() const noexcept { return last_hashed_; }
 
@@ -1452,7 +1471,16 @@ class MetalDevice {
     // ── damage (submit): the canvas keeps last frame's pixels, re-shaded where tiles changed ──
     id    canvas_ = nullptr;
     int   canvas_w_ = 0, canvas_h_ = 0;
-    bool  canvas_ok_ = false;                    ///< canvas_ holds the frame keys_ describe
+    bool  canvas_ok_ = false;                    ///< the screen shows the frame keys_ describe, and canvas_ holds it...
+    bool  canvas_behind_ = false;                ///< ...or not: the last frames went straight to the drawable
+    bool  last_direct_ = false;
+    int   much_ = 0;                             ///< frames in a row that changed most of the screen
+    /// Draw this frame past the canvas? Not the first such frames: one now and
+    /// then among small changes is cheaper kept.
+    [[nodiscard]] bool goes_direct(const Rect& region, int w, int h) noexcept {
+        much_ = region.size.x * region.size.y >= 0.6f * static_cast<float>(w) * static_cast<float>(h) ? much_ + 1 : 0;
+        return much_ > 2 && canvas_ok_ && canvas_ != nullptr && canvas_w_ == w && canvas_h_ == h;
+    }
     std::vector<std::uint64_t> keys_, next_keys_;
     Tiled::DamageScratch       damage_scratch_;
     /// What a key depends on besides the list: keys can be stepped from one

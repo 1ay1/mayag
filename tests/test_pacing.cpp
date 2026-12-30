@@ -14,12 +14,17 @@
 //   resume    motion resuming after an idle steps one refresh     (rule 3)
 //   monotone  display time never goes backwards                   (rule 2)
 //   fullq     a full queue holds to a latch point, never 'now'    (rule 5)
+//   latch     the margin is learned: few frames late, none drawn
+//             much sooner than it must, whatever the display's depth (rule 8)
 //
 // Deterministic: a fixed-seed LCG, no clock, no threads, no window.
 
 #include <mayag/app/pacing.hpp>
+#include <mayag/platform/latch.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -57,6 +62,24 @@ const Display displays[] = {
 };
 
 pacing::Grid<tp> grid_of(const Display& d) { return {tp{} + d.phase, d.period, d.margin}; }
+
+/// Frames drawn at the learned margin on a display `depth` refreshes deep: each
+/// takes the program `cpu` and the GPU `gpu` (s), and up to a quarter more.
+struct Learned { double margin; int late_after; };
+Learned learn(double period, double cpu, double gpu, int depth, std::uint64_t seed, mayag::platform::LatchLearner& l, bool fixed = false) {
+    Rng rng{seed};
+    int late = 0;
+    double vblank = 10.0;
+    for (int k = 0; k < 3000; ++k) {
+        vblank += 3 * period;
+        const auto more = [&](double t) { return t * (1.0 + static_cast<double>(rng.next() % 1000) / 4000.0); };
+        const double submit = vblank - (fixed ? std::min(2e-3, period / 4) : l.margin(period)) + more(cpu), done = submit + more(gpu);
+        const double ready = vblank + (done > vblank ? std::ceil((done - vblank) / period) : 0.0) * period;
+        if (k >= 1000 && ready > vblank) ++late;
+        l.frame(vblank, submit, ready + depth * period, period);
+    }
+    return {l.margin(period), late};
+}
 
 // ── rule 1 + 4: every input is on screen at the earliest refresh it can make ──
 // The host's input path: a change arrives; if the slot already has its frame
@@ -254,6 +277,22 @@ int main() {
            " skips, " + std::to_string(ride.output_late) + " late, of " + std::to_string(ride.refreshes) + ")");
         ok(eager.glide_skips > 0, "...and drawing output at once would skip " + std::to_string(eager.glide_skips) + ": the test bites");
     }
+    std::printf("\n  the learned margin\n");
+    for (const double period : {1.0 / 60.0, 1.0 / 120.0})
+        for (const int depth : {0, 1}) {
+            const double cpu = 1.2e-3, gpu = 2.4e-3, need = (cpu + gpu) * 1.25;
+            mayag::platform::LatchLearner l, none;
+            const auto got = learn(period, cpu, gpu, depth, 7, l);
+            const auto was = learn(period, cpu, gpu, depth, 7, none, true);
+            char what[160];
+            std::snprintf(what, sizeof what, "%.0f Hz, %d deep: %d of 2000 late at %.1f ms (the fixed 2 ms: %d)", 1.0 / period, depth, got.late_after,
+                          got.margin * 1e3, was.late_after);
+            ok(got.late_after < 20 && got.margin < need + 2e-3 && was.late_after == 2000, what);
+            // the display takes a refresh more, then gives it back
+            (void)learn(period, cpu, gpu, depth + 1, 8, l);
+            const auto deeper = learn(period, cpu, gpu, depth + 1, 9, l), back = learn(period, cpu, gpu, depth, 10, l);
+            ok(deeper.late_after < 20 && deeper.margin < need + 2e-3 && back.late_after < 20 && back.margin < need + 2e-3, "...and again when the depth changes, both ways");
+        }
     std::printf(fails ? "FAIL\n" : "PASS\n");
     return fails ? 1 : 0;
 }

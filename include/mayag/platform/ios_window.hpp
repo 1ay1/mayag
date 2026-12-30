@@ -22,6 +22,7 @@
 #include "../render/draw_list.hpp"
 #include "concepts.hpp"
 #include "images.hpp"
+#include "latch.hpp"
 #include "touch.hpp"
 #include "types.hpp"
 
@@ -31,6 +32,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -289,6 +291,7 @@ class IosWindow {
         State& s = *s_;
         const backend::mtl::AutoreleasePool pool;
         if (!s.attach()) return;
+        s.learn();
         if (s.atlas_sync) s.atlas_sync(*s.gpu);
         if (s.had_frame && clear == s.last_clear && dl.same_as(s.last) && !s.gpu->needs_present()) {
             s.retry_at = {};
@@ -298,7 +301,7 @@ class IosWindow {
         if (redraw_pending() && !s.may_ask(Clock::now())) return;
         s.retry_at = {};
         ios::port().want_refresh();
-        switch (s.gpu->submit(dl, clear, {}, s.had_frame ? &s.last : nullptr)) {
+        switch (s.gpu->submit(dl, clear, State::aim(), s.had_frame ? &s.last : nullptr)) {
             case backend::MetalDevice::Submit::drawn: ++s.frames; break;
             case backend::MetalDevice::Submit::unchanged: ++s.skipped; break;
             case backend::MetalDevice::Submit::no_drawable: s.retry_at = Clock::now() + kRetry; return;   // (still owed)
@@ -322,6 +325,11 @@ class IosWindow {
     [[nodiscard]] std::uint64_t frames_skipped() const noexcept { return s_ ? s_->skipped : 0; }
     [[nodiscard]] std::uint64_t frames_presented() const noexcept { return s_ ? s_->frames : 0; }
     [[nodiscard]] std::optional<DisplayTiming> display_timing() const noexcept { return ios::port().timing(); }
+    /// How long before a refresh a frame must be handed over to be on it, learned from those shown.
+    [[nodiscard]] std::chrono::nanoseconds latch_margin() const noexcept {
+        return std::chrono::nanoseconds{static_cast<std::int64_t>((s_ ? s_->latch.margin(ios::port().period_s()) : 0.0) * 1e9)};
+    }
+    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> latch_misses() const noexcept { return s_ ? s_->latch.misses() : std::pair<std::uint64_t, std::uint64_t>{}; }
 
     [[nodiscard]] double now() const noexcept { return ios::seconds(); }
     [[nodiscard]] double double_click_interval() const noexcept { return TouchGestures::kAgain; }
@@ -393,6 +401,7 @@ class IosWindow {
         bool          had_frame = false;
         Clock::time_point retry_at{};   ///< a frame is owed, and when to try again
         std::uint64_t frames = 0, skipped = 0;
+        LatchLearner latch;
 
         std::vector<ios::Port::In> in;
         TouchGestures touch;
@@ -437,6 +446,22 @@ class IosWindow {
             return SafeArea{Insets{px(safe.top), px(safe.right), px(safe.bottom), px(safe.left)}, px(safe.keyboard)};
         }
 
+        /// The refresh a frame handed over now is for, on Metal's clock; none
+        /// while the display link rested, when that is a guess.
+        [[nodiscard]] static backend::FrameTag aim() noexcept {
+            const auto t = ios::port().timing();
+            if (!t || t->period.count() <= 0) return {};
+            const double period = std::chrono::duration<double>(t->period).count();
+            const double since = std::chrono::duration<double>(Clock::now() - t->vblank).count();
+            if (since > 8.0 * period) return {};
+            const double left = (std::floor(since / period) + 1.0) * period - since;
+            return {.commit_s = backend::host_seconds(), .target_s = backend::host_seconds() + left};
+        }
+        void learn() {
+            for (const auto& f : gpu->take_presented())
+                if (f.presented_s > 0.0 && f.tag.target_s > 0.0) latch.frame(f.tag.target_s, f.submit_s, f.presented_s, ios::port().period_s());
+        }
+
         /// Asked for a drawable while the display holds them all, Metal blocks for a second.
         [[nodiscard]] bool may_ask(Clock::time_point now) const { return !attached || gpu->drawable_returned() || now >= retry_at + std::chrono::seconds{1}; }
 
@@ -468,7 +493,8 @@ class IosWindow {
     std::unique_ptr<State> s_;
 };
 
-static_assert(check_capabilities<IosWindow, caps<cap::event_fd, cap::counts_skipped_frames, cap::reports_queue_full, cap::reports_display_timing,
+static_assert(check_capabilities<IosWindow, caps<cap::event_fd, cap::counts_skipped_frames, cap::reports_queue_full, cap::latches_late,
+                                                 cap::counts_latch_misses, cap::reports_display_timing,
                                                  cap::asks_for_redraw, cap::owes_redraw, cap::times_redraw, cap::knows_sight, cap::speaks,
                                                  cap::uploads_images, cap::takes_text_input>>());
 
