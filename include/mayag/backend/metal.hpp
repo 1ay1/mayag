@@ -296,19 +296,31 @@ class MetalDevice {
     [[nodiscard]] bool attach(id view, float dpi_scale) {
         using namespace mtl;
 
-        device_ = create_system_default_device();
-        if (device_ == nullptr) return false;
-
-        queue_ = msg<id>(device_, sel("newCommandQueue"));
-        if (queue_ == nullptr) return false;
-
         // Swap the view's layer for a CAMetalLayer.
         //
         // This is what removes the CPU blit entirely: instead of rasterising
         // into a buffer, wrapping it in a CGImage and handing that to Core
         // Animation, the GPU renders directly into a drawable the compositor
         // already owns.
-        layer_ = msg_cls<id>(objc_getClass("CAMetalLayer"), sel("layer"));
+        const id layer = msg_cls<id>(objc_getClass("CAMetalLayer"), sel("layer"));
+        if (!attach_layer(layer, dpi_scale)) return false;
+        msg<void>(view, sel("setWantsLayer:"), static_cast<BOOL>(YES));
+        msg<void>(view, sel("setLayer:"), layer_);
+        return true;
+    }
+
+    /// Attach to a CAMetalLayer that is there already: a UIView's own, which
+    /// cannot be swapped. The caller keeps it alive while this device draws.
+    [[nodiscard]] bool attach_layer(id layer, float dpi_scale) {
+        using namespace mtl;
+
+        device_ = create_system_default_device();
+        if (device_ == nullptr) return false;
+
+        queue_ = msg<id>(device_, sel("newCommandQueue"));
+        if (queue_ == nullptr) return false;
+
+        layer_ = layer;
         if (layer_ == nullptr) return false;
 
         msg<void>(layer_, sel("setDevice:"), device_);
@@ -334,7 +346,9 @@ class MetalDevice {
         // this never turns into an unthrottled render loop.
         // MAYAG_PRESENT=fifo restores the queued behaviour for comparison.
         fifo_ = gpu_policy::present_mode() == gpu_policy::Present::fifo;
-        msg<void>(layer_, sel("setDisplaySyncEnabled:"), static_cast<BOOL>(fifo_ ? YES : NO));
+        if (msg<BOOL>(layer_, sel("respondsToSelector:"), sel("setDisplaySyncEnabled:")))
+            msg<void>(layer_, sel("setDisplaySyncEnabled:"), static_cast<BOOL>(fifo_ ? YES : NO));
+        else fifo_ = true;   // (iOS: always in step with the display)
 
         // Every pixel is written (the pass clears to an opaque background), so
         // tell Core Animation: an opaque layer skips the blend in WindowServer's
@@ -343,9 +357,6 @@ class MetalDevice {
         msg<void>(layer_, sel("setOpaque:"), static_cast<BOOL>(transparent_ ? NO : YES));
 
         if (sink_ == nullptr) sink_ = PresentSink::create();
-
-        msg<void>(view, sel("setWantsLayer:"), static_cast<BOOL>(YES));
-        msg<void>(view, sel("setLayer:"), layer_);
 
         if (!build_pipeline()) return false;
         if (!build_sampler()) return false;
@@ -373,6 +384,8 @@ class MetalDevice {
     }
 
     [[nodiscard]] bool valid() const noexcept { return valid_; }
+    /// What the screen shows is not known any more: the next frame is drawn whole.
+    void forget_screen() noexcept { canvas_ok_ = false; content_changed_ = true; }
 
     void resize(Vec2 logical, float dpi_scale) {
         if (!valid_) return;
@@ -403,6 +416,10 @@ class MetalDevice {
     [[nodiscard]] bool busy() const noexcept {
         const id c = ring_[slot_].last_cmd;
         return c != nullptr && mtl::msg<std::uint64_t>(c, mtl::sel("status")) < 4;   // < MTLCommandBufferStatusCompleted
+    }
+    /// Returns once the GPU is done with every frame submitted (its one queue is in order).
+    void finish() const noexcept {
+        if (busy()) mtl::msg<void>(ring_[slot_].last_cmd, mtl::sel("waitUntilCompleted"));
     }
 
     /// What became of a submitted frame.
@@ -1165,15 +1182,19 @@ class MetalDevice {
         // be tested on Apple hardware.
         const bool apple_gpu = msg<BOOL>(device_, sel("supportsFamily:"), static_cast<std::int64_t>(1001)) != NO &&
                                std::getenv("MAYAG_METAL_NO_FB_FETCH") == nullptr;
+        // (the iOS simulator compiles the first and refuses its pipeline)
+        return (apple_gpu && build_pipeline("#define MG_FB_FETCH 1\n" + body)) || build_pipeline("#define MG_FB_FETCH 0\n" + body);
+    }
+    [[nodiscard]] bool build_pipeline(const std::string& source) {
+        using namespace mtl;
         id err = nullptr;
-        id library = nullptr;
-        if (apple_gpu)
-            library = msg<id>(device_, sel("newLibraryWithSource:options:error:"),
-                              nsstring("#define MG_FB_FETCH 1\n" + body), static_cast<id>(nullptr), &err);
-        if (library == nullptr)
-            library = msg<id>(device_, sel("newLibraryWithSource:options:error:"),
-                              nsstring("#define MG_FB_FETCH 0\n" + body), static_cast<id>(nullptr), &err);
-        if (library == nullptr) return false;
+        const auto refused = [&err](const char* what) {
+            const char* why = err != nullptr ? msg<const char*>(msg<id>(err, sel("localizedDescription")), sel("UTF8String")) : nullptr;
+            ::mayag::diag::say("metal: %s: %s\n", what, why != nullptr ? why : "no reason given");
+            return false;
+        };
+        id library = msg<id>(device_, sel("newLibraryWithSource:options:error:"), nsstring(source), static_cast<id>(nullptr), &err);
+        if (library == nullptr) return refused("shaders");
 
         id vfn = msg<id>(library, sel("newFunctionWithName:"), nsstring("mayag_vertex"));
         id ffn = msg<id>(library, sel("newFunctionWithName:"), nsstring("mayag_fragment"));
@@ -1200,6 +1221,7 @@ class MetalDevice {
 
         pipeline_ = msg<id>(device_, sel("newRenderPipelineStateWithDescriptor:error:"),
                             desc, &err);
+        if (pipeline_ == nullptr) return refused("pipeline");
         // the damage path's clear quad: the same program, written as is
         msg<void>(color0, sel("setBlendingEnabled:"), static_cast<BOOL>(NO));
         clear_pipeline_ = msg<id>(device_, sel("newRenderPipelineStateWithDescriptor:error:"), desc, &err);
@@ -1498,6 +1520,7 @@ class MetalDevice {
     /// before presentDrawable:/commit.
     void track(id drawable, FrameTag tag) {
         if (sink_ == nullptr) return;
+        if (!mtl::msg<BOOL>(drawable, mtl::sel("respondsToSelector:"), mtl::sel("addPresentedHandler:"))) { sink_ = nullptr; return; }   // (the iOS simulator's never tell)
         const auto did = mtl::msg<unsigned long>(drawable, mtl::sel("drawableID"));
         sink_->begin(did, tag, host_seconds());
         mtl::msg<void>(drawable, mtl::sel("addPresentedHandler:"), sink_->block());

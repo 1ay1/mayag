@@ -1385,7 +1385,8 @@ used to drop 15% there).
 
 | Platform | Renderer | Windowing |
 |----------|----------|-----------|
-| macOS, iOS | **Metal** | Cocoa |
+| macOS | **Metal** | Cocoa |
+| iOS | **Metal** | UIKit (a view's own `CAMetalLayer`; `MAYAG_WITH_UIKIT`) |
 | **Linux, BSD** | **Vulkan** (→ software) | Wayland |
 | Windows | **Vulkan** / D3D12 | Win32 |
 | Web | WebGPU | canvas |
@@ -1637,7 +1638,7 @@ Layout depends on a narrow `TextMeasurer` interface, never a font backend, so it
 - `backend/` — backend registry and the software rasteriser
 - `font/` — the OpenType engine, discovery, and the synthesized last-resort face
 - `app/` — Program/Cmd/Sub, the runtime, interaction, the platform seam
-- `platform/` — the concrete windows: Wayland (Linux/BSD), Cocoa (macOS), headless
+- `platform/` — the concrete windows: Wayland (Linux/BSD), Cocoa (macOS), Win32, Android, iOS, headless
 - `image/` — dependency-free PNG encoder
 
 ## License

@@ -55,3 +55,7 @@ mayag.hpp: thread_local
 # program's, and surface_gone() has to WAIT until nothing draws. Vsync's thread
 # exists because Android tells the refresh only to a thread with a looper.
 platform/android_window.hpp: thread mutex atomic condvar
+
+# iOS the same: UIKit is the main thread's, the program runs on another, and an
+# app that draws after it left the screen is killed, so surface_gone() WAITS.
+platform/ios_window.hpp: mutex atomic condvar

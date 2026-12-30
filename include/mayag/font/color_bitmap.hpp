@@ -44,6 +44,12 @@ struct ColorBitmap {
 
 namespace colordetail {
 
+/// Draws glyph `gid` of the system's own emoji font at `ppem`: ppem x ppem
+/// pixels, straight RGBA. For strikes in a form of Apple's own (`emjc`, `flip`:
+/// iOS's Apple Color Emoji has no other). Set before the first glyph is drawn;
+/// without it such a glyph is blank.
+inline bool (*system_picture)(std::uint16_t gid, int ppem, std::vector<std::uint8_t>& rgba) = nullptr;
+
 namespace tags {
 inline constexpr std::uint32_t cblc = ot::tag("CBLC");
 inline constexpr std::uint32_t cbdt = ot::tag("CBDT");
@@ -222,6 +228,7 @@ struct BitmapLoc {
 
     // Strike: ppem u16, resolution u16, then glyphDataOffset[numGlyphs+1] u32.
     // The glyph's PNG in one strike (following `dupe`s), or 0 bytes.
+    std::uint32_t kind = 0;
     const auto find_png = [&](std::size_t strike_off, std::uint16_t g, std::size_t& entry) -> std::size_t {
         for (int retry = 0; retry <= 8; ++retry) {
             if (g >= num_glyphs) return 0;
@@ -236,7 +243,9 @@ struct BitmapLoc {
                 g = u16(sbix, entry + 8);
                 continue;
             }
-            return gtype == ot::tag("png ") ? o1 - o0 - 8 : 0;
+            kind = gtype;
+            const bool theirs = system_picture != nullptr && (gtype == ot::tag("emjc") || gtype == ot::tag("flip"));
+            return gtype == ot::tag("png ") || theirs ? o1 - o0 - 8 : 0;
         }
         return 0;
     };
@@ -245,10 +254,14 @@ struct BitmapLoc {
     for (const Strike& s : strikes)
         if ((png_len = find_png(s.off, gid, entry)) > 0) { best_ppem = s.ppem; break; }
     if (png_len == 0) return out;
-    const std::size_t png_off = entry + 8;
-    auto img = imageio::decode_png({sbix.data() + png_off, png_len});
-    if (!img.ok()) return out;
-    out.width = img.width; out.height = img.height; out.rgba = std::move(img.rgba);
+    if (kind == ot::tag("png ")) {
+        auto img = imageio::decode_png({sbix.data() + entry + 8, png_len});
+        if (!img.ok()) return out;
+        out.width = img.width; out.height = img.height; out.rgba = std::move(img.rgba);
+    } else {
+        if (!system_picture(gid, best_ppem, out.rgba)) return ColorBitmap{};
+        out.width = out.height = best_ppem;
+    }
     const int img_height = out.height;
     out.ppem = best_ppem;
     out.bearing_x = static_cast<float>(static_cast<std::int16_t>(u16(sbix, entry)));      // originX

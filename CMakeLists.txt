@@ -160,6 +160,7 @@ set(_mayag_platform_backends
     "METAL|apple|ON"
     "D3D12|windows|OFF"
     "COCOA|apple|ON"
+    "UIKIT|apple|OFF"
     "WAYLAND|freedesktop|ON"
     "WIN32|windows|ON"
     "ANDROID|android|ON")
@@ -217,6 +218,7 @@ option(MAYAG_WITH_OPENGL    "Build the OpenGL backend"     OFF)
 # runtime be tested on a build server with no display. Default ON where a
 # native windowing system exists.
 mayag_platform_option(COCOA "Build the macOS window backend")
+mayag_platform_option(UIKIT "Build the iOS window backend (instead of COCOA)")
 
 # Wayland is the native Linux/BSD backend. It is ON by default because it
 # costs nothing to enable: the client library is resolved with dlopen() at
@@ -273,7 +275,7 @@ target_link_libraries(mayag INTERFACE jaal::jaal)
 if(MAYAG_WITH_ANDROID)
     target_link_libraries(mayag INTERFACE android log)
 endif()
-foreach(backend VULKAN METAL D3D12 WEBGPU OPENGL COCOA WAYLAND WIN32 ANDROID)
+foreach(backend VULKAN METAL D3D12 WEBGPU OPENGL COCOA UIKIT WAYLAND WIN32 ANDROID)
     if(MAYAG_WITH_${backend})
         target_compile_definitions(mayag INTERFACE MAYAG_WITH_${backend})
     endif()

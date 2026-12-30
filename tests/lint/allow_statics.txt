@@ -34,3 +34,5 @@ platform/wayland.hpp: static VulkanBringUp p;
 # Not built on Linux. The process has one Activity, and Java calls in with no
 # window to name: the port between the two threads, behind its own lock.
 platform/android_window.hpp: static Port p;
+# The same for iOS: one app, one screen, and UIKit's calls name no window.
+platform/ios_window.hpp: static Port p;
