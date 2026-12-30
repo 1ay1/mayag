@@ -741,6 +741,53 @@ class DrawList {
 
     [[nodiscard]] const Rect& clip() const noexcept { return current_clip_; }
 
+    // ── what is painted at rest and shown on its way ────────────────────
+
+    struct Moved { std::size_t instances = 0, batches = 0, groups = 0, covers = 0; Rect clip{}; float s = 1.0f; Vec2 t{}; };
+    /// What is pushed until end_moved() is in its own coordinates: a point p of
+    /// it is at p * s + t in the list's.
+    [[nodiscard]] Moved begin_moved(float s, Vec2 t) {
+        const Moved m{instances_.size(), batches_.size(), groups_.size(), covers_.size(), current_clip_, s, t};
+        current_clip_ = Rect{{(m.clip.origin.x - t.x) / s, (m.clip.origin.y - t.y) / s}, {m.clip.size.x / s, m.clip.size.y / s}};
+        tail_backdrop_ = true;   // (nothing of it joins the batch before)
+        return m;
+    }
+    void end_moved(const Moved& m) {
+        const float s = m.s;
+        const auto by = [&](Rect r) { return Rect{{r.origin.x * s + m.t.x, r.origin.y * s + m.t.y}, {r.size.x * s, r.size.y * s}}; };
+        const auto all = [&](Vec4 v) { return Vec4{v.x * s, v.y * s, v.z * s, v.w * s}; };
+        for (std::size_t k = m.instances; k < instances_.size(); ++k) {
+            Instance& i = instances_[k];
+            i.rect = {i.rect.x * s + m.t.x, i.rect.y * s + m.t.y, i.rect.z * s, i.rect.w * s};
+            i.radii = all(i.radii);
+            switch (static_cast<ShapeKind>(i.kind)) {
+                case ShapeKind::glyph: case ShapeKind::color_glyph:   // steps of a display pixel in the atlas: a pixel is more of it now, or less
+                    if ((i.flags & instance_flags::glyph_sdf) != 0) { i.params.x /= s; i.params.z /= s; i.params.w /= s; }
+                    else if ((i.flags & instance_flags::glyph_lcd) != 0) i.params.z /= s;
+                    break;
+                case ShapeKind::shadow: i.params = all(i.params); break;
+                case ShapeKind::quad: i.axis = all(i.axis); break;   // (its corners, from its middle)
+                case ShapeKind::line:   // (its ends, where they are)
+                    i.axis = {i.axis.x * s + m.t.x, i.axis.y * s + m.t.y, i.axis.z * s + m.t.x, i.axis.w * s + m.t.y};
+                    i.params.x *= s;
+                    break;
+                case ShapeKind::texture: break;
+                default: i.params.x *= s; break;   // a line's width, a blur's radius
+            }
+        }
+        for (std::size_t k = m.batches; k < batches_.size(); ++k) batches_[k].clip = by(batches_[k].clip).intersect(m.clip);
+        for (std::size_t k = m.groups; k < groups_.size(); ++k) {
+            Group& g = groups_[k];
+            g.x0 = g.x0 * s + m.t.x; g.x1 = g.x1 * s + m.t.x;
+            g.y0 = g.y0 * s + m.t.y; g.y1 = g.y1 * s + m.t.y;
+        }
+        for (std::size_t k = m.covers; k < covers_.size(); ++k) covers_[k] = by(covers_[k]);
+        cover_bound_ = Rect{};
+        for (std::size_t k = cover_from_; k < covers_.size(); ++k) cover_bound_ = k == cover_from_ ? covers_[k] : cover_bound_.unite(covers_[k]);
+        current_clip_ = m.clip;
+        tail_backdrop_ = true;
+    }
+
     // ── text backdrop ───────────────────────────────────────────────────
     //
     // The opaque colour text is drawn on, when the painter knows it. GPU

@@ -147,17 +147,11 @@ template <ControlContext C, class Undo>
                       | width(pct(100)) | height(tall) | absolute(0.0f, z_.y - keys - tall) | radius(touch::rounded(t, 28.0f), touch::rounded(t, 28.0f), 0.0f, 0.0f) | bg(t.surface) | border(touch::line_of(t).width, touch::line_of(t).color)
                       | shadow(40.0f, colors::black.fade(0.4f * in), {0.0f, -8.0f}) | translate(0.0f, tall * (1.0f - in))
                       | role(a11y::Role::dialog) | label("Make it yours")).build());
+    if (keys <= 0.0f) {   // its rows go off softly at the foot, under the system's handle
+        const float foot = safe.edges.bottom + 28.0f;
+        layers.push_back((box() | size(z_.x, foot) | absolute(0.0f, z_.y - foot) | linear_gradient(t.surface.fade(0.0f), t.surface, {0.0f, 0.0f}, {0.0f, 28.0f / foot}) | srgb_interpolation | translate(0.0f, tall * (1.0f - in))).build());
+    }
     return (z(std::move(layers)) | width(pct(100)) | height(pct(100)) | bg(around) | clip).build();
-}
-
-/// What a tab grows out of, and goes back into: `whole` drawn as if it were
-/// `from` when `t` is 0, the screen when it is 1.
-[[nodiscard]] inline Node touch_grow(Node whole, const Rect& from, Vec2 screen, float t) {
-    const float w = from.size.x / std::max(screen.x, 1.0f), s = w + (1.0f - w) * t;
-    const Vec2 a{from.origin.x + from.size.x * 0.5f, from.origin.y + screen.y * w * 0.5f}, b{screen.x * 0.5f, screen.y * 0.5f};
-    const Vec2 at{a.x + (b.x - a.x) * t - b.x, a.y + (b.y - a.y) * t - b.y};
-    return (v(node(std::move(whole))) | width(screen.x) | height(screen.y) | clip | opacity(num::saturate(t * 3.0f))
-            | transform(Affine::translation(at) * Affine::scaling({s, s}))).build();
 }
 
 }  // namespace mayag::dsl

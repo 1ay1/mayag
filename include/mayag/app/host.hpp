@@ -228,6 +228,13 @@ struct AppConfig {
     /// dropped and the app carries on with the model as update left it.
     bool rollback_on_fault = true;
 
+    /// At most this many ms of rasterising glyphs never drawn before in one
+    /// frame, after the first; the rest come in the frames after (0: all at
+    /// once). A screen of CJK or emoji takes several frames' time on a phone,
+    /// and what moves stands still for it (FontStack::set_raster_budget). A
+    /// fast display's frames get less of it (raster_budget_for).
+    double raster_budget_ms = 0.0;
+
     /// Told about every fault (where, what). Empty: one line to stderr.
     std::function<void(std::string_view where, std::string_view what)> on_error = {};
 
@@ -254,6 +261,13 @@ struct AppConfig {
 /// One display refresh. The host paces frames itself when nothing better is
 /// available (headless, or a compositor that doesn't send frame callbacks).
 inline constexpr std::chrono::nanoseconds kFramePeriod{16'666'667};
+
+/// AppConfig::raster_budget_ms on a display with this refresh: never more than
+/// three tenths of one, the rest being for what else the frame does (5 ms is
+/// a third of a frame at 60 Hz, and most of one at 120).
+[[nodiscard]] constexpr double raster_budget_for(double budget_ms, std::chrono::nanoseconds period) noexcept {
+    return std::min(budget_ms, 0.3 * std::chrono::duration<double, std::milli>(period).count());
+}
 
 /// How long before a vblank the late-latch draw starts. Covers view, layout,
 /// paint and the GPU submit (~0.5 ms measured) with room to spare.
@@ -2466,7 +2480,7 @@ class window_host {
         if (frame_counter_ == 0) startup::mark("first draw begins");
         // A flood (SetBacklog): rasterise at most a few ms of new glyphs a
         // frame; the rest come in the frames after (FontStack::set_raster_budget).
-        cfg_.fonts->set_raster_budget(backlog_ && now_() < backlog_until_ ? kFloodRasterMs : 0.0);
+        cfg_.fonts->set_raster_budget(backlog_ && now_() < backlog_until_ ? kFloodRasterMs : frame_counter_ == 0 ? 0.0 : raster_budget_for(cfg_.raster_budget_ms, period_));
         const std::uint64_t deferred0 = cfg_.fonts->deferred();
         cfg_.fonts->begin_frame(frame_counter_++);
         FrameTiming frame{};
@@ -2626,7 +2640,7 @@ class window_host {
                 po.cache = &paint_cache_;
             }
             if constexpr (platform::has<W, platform::cap::speaks>)
-                if (window_.listened_to()) window_.speak(a11y::spoken(a11y::snapshot(front())));
+                if (window_.listened_to()) window_.speak(a11y::spoken(front(), tree_.frame()));
             render::paint(tree_, draws_, po);
             // The atlas had to move glyphs mid-paint (it overflowed): uvs
             // recorded before the move are stale. Paint again, without the

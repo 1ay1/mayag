@@ -95,6 +95,13 @@ struct State {
     friend constexpr bool operator==(const State&, const State&) = default;
 };
 
+/// Which way there is more of something than is seen.
+struct Scrolls {
+    bool across = false;   ///< it goes left and right, not up and down
+    bool back = false, on = false;
+    friend constexpr bool operator==(const Scrolls&, const Scrolls&) = default;
+};
+
 /// One element of a screen, for a platform that speaks of them by number: in
 /// tree order, `parent` an index before its own (-1: the window's).
 struct Spoken {
@@ -102,8 +109,9 @@ struct Spoken {
     int           parent = -1;
     Role          role = Role::none;
     State         state;
-    Rect          bounds;       ///< logical px, in the window
+    Rect          bounds;       ///< logical px, in the window: what is seen of it
     std::string   label, description;
+    Scrolls       scrolls{};
     friend bool operator==(const Spoken&, const Spoken&) = default;
 };
 

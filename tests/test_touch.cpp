@@ -153,6 +153,11 @@ void interrupted() {
     h.feed(TouchInput::Kind::cancel, 1.6, {});
     check(h.all<MouseUp>().size() == 1, "a hold the system takes away is let go of");
     check(!h.g.next(1.0 / 60).has_value(), "...and nothing is left running");
+    Hand d;
+    d.down(1.0, {10, 100});
+    d.move(1.02, {10, 60});
+    d.down(1.5, {200, 300});   // (its lift was never told)
+    check(!d.all<ScrollEvent>().empty() && d.all<ScrollEvent>().back().ended, "a drag whose lift never came is over at the next touch");
 }
 
 /// Through the real tree: a list, a row in it that can be pulled aside.

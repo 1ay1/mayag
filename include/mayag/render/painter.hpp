@@ -49,6 +49,8 @@ struct PaintOptions {
     /// and set true when that clip cost the recording anything.
     const Rect*          outer_clip = nullptr;
     bool*                cut        = nullptr;
+    /// The node that is painted as it stands: its transform comes after (Style::moves).
+    const Node*          at_rest    = nullptr;
 };
 
 namespace detail {
@@ -313,8 +315,23 @@ inline void paint_node(const Node& node, DrawList& dl, const PaintOptions& opts,
     if (alpha <= 0.001f) return;
 
     const Rect unmapped = node.frame().scale(opts.dpi_scale);
-    if (!(st.transform == Affine::identity())) {
-        xf = xf.then(st.transform, unmapped.center(), opts.dpi_scale);
+    if (!(st.transform == Affine::identity()) && opts.at_rest != &node) {
+        const Frame2 to = xf.then(st.transform, unmapped.center(), opts.dpi_scale);
+        if (st.moves && xf.sx > 0.0f && xf.sy > 0.0f && opts.cut == nullptr) {
+            const float s = to.sx / xf.sx;
+            if (std::abs(s - 1.0f) > 1e-4f && s > 0.0f) {
+                PaintOptions o = opts;
+                o.at_rest = &node;
+                o.cache = nullptr;   // (a recording is of what is on the glass)
+                const auto m = dl.begin_moved(s, {to.tx - s * xf.tx, to.ty - s * xf.ty});
+                paint_node(node, dl, o, inherited_opacity, xf);
+                dl.end_moved(m);
+                return;
+            }
+        }
+        xf = to;
+        // on whole pixels, so that all that is in it can be what was painted before
+        if (st.moves) { xf.tx = std::round(xf.tx); xf.ty = std::round(xf.ty); }
     }
     const Rect    frame = xf.map(unmapped);
     const Corners radii = xf.radii(st.corners, opts.dpi_scale).clamp_to(frame.size);

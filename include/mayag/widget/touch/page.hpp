@@ -59,9 +59,9 @@ template <ControlContext C>
     std::vector<Node> page;
     if (p.large) {
         std::vector<Node> head;
-        head.push_back((text_owned(p.title) | type(Tier::display) | bold | fg(t.text_primary) | grow()).build());
-        if (!p.detail.empty()) head.push_back((text_owned(p.detail) | type(Tier::small) | fg(t.text_secondary)).build());
-        page.push_back((h(std::move(head)) | align(Align::end) | width(pct(100)) | pad(0.0f, 4.0f, 8.0f, 4.0f) | opacity(1.0f - gone)).build());
+        head.push_back((text_owned(p.title) | type(Tier::display) | bold | fg(t.text_primary) | ellipsis | width(pct(100))).build());
+        if (!p.detail.empty()) head.push_back((text_owned(p.detail) | type(Tier::small) | fg(t.text_secondary) | wrap_text | width(pct(100))).build());
+        page.push_back((v(std::move(head)) | gap(t.spaced(4)) | width(pct(100)) | opacity(1.0f - gone)).build());
     }
     for (Node& n : content) page.push_back(std::move(n));
 

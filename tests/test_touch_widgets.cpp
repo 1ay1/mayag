@@ -161,10 +161,112 @@ void pad() {
     (void)q.steps({.ended = true});
     check(!q.held && rest(q, 1.0f).x == 0 && q.lean() == Vec2{}, "lifted, it is over");
     // a side: tapped, held
-    check(pad_side({40, 4}) == PadSteps{1, 0} && pad_side({-40, -6}) == PadSteps{-1, 0} && pad_side({5, -18}) == PadSteps{0, -1} && pad_side({-6, 18}) == PadSteps{0, 1} && pad_side({3, 3}) == PadSteps{}, "its sides, and its middle");
+    check(pad_side({22, 4}) == PadSteps{1, 0} && pad_side({-22, -6}) == PadSteps{-1, 0} && pad_side({5, -18}) == PadSteps{0, -1} && pad_side({-6, 18}) == PadSteps{0, 1} && pad_side({3, 3}) == PadSteps{}, "its sides, and its middle");
     check(q.press({60, 20}, {-1, 0}) == KeyPad::Steps{-1, 0} && rest(q, 1.0f).x <= -8, "held on a side, it goes that way at once and on");
     const int pushed = q.made;
     check(pushed >= 9 && q.way == PadSteps{-1, 0}, "and counts");
+}
+/// How things come and go.
+void presence() {
+    Presence p;
+    p.go(true);
+    float last = 0.0f, most = 0.0f, first = 0.0f;
+    int n = 0;
+    bool back = false;
+    while (p.step(1.0f / 60) && n < 200) { const float d = p.at - last; if (n == 0) first = d; most = std::max(most, d); back = back || d < 0.0f; last = p.at; ++n; }
+    check(p.settled() && n > 15 && n < 36 && !back, "it comes in about half a second at the most, never past where it goes: " + std::to_string(n) + " frames");
+    check(first < most * 0.6f, "and starts softly: " + std::to_string(first) + " of " + std::to_string(most));
+    // the same whatever the display's rate
+    Presence a, b;
+    a.go(true); b.go(true);
+    for (int i = 0; i < 6; ++i) (void)a.step(1.0f / 60);
+    for (int i = 0; i < 12; ++i) (void)b.step(1.0f / 120);
+    check(std::abs(a.at - b.at) < 0.001f, "60 Hz and 120 Hz are at the same place");
+    // turned around on its way it does not jump: it goes on a little, and comes back
+    const float at = a.at;
+    a.go(false);
+    (void)a.step(1.0f / 120);
+    check(std::abs(a.at - at) < 0.06f && a.at >= at, "turned around it keeps its speed");
+    a.hold(0.8f);
+    check(!a.moving() && !a.settled() && !a.step(0.1f), "held, it is where the finger is");
+    a.go(false);
+    for (int i = 0; i < 200 && a.step(1.0f / 60); ++i) {}
+    check(a.gone(), "let go, it leaves");
+    // a card that becomes the screen: it begins as the card and ends as the screen
+    const Theme t = looks::touch();
+    const auto frame = [&](float at_) {
+        Node whole = (v(box() | size(360, 100) | id_of("head"), box() | width(pct(100)) | grow() | id_of("body")) | width(pct(100)) | height(pct(100))).build();
+        Node n_ = (v(node(touch_grow((box() | size(360, 800)).build(), std::move(whole), at_, {.from = {{180, 300}, {160, 150}}, .screen = {360, 800}, .corner = 20, .head = 100}))) | size(360, 800)).build();
+        layout::layout_tree(n_, {360, 800}, layout::default_measurer());
+        return n_.children().front().children().back().frame();
+    };
+    const Rect small = frame(0.0f), big = frame(1.0f);
+    check(std::abs(small.origin.x - 180) < 0.1f && std::abs(small.size.x - 160) < 0.1f && std::abs(small.size.y - 150) < 0.1f, "at first it is the card");
+    check(std::abs(big.origin.x) < 0.1f && std::abs(big.size.y - 800) < 0.1f, "at last the screen");
+    // painted at rest and moved is where it would have been painted
+    const Ctx cc{{400, 400}, 1.0f, 0.0, t, nullptr};
+    const auto ink = [&](bool moving) {
+        auto inner = v(box() | size(100, 60) | radius(12) | bg(colors::white) | border(4.0f, colors::black), Node(icon(cc, Icon::chevron_left, 40.0f, colors::white)), Node(icon(cc, Icon::search, 40.0f, colors::white)), Node(icon(cc, Icon::palette, 40.0f, colors::white))) | size(200, 200) | absolute(0.0f, 0.0f) | transform(Affine::translation({30, 20}) * Affine::scaling({0.5f, 0.5f}));
+        Node n_ = moving ? z(std::move(inner) | moves).build() : z(std::move(inner)).build();
+        n_.style().layout.width = px(400); n_.style().layout.height = px(400);
+        layout::layout_tree(n_, {400, 400}, layout::default_measurer());
+        DrawList dl;
+        dl.push_clip({{0, 0}, {110, 400}});
+        render::paint(n_, dl, {});
+        std::vector<float> all;
+        for (const auto& i : dl.instances()) for (const float x : {static_cast<float>(i.kind), i.rect.x, i.rect.y, i.rect.z, i.rect.w, i.radii.x, i.params.x, i.axis.x, i.axis.y, i.axis.z, i.axis.w}) all.push_back(x);
+        for (const auto& b : dl.batches()) for (const float x : {b.clip.origin.x, b.clip.size.x}) all.push_back(x);
+        return all;
+    };
+    const auto there = ink(false), moved = ink(true);
+    bool same = there.size() == moved.size() && !there.empty();
+    for (std::size_t i = 0; same && i < there.size(); ++i) same = std::abs(there[i] - moved[i]) < 0.01f;
+    check(same, "what moves is the same picture, scaled: " + std::to_string(there.size()) + " and " + std::to_string(moved.size()) + " numbers");
+}
+/// A list pulled past its end gives, is drawn so, and comes back.
+void past_the_end() {
+    for (const bool gives : {true, false}) {
+        ScrollState s;
+        s.overscroll = gives;
+        const auto lay = [&] {
+            Node n = (v(box() | size(100, 900) | shrink(0.0f) | id_of("in")) | scroll(s) | size(100, 300)).build();
+            layout::layout_tree(n, {100, 300}, layout::default_measurer());
+            return n.find(node_id("in"))->frame().origin.y;
+        };
+        (void)lay();
+        for (int i = 0; i < 10; ++i) s.scroll_by({0.0f, 20.0f});
+        const float pulled = lay();
+        check(gives ? pulled > 20.0f && pulled < 110.0f : pulled == 0.0f, "pulled down at its top it is " + std::to_string(pulled) + " px lower");
+        int n = 0;
+        while (gives && s.step(1.0f / 60) && n < 200) { (void)lay(); ++n; }
+        check(std::abs(lay()) < 0.6f && n < 60, "and it is back in " + std::to_string(n) + " frames");
+        s.scroll_by({0.0f, -5000.0f});
+        (void)lay();
+        while (gives && s.step(1.0f / 60)) (void)lay();
+        check(std::abs(s.offset.y - 600.0f) < 0.6f, "at its foot as well");
+    }
+}
+/// The scrollbar: its thumb is under the finger all the way, whatever its length.
+void scrollbars() {
+    const Theme t = looks::touch();
+    const Ctx c{{360, 640}, 3.0f, 0.0, t, nullptr};
+    for (const float part : {0.9f, 0.3f, 0.01f, 0.0001f}) {
+        for (const float at : {0.0f, 0.2f, 0.77f, 1.0f}) {
+            const BarSpan b = BarSpan::of(600.0f, at, part);
+            check(b.tall >= BarSpan::kLeast && b.y >= BarSpan::kEnds - 0.01f && b.y + b.tall <= 600.0f - BarSpan::kEnds + 0.01f, "a thumb is found by a finger, and stays on its track");
+            check(std::abs(b.at(b.y) - at) < 0.001f, "where it is says how far one has read");
+            Node n = (z(node(touch_scrollbar(c, "bar", {.room = {360, 600}, .at = at, .part = part, .grown = 1.0f, .says = "make"}))) | size(360, 600)).build();
+            layout::layout_tree(n, {360, 600}, layout::default_measurer());
+            const Node* hold = n.find(node_id("bar"));
+            check(hold != nullptr && hold->frame().size.x >= 36.0f && hold->frame().size.y >= 48.0f && std::abs(hold->frame().origin.y + BarSpan::kReach - b.y) < 0.01f, "it can be taken hold of, where it is seen");
+        }
+        // taken 20 px under its top and pulled 100 px up: it is 100 px higher
+        const BarSpan b = BarSpan::of(600.0f, 0.9f, part);
+        const float to = b.at(b.y + 20.0f - 100.0f - 20.0f);
+        check(b.tall > 400.0f || std::abs(BarSpan::of(600.0f, to, part).y - (b.y - 100.0f)) < 0.05f, "it goes as far as the finger does");
+    }
+    Node faded = (z(node(touch_scrollbar(c, "bar", {.room = {360, 600}, .at = 0.5f, .part = 0.1f, .lit = 0.1f}))) | size(360, 600)).build();
+    check(faded.find(node_id("bar")) == nullptr, "gone, it takes no finger");
 }
 void ring() {
     // fourteen keys around a pad in the middle: the first six are the ones in view
@@ -293,7 +395,7 @@ void tiles() {
 int main() {
     for (const float wide : {320.0f, 412.0f, 840.0f}) for (const float text : {1.0f, 1.5f}) targets(wide, text);
     for (const float wide : {320.0f, 412.0f, 840.0f}) tuning(wide);
-    inks(); grips(); swipes(); pad(); ring(); studio(); tiles();
+    inks(); presence(); past_the_end(); scrollbars(); grips(); swipes(); pad(); ring(); studio(); tiles();
     std::printf("%s  %d checks, %d failures\n", failures == 0 ? "PASS" : "FAIL", checks, failures);
     return failures == 0 ? 0 : 1;
 }

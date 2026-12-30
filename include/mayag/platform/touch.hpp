@@ -114,7 +114,9 @@ class TouchGestures {
         }
         if (in.count < 1) return;
         const bool caught = state_ == State::glide && length(speed_) >= kCaught;
+        // (its lift was never told: what the last finger did ends here)
         if (state_ == State::hold) out.emplace_back(MouseUp{last_, MouseButton::left, Mods{}});
+        if (state_ == State::drag) out.emplace_back(ScrollEvent{.position = start_, .precise = true, .ended = true, .touch = true});
         finger_ = in.points[0].id;
         start_ = last_ = in.points[0].at;
         began_ = in.time;

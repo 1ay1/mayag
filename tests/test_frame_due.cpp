@@ -57,6 +57,7 @@ using sim_clock = jaal::platform::sim_clock;
 using tp        = sim_clock::time_point;
 
 /// Two controls and nothing that ever changes the model.
+std::string words;   ///< what stands between them (a new size draws it)
 struct Two {
     struct Model {};
     struct Never {};
@@ -65,7 +66,7 @@ struct Two {
     static Cmd init(Model&) { return {}; }
     static Cmd update(Model&, Never) { return {}; }
     static Node view(const Model&) {
-        return h(box() | size(80, 40) | dsl::id<"a">, box() | size(80, 40) | dsl::id<"b">)
+        return h(box() | size(80, 40) | dsl::id<"a">, box() | size(80, 40) | dsl::id<"b">, text_owned(words))
              | gap(20) | pad(10) | width(pct(100)) | height(pct(100));
     }
 };
@@ -96,15 +97,16 @@ struct Rig {
         void stop(int code) { r.kernel.stop(code); }
     };
 
-    static AppConfig config() {
+    static AppConfig config(double budget) {
         AppConfig c;
+        c.raster_budget_ms = budget;
         c.size = {300, 80};
         c.log_renderer = false;
         c.fonts = typo::system::default_stack();
         return c;
     }
 
-    AppConfig   cfg = config();
+    AppConfig   cfg;
     tp          now{};
     OneDeep     window{std::move(*platform::Headless::open(mayag::detail::window_config(cfg)))};
     host_type   host{window, cfg};
@@ -112,7 +114,7 @@ struct Rig {
     kernel_type kernel{kernel_type::start(fwd, sim_clock{}, mayag::detail::kernel_options(cfg), [] {})};
     context     cx{*this};
 
-    Rig() {
+    explicit Rig(double budget = 0.0) : cfg(config(budget)) {
         window.sim_now = &now;
         host.set_clock(kernel.clock());
     }
@@ -239,6 +241,41 @@ void out_of_sight() {
     ok(r.window.presented.size() > then, "a new size is drawn out of sight too");
 }
 
+/// Glyphs never drawn before, more of them than a frame's budget: they come
+/// over several frames, all of them, and then it rests.
+void budget(double ms) {
+    std::printf("-- a raster budget of %g ms\n", ms);
+    words.clear();
+    Rig r{ms};
+    const auto settle = [&] {
+        for (int i = 0; i < 500; ++i) {
+            const auto hint = r.host.wait_hint();
+            if (!hint) return;
+            r.set(r.now + *hint);
+            if (r.kernel.step(r.fwd).model_changed || r.host.owes_frame()) r.host.present(r.kernel);
+        }
+    };
+    const auto draw = [&](float w) {
+        const auto drawn = r.window.presented.size();
+        r.window.push(ResizeEvent{{w, 90}, 1.0f, {}});
+        r.host.pump(r.cx);
+        if (r.kernel.step(r.fwd).model_changed || r.host.owes_frame()) r.host.present(r.kernel);
+        settle();
+        return r.window.presented.size() - drawn;
+    };
+    r.host.present(r.kernel);
+    settle();
+    const auto idle = draw(700);
+    words = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const auto frames = draw(710);
+    const auto left = r.cfg.fonts->deferred();
+    ok(ms > 0.0 ? left > 0 && frames >= idle + 20 : left == 0 && frames <= idle + 1, std::to_string(frames) + " frames for 26 new letters");
+    ok(!r.host.wait_hint() && !r.host.owes_frame(), "and then it rests");
+    (void)draw(720);
+    ok(r.cfg.fonts->deferred() == left, "with none of them missing");
+    words.clear();
+}
+
 }  // namespace
 
 int main() {
@@ -259,6 +296,12 @@ int main() {
     ok(all.disagree == 0, "agree: owes_frame() whenever frame_due() has come (" + std::to_string(all.disagree) + " not)");
     ok(all.spins == 0, "no spin: the loop never re-asks at once forever (" + std::to_string(all.spins) + " runs spun)");
     out_of_sight();
+    budget(0.0);
+    budget(1e-6);
+    // (what a phone asks for, on the displays phones have: a frame has time for more than its glyphs)
+    ok(raster_budget_for(5.0, 16'666'667ns) == 5.0, "5 ms of glyphs a frame at 60 Hz");
+    ok(raster_budget_for(5.0, 8'333'333ns) < 2.6 && raster_budget_for(5.0, 8'333'333ns) > 2.4, "...half of it at 120");
+    ok(raster_budget_for(0.0, 8'333'333ns) == 0.0, "...and no budget stays none");
     std::printf("%s\n", fails == 0 ? "PASS" : "FAILED");
     return fails == 0 ? 0 : 1;
 }

@@ -43,7 +43,7 @@ template <ControlContext C>
     const Color<Srgb> tone = r.tone.value_or(t.text_secondary);
     std::vector<Node> in;
     if (r.icon)
-        in.push_back((h(Node(icon(c, *r.icon, 20.0f, tone))) | center | size(40, 40) | shrink(0.0f) | radius(t.radius_small) | bg(tone.fade(0.14f))).build());
+        in.push_back((h(Node(icon(c, *r.icon, 20.0f, tone))) | center | size(40, 40) | shrink(0.0f) | radius(t.radius_small) | bg(mix(t.surface, tone, 0.15f))).build());
     std::vector<Node> lines;
     lines.push_back((text_owned(r.title) | type(Tier::body) | weight(FontWeight::medium) | fg(t.text_primary) | ellipsis | width(pct(100))).build());
     if (!r.subtitle.empty()) lines.push_back((text_owned(r.subtitle) | type(Tier::small) | fg(t.text_secondary) | ellipsis | width(pct(100))).build());
@@ -63,10 +63,10 @@ template <ControlContext C>
         if (i > 0) in.push_back((h(box() | width(line_from) | height(1), box() | grow() | height(1) | bg(t.border)) | width(pct(100))).build());
         in.push_back(std::move(rows[i]));
     }
-    Node card = (v(std::move(in)) | width(pct(100)) | surface_caps | with_look(sheet_of(t).card, t) | clip).build();
+    Node card = (v(std::move(in)) | pad(6.0f, 0.0f) | width(pct(100)) | surface_caps | with_look(sheet_of(t).card, t) | clip).build();
     if (caption.empty()) return card;
-    return (v(h(text_owned(std::move(caption)) | type(Tier::small) | weight(FontWeight::medium) | fg(t.text_secondary)) | pad(0.0f, touch::kEdge), std::move(card))
-            | gap(t.spaced(8)) | width(pct(100))).build();
+    return (v(text_owned(std::move(caption)) | type(Tier::body) | semibold | fg(t.text_primary) | wrap_text | width(pct(100)), std::move(card))
+            | gap(t.spaced(10)) | width(pct(100))).build();
 }
 
 /// A thing and what it holds: its name and how it is, then its cards. Closer to
@@ -79,10 +79,10 @@ template <ControlContext C>
     std::string said = name;
     head.push_back((text_owned(std::move(name)) | type(Tier::large) | semibold | fg(t.text_primary) | grow() | shrink() | ellipsis).build());
     head.push_back(std::move(state));
-    if (id.empty()) in.push_back((h(std::move(head)) | align(Align::center) | height(32) | pad(0.0f, 4.0f) | width(pct(100))).build());
+    if (id.empty()) in.push_back((h(std::move(head)) | align(Align::center) | height(32) | width(pct(100))).build());
     else {
         head.push_back((h(Node(icon(c, Icon::settings, 18.0f, t.text_secondary))) | center | size(32, 32) | shrink(0.0f)).build());
-        in.push_back((h(std::move(head)) | align(Align::center) | gap(t.spaced(8)) | height(touch::kTarget) | pad(0.0f, 4.0f) | width(pct(100)) | radius(t.radius_small)
+        in.push_back((h(std::move(head)) | align(Align::center) | gap(t.spaced(8)) | height(touch::kTarget) | width(pct(100)) | radius(t.radius_small)
                       | when(state::pressed, opacity(0.6f)) | transition() | role(a11y::Role::button) | label(said) | id_of(id)).build());
     }
     for (Node& n : cards) in.push_back(std::move(n));

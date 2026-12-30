@@ -280,9 +280,12 @@ struct ScrollState {
         // Clamping the offset is the one write to authoritative state, and it
         // is idempotent: it can only pull an out-of-range offset back into
         // range, which shrinking content must do or the view shows blank space.
+        // (one that may be pulled past its end is out of range by as much as
+        // that: step() is what brings it back)
+        const float give = overscroll ? overscroll_limit : 0.0f;
         auto& mutable_offset = const_cast<Vec2&>(offset);
-        mutable_offset.x = num::clamp(offset.x, 0.0f, max_offset.x);
-        mutable_offset.y = num::clamp(offset.y, 0.0f, max_offset.y);
+        mutable_offset.x = num::clamp(offset.x, -give, max_offset.x + give);
+        mutable_offset.y = num::clamp(offset.y, -give, max_offset.y + give);
     }
 
     // ── scrollbar geometry ──────────────────────────────────────────────

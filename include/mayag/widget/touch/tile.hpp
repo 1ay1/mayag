@@ -24,7 +24,7 @@ struct TouchTile {
     std::string title, detail;
     std::optional<Color<Srgb>> tone{};
     float stir = 0.0f;     ///< 0..1: something happened just now
-    bool  veiled = false;  ///< not to be had now: elsewhere, asleep, out of reach
+    bool  veiled = false;  ///< not to be had now: elsewhere, asleep, out of reach (its picture says so itself: TouchScreen::veil)
     bool  named = true;    ///< its name under it
     Vec2  size{160.0f, 148.0f};
 };
@@ -44,7 +44,7 @@ template <ControlContext C>
     // (a clip is square: what lies in the corners is rounded itself)
     const float r = std::max(t.radius_medium - 1.0f, 0.0f), foot_h = o.named ? kTileFoot : 0.0f, low = o.named ? 0.0f : r;
     look.style().corners = Corners{r, r, low, low};
-    return v(v(std::move(look)) | width(pct(100)) | height(std::max(o.size.y - foot_h, 0.0f)) | clip | opacity(o.veiled ? 0.45f : 1.0f),
+    return v(v(std::move(look)) | width(pct(100)) | height(std::max(o.size.y - foot_h, 0.0f)) | clip,
              h(std::move(foot)) | align(Align::center) | gap(t.spaced(8)) | height(foot_h) | clip | width(pct(100)) | pad(0.0f, 12.0f))
          | size(o.size.x, o.size.y) | shrink(0.0f) | radius(t.radius_medium) | bg(t.surface)
          | border(e.width + stir, mix(e.color, tone, stir))

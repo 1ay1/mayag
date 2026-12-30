@@ -13,6 +13,7 @@
 // part_done to close; its field is node_id(id).
 
 #include "controls.hpp"
+#include "notice.hpp"
 #include "studio.hpp"
 
 #include <string>
@@ -55,10 +56,10 @@ template <ControlContext C>
                 | when(state::pressed, bg(t.overlay)) | transition() | role(a11y::Role::button) | label(says) | id_of(id, part)).build();
     };
     std::string count = words.text.empty() ? "" : some ? std::to_string(o.at) + "/" + std::to_string(o.of) : "None";
-    return (h(v(touch_field(c, id, words, {.placeholder = o.placeholder, .active = true})) | width(0.0f) | grow(),
+    return touch_floating(c, (h(v(touch_field(c, id, words, {.placeholder = o.placeholder, .active = true})) | width(0.0f) | grow(),
               text_owned(std::move(count)) | type(Tier::small) | fg(some || words.text.empty() ? t.text_secondary : t.danger) | shrink(0.0f),
               press(part_dec, Icon::chevron_up, "The one before", some), press(part_inc, Icon::chevron_down, "The next", some), press(part_done, Icon::close, "Close", true))
-            | align(Align::center) | gap(t.spaced(4)) | pad(8.0f) | width(pct(100)) | radius(t.radius_large) | bg(t.surface) | border(touch::line_of(t).width, touch::line_of(t).color)).build();
+            | align(Align::center) | gap(t.spaced(4)) | pad(8.0f) | width(pct(100))).build()).build();
 }
 
 }  // namespace mayag::dsl

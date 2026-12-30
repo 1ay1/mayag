@@ -44,9 +44,8 @@ struct PadSteps { int x = 0, y = 0; friend constexpr bool operator==(const PadSt
 /// The arrow at `off` from the pad's middle; none: the middle itself.
 [[nodiscard]] constexpr PadSteps pad_side(Vec2 off) noexcept {
     const float x = off.x < 0.0f ? -off.x : off.x, y = off.y < 0.0f ? -off.y : off.y;
-    if (x <= 13.0f && y <= 9.0f) return {};
-    // (it is twice as wide as tall: so are its sides)
-    return x >= y * 1.8f ? PadSteps{off.x > 0.0f ? 1 : -1, 0} : PadSteps{0, off.y > 0.0f ? 1 : -1};
+    if (x <= 9.0f && y <= 8.0f) return {};
+    return x >= y * 1.2f ? PadSteps{off.x > 0.0f ? 1 : -1, 0} : PadSteps{0, off.y > 0.0f ? 1 : -1};
 }
 
 /// A finger on the pad, as whole steps: near where it came down each `step` px
@@ -143,7 +142,7 @@ struct KeyPad {
 
 struct TouchKeys {
     enum class Pad : std::uint8_t { middle, right, left, none };
-    static constexpr float kPad = 104.0f;   ///< the pad's width
+    static constexpr float kPad = 60.0f;   ///< the pad's width: a key's and a half. What it does it does by sliding, so it needs no more
     int   rows = 1;
     float cap = 40.0f;      ///< a cap's height; alone in its row, its target is kTarget at the least
     Pad   pad = Pad::middle;
@@ -175,15 +174,16 @@ template <ControlContext C>
                           | center | shrink(0.0f) | height(target) | pad(0.0f, 2.0f) | group()
                           | role(a11y::Role::button) | checked(k.held) | label(k.says.empty() ? k.cap : k.says) | id_of(id, i)).build());
     }
-    const auto arrow = [&](Icon i, float on) { return Node(icon(c, i, 14.0f, on > 0.35f ? t.accent : t.text_primary)); };
+    const auto arrow = [&](Icon i, float on) { return Node(icon(c, i, 12.0f, on > 0.35f ? t.accent : t.text_secondary)); };
     const auto the_pad = [&] {
         // its knob leans the way it is pushed, and grows while it goes by itself
-        const float tall = std::max(whole - 10.0f, 46.0f), dot = o.running ? 16.0f : o.lean.length() > 0.0f ? 13.0f : 9.0f;
-        const auto knob = h(box() | size(dot, dot) | radius(dot * 0.5f) | bg(t.accent)) | center | size(9, 9) | translate(o.lean.x * 11.0f, o.lean.y * 7.0f);
-        return (h(arrow(Icon::chevron_left, -o.lean.x), spacer(),
+        const float tall = rows > 1 ? whole - 14.0f : std::max(o.cap, 40.0f), dot = o.running ? 14.0f : o.lean.length() > 0.0f ? 12.0f : 8.0f;
+        const auto knob = h(box() | size(dot, dot) | radius(dot * 0.5f) | bg(t.accent) | transition()) | center | size(8, 8) | translate(o.lean.x * 9.0f, o.lean.y * 7.0f);
+        // (a key among keys: their corners, their edge, their height)
+        return (h(arrow(Icon::chevron_left, -o.lean.x),
                   v(arrow(Icon::chevron_up, -o.lean.y), knob, arrow(Icon::chevron_down, o.lean.y)) | align(Align::center) | justify(Justify::center) | gap(2.0f),
-                  spacer(), arrow(Icon::chevron_right, o.lean.x))
-                | align(Align::center) | pad(0.0f, 10.0f) | size(TouchKeys::kPad, tall) | shrink(0.0f) | radius(tall * 0.5f)
+                  arrow(Icon::chevron_right, o.lean.x))
+                | center | gap(1.0f) | size(TouchKeys::kPad, tall) | shrink(0.0f) | radius(t.radius_small)
                 | bg(o.lean.length() > 0.0f ? t.overlay : t.surface_raised) | border(o.running ? 2.0f : line.width, o.running ? t.accent : line.color)
                 | when(state::pressed, bg(t.overlay)) | transition()
                 | role(a11y::Role::button) | label("Arrows: tap or hold a side, or slide and stay") | id_of(id, part_pad)).build();
@@ -197,8 +197,15 @@ template <ControlContext C>
             for (std::size_t k = i; k < std::min(i + each, to); ++k) line_.push_back(std::move(caps[k]));
             lines.push_back((h(std::move(line_)) | align(Align::center) | shrink(0.0f)).build());
         }
-        auto half_ = h(v(std::move(lines)) | shrink(0.0f)) | align(Align::center) | width(0.0f) | grow() | min_size(0, 0) | height(target * static_cast<float>(rows)) | id_of_raw(as);
-        return s != nullptr ? (std::move(half_) | scroll(*s, ScrollAxis::horizontal)).build() : (std::move(half_) | clip).build();
+        auto half_ = h(v(std::move(lines)) | shrink(0.0f)) | align(Align::center) | (s == nullptr ? width(0.0f) : width(pct(100))) | grow() | min_size(0, 0) | height(target * static_cast<float>(rows)) | id_of_raw(as);
+        if (s == nullptr) return (std::move(half_) | clip).build();
+        // where there are more of them they go off softly, and are not cut
+        const auto soft = [&](bool right, float how) {
+            const auto a = t.surface.fade(right ? 0.0f : how), b = t.surface.fade(right ? how : 0.0f);
+            return (h(box() | width(18.0f) | height(pct(100)) | linear_gradient(a, b, {0.0f, 0.0f}, {1.0f, 0.0f}) | srgb_interpolation) | justify(right ? Justify::end : Justify::start) | width(pct(100)) | height(pct(100))).build();
+        };
+        return (z((std::move(half_) | scroll(*s, ScrollAxis::horizontal)).build(), soft(false, num::saturate(s->offset.x / 18.0f)), soft(true, num::saturate((s->max_offset.x - s->offset.x) / 18.0f)))
+                | width(0.0f) | grow() | min_size(0, 0) | height(target * static_cast<float>(rows))).build();
     };
     std::vector<Node> bar;
     if (o.pad == TouchKeys::Pad::middle) {

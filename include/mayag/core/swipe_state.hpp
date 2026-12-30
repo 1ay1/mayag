@@ -60,4 +60,34 @@ struct SwipeState {
     }
 };
 
+/// A thing that is there or not, and how far on its way: 0 away, 1 there.
+///
+/// Critically damped: it starts as softly as it ends. Turned around on its way
+/// it keeps its speed, and a finger may take it over at any moment (hold), as
+/// the system's back gesture does.
+struct Presence {
+    float at = 0.0f, target = 0.0f, velocity = 0.0f;
+    bool  held = false;
+
+    friend constexpr bool operator==(const Presence&, const Presence&) = default;
+
+    [[nodiscard]] constexpr bool moving() const noexcept { return !held && at != target; }
+    [[nodiscard]] constexpr bool gone() const noexcept { return !held && at == 0.0f && target == 0.0f; }
+    /// At rest where it is seen whole.
+    [[nodiscard]] constexpr bool settled() const noexcept { return !held && at == 1.0f && target == 1.0f; }
+    constexpr void put(bool there) noexcept { *this = Presence{}; at = target = there ? 1.0f : 0.0f; }
+    constexpr void go(bool there) noexcept { held = false; target = there ? 1.0f : 0.0f; }
+    constexpr void hold(float where) noexcept { held = true; at = where; velocity = 0.0f; }
+    /// `pace`: 1 is a third of a second or so.
+    bool step(float dt, float pace = 1.0f) noexcept {
+        if (!moving() || dt <= 0.0f) return false;
+        const float w = 19.0f * pace, x = at - target, k = velocity + w * x, e = std::exp(-w * dt);
+        at = target + (x + k * dt) * e;
+        velocity = (velocity - w * k * dt) * e;
+        // (it may stand for a whole screen's way: what is left has to be less than a pixel of that)
+        if (std::abs(at - target) < 0.0003f && std::abs(velocity) < 0.05f) { at = target; velocity = 0.0f; }
+        return moving();
+    }
+};
+
 }  // namespace mayag
