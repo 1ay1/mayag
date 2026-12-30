@@ -5,6 +5,7 @@
 // the native one and states what it offers.
 
 #include "../backend/software.hpp"
+#include "../core/a11y_types.hpp"
 #include "../core/event.hpp"
 #include "../core/geometry.hpp"
 #include "types.hpp"
@@ -105,6 +106,11 @@ template <class W> concept OwesRedraw = requires(const W& w) { { w.redraw_pendin
 template <class W> concept TimesRedraw = requires(const W& w) { { w.redraw_poll() } -> std::convertible_to<std::chrono::nanoseconds>; };
 /// Knows when nobody can see it: the host then draws nothing.
 template <class W> concept KnowsSight = requires(const W& w) { { w.out_of_sight() } -> std::convertible_to<bool>; };
+/// Tells a screen reader what is on the screen, while one listens.
+template <class W> concept SpeaksOfIt = requires(W& w, std::vector<a11y::Spoken> all) {
+    { w.listened_to() } -> std::convertible_to<bool>;
+    w.speak(std::move(all));
+};
 /// Window management from the app's own chrome (a frameless window).
 template <class W> concept Fullscreens = requires(W& w, bool on) { w.set_fullscreen(on); };
 template <class W> concept ManagesItself = requires(W& w) { w.begin_move(); w.minimize(); w.toggle_maximize(); };
@@ -210,6 +216,7 @@ MAYAG_CAPABILITY(asks_for_redraw, AsksForRedraw);
 MAYAG_CAPABILITY(owes_redraw, OwesRedraw);
 MAYAG_CAPABILITY(times_redraw, TimesRedraw);
 MAYAG_CAPABILITY(knows_sight, KnowsSight);
+MAYAG_CAPABILITY(speaks, SpeaksOfIt);
 MAYAG_CAPABILITY(fullscreens, Fullscreens);
 MAYAG_CAPABILITY(manages_itself, ManagesItself);
 MAYAG_CAPABILITY(shapes_backdrop, ShapesBackdrop);
@@ -228,7 +235,7 @@ MAYAG_CAPABILITY(scripted, Scripted);
 /// Every capability there is: the universe capabilities_of filters.
 using all = caps<event_fd, draws_live, replaces_queued_frames, counts_skipped_frames, reports_queue_full, latches_late,
                  counts_latch_misses, reports_display_timing, repeats_keys, asks_for_redraw, owes_redraw, times_redraw,
-                 knows_sight, fullscreens, manages_itself, shapes_backdrop, uploads_images, patches_images, moves_image_rows,
+                 knows_sight, speaks, fullscreens, manages_itself, shapes_backdrop, uploads_images, patches_images, moves_image_rows,
                  shares_event_queue, takes_text_input, measures_photons, prestarts_gpu,
                  reads_clipboard_anywhere, pipes_clipboard, scripted>;
 }  // namespace cap

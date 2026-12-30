@@ -55,6 +55,11 @@ struct Gesture {
     Mods          mods{};
     /// Drag: from the press to here (window px).
     Vec2          total{};
+    /// Scroll: the finger that dragged lifted, at `velocity` px/s.
+    bool          ended = false;
+    Vec2          velocity{};
+    bool          momentum = false;
+    Vec2          at{};              ///< scroll: the finger, now (window px)
 
     friend bool operator==(const Gesture&, const Gesture&) = default;
 };
@@ -288,6 +293,21 @@ class Interaction {
                 std::uint64_t target = 0;
                 Vec2 local{};
                 scroll_target(root, e.position, target, local);
+                // A finger going across a list that only goes up and down is not
+                // the list's: it is of the row under it (a swipe).
+                if (e.touch && target != 0 && num::abs(e.delta.x) > num::abs(e.delta.y))
+                    if (const Node* n = root.find(target); n != nullptr && n->style().layout.scroll != nullptr &&
+                                                           n->style().layout.scroll->axis == ScrollAxis::vertical) target = 0;
+                if (e.touch) {
+                    if (touching_ || e.momentum) target = touch_target_ != 0 ? touch_target_ : target;
+                    else touch_target_ = target != 0 ? target : identify(root, e.position);
+                    touching_ = !e.ended && !e.momentum;
+                    if (touch_target_ != 0) {
+                        target = touch_target_;
+                        if (const Node* n = root.find(target); n != nullptr) local = e.position - n->frame().origin;
+                    }
+                    if (e.momentum) glide_spent_ = spent(root, target, e.delta);
+                }
                 if (target == 0) {
                     // Nothing here scrolls: the innermost named node hears the
                     // wheel, so a list that moves a selection (a palette, a
@@ -297,8 +317,8 @@ class Interaction {
                 }
 
                 if (target != 0) {
-                    out.push_back(Gesture{Gesture::Kind::scroll, target, e.position, local,
-                                          e.delta});
+                    out.push_back(Gesture{.kind = Gesture::Kind::scroll, .node_id = target, .position = e.position, .local = local,
+                                          .delta = e.delta, .ended = e.ended, .velocity = e.velocity, .momentum = e.momentum, .at = e.at});
                 }
             }
 
@@ -389,7 +409,24 @@ class Interaction {
         return synthesise_count(identify_control(root, e.position), e.position, e.time >= 0.0 ? e.time : now_seconds, e.button);
     }
 
+    /// The last glide step moved nothing (once): the platform ends the glide, so
+    /// that the next touch is a tap and does not "catch" what stands still.
+    [[nodiscard]] bool take_glide_spent() noexcept { return std::exchange(glide_spent_, false); }
+
   private:
+    /// Whether a glide by `d` moves nothing any more: its viewport is at that
+    /// end; or it goes across something that is no viewport -- a row, a slider,
+    /// a tab, which went where it goes when the finger lifted (SwipeState).
+    [[nodiscard]] static bool spent(const Node& root, std::uint64_t target, Vec2 d) noexcept {
+        const Node* n = target != 0 ? root.find(target) : nullptr;
+        if (n == nullptr) return true;
+        const ScrollState* s = n->style().layout.scroll;
+        if (s == nullptr) return d.y == 0.0f;
+        const auto stuck = [](float by, float at, float most) { return by == 0.0f || (by > 0.0f ? at <= 0.5f : at >= most - 0.5f); };
+        return stuck(s->axis == ScrollAxis::vertical ? 0.0f : d.x, s->offset.x, s->max_offset.x) &&
+               stuck(s->axis == ScrollAxis::horizontal ? 0.0f : d.y, s->offset.y, s->max_offset.y);
+    }
+
     /// Innermost node under `p` that is BOTH named and a scroll viewport.
     ///
     /// Falls back to the innermost named node when nothing scrolls, so a
@@ -481,6 +518,9 @@ class Interaction {
     std::uint64_t hovered_ = 0;
     std::vector<std::uint64_t> hover_chain_;   ///< hovered_ and every named node around it
     std::uint64_t pressed_ = 0;
+    std::uint64_t touch_target_ = 0;     // what the finger that scrolls began on
+    bool          touching_ = false;
+    bool          glide_spent_ = false;
     std::uint64_t focused_ = 0;
     bool          focus_by_key_ = false;
     bool          press_inside_ = true;

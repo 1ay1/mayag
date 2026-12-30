@@ -31,3 +31,6 @@ platform/win32_window.hpp: static Win32BringUp p;
 # The GPU begun before any window (gpu_prestart): main thread only, moved into
 # the first window that opens.
 platform/wayland.hpp: static VulkanBringUp p;
+# Not built on Linux. The process has one Activity, and Java calls in with no
+# window to name: the port between the two threads, behind its own lock.
+platform/android_window.hpp: static Port p;

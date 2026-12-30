@@ -54,6 +54,8 @@
     #include "../platform/wayland.hpp"
 #elif MAYAG_WINDOW_WIN32
     #include "../platform/win32_window.hpp"
+#elif MAYAG_WINDOW_ANDROID
+    #include "../platform/android_window.hpp"
 #endif
 
 namespace mayag::platform {
@@ -64,6 +66,8 @@ namespace mayag::platform {
     using Native = WaylandWindow;
 #elif MAYAG_WINDOW_WIN32
     using Native = Win32Window;
+#elif MAYAG_WINDOW_ANDROID
+    using Native = AndroidWindow;
 #else
     using Native = Headless;
 #endif
@@ -80,6 +84,7 @@ static_assert(Window<Native>,
         case target::window_kind::cocoa: return "cocoa";
         case target::window_kind::wayland: return "wayland";
         case target::window_kind::win32: return "win32";
+        case target::window_kind::android: return "android";
         case target::window_kind::headless: break;
     }
     return "headless";

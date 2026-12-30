@@ -15,7 +15,7 @@
 //                MAYAG_PLATFORM_HEADLESS override. Normalised here to
 //                MAYAG_GPU_* and MAYAG_WINDOW_*, always defined 0/1, and
 //                MAYAG_WINDOW_* is THE window-system decision: exactly one of
-//                COCOA / WAYLAND / WIN32 / HEADLESS is 1. platform.hpp,
+//                COCOA / WAYLAND / WIN32 / ANDROID / HEADLESS is 1. platform.hpp,
 //                app.hpp and the examples read that answer; none of them
 //                re-derives it from "Apple and Cocoa and not headless".
 //
@@ -108,7 +108,13 @@
 // An explicit MAYAG_PLATFORM_HEADLESS wins; then the native system this OS
 // has, if the build carries it; else headless, which every build has (so a
 // program builds and runs on a server with no display).
-#if defined(MAYAG_PLATFORM_HEADLESS)
+// (Android is asked before the free desktops: it is a Linux too.)
+#if !defined(MAYAG_PLATFORM_HEADLESS) && MAYAG_OS_ANDROID && defined(MAYAG_WITH_ANDROID)
+#  define MAYAG_WINDOW_ANDROID 1
+#else
+#  define MAYAG_WINDOW_ANDROID 0
+#endif
+#if defined(MAYAG_PLATFORM_HEADLESS) || MAYAG_OS_ANDROID
 #  define MAYAG_WINDOW_COCOA   0
 #  define MAYAG_WINDOW_WAYLAND 0
 #  define MAYAG_WINDOW_WIN32   0
@@ -129,18 +135,21 @@
 #  define MAYAG_WINDOW_WAYLAND 0
 #  define MAYAG_WINDOW_WIN32   0
 #endif
-#define MAYAG_WINDOW_HEADLESS (!MAYAG_WINDOW_COCOA && !MAYAG_WINDOW_WAYLAND && !MAYAG_WINDOW_WIN32)
+#define MAYAG_WINDOW_HEADLESS (!MAYAG_WINDOW_COCOA && !MAYAG_WINDOW_WAYLAND && !MAYAG_WINDOW_WIN32 && !MAYAG_WINDOW_ANDROID)
 
-static_assert(MAYAG_WINDOW_COCOA + MAYAG_WINDOW_WAYLAND + MAYAG_WINDOW_WIN32 + MAYAG_WINDOW_HEADLESS == 1,
+static_assert(MAYAG_WINDOW_COCOA + MAYAG_WINDOW_WAYLAND + MAYAG_WINDOW_WIN32 + MAYAG_WINDOW_ANDROID + MAYAG_WINDOW_HEADLESS == 1,
               "mayag: exactly one window system");
 
 namespace mayag::target {
 using os_kind = jaal::platform::os_kind;
 inline constexpr os_kind os = jaal::platform::os;
+/// Vulkan draws on an ANativeWindow here (backend/vulkan_device.hpp).
+inline constexpr bool android_wsi = os == os_kind::android;
 
-enum class window_kind : unsigned char { headless, cocoa, wayland, win32 };
+enum class window_kind : unsigned char { headless, cocoa, wayland, win32, android };
 /// The window system as a value, for `if constexpr` and names.
 inline constexpr window_kind window = MAYAG_WINDOW_COCOA ? window_kind::cocoa
                                     : MAYAG_WINDOW_WAYLAND ? window_kind::wayland
-                                    : MAYAG_WINDOW_WIN32 ? window_kind::win32 : window_kind::headless;
+                                    : MAYAG_WINDOW_WIN32 ? window_kind::win32
+                                    : MAYAG_WINDOW_ANDROID ? window_kind::android : window_kind::headless;
 }  // namespace mayag::target

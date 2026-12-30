@@ -1920,6 +1920,13 @@ struct FocusScopeMod {
 };
 inline constexpr FocusScopeMod focus_scope{};
 
+/// What a transition carries (Style::moves).
+struct MovesMod {
+    MAYAG_MODIFIER(MovesMod, caps::none, caps::none, caps::none, "moves");
+    constexpr void apply(Style& s) const { s.moves = true; }
+};
+inline constexpr MovesMod moves{};
+
 /// Semantic state, announced alongside the role, and matched by the cascade
 /// (`state::selected`, `state::checked`, ...).
 ///

@@ -32,6 +32,7 @@
 #include "../layout/flex.hpp"
 #include "../render/draw_list.hpp"
 #include "../render/painter.hpp"
+#include "../scene/a11y.hpp"
 #include "../scene/memo.hpp"
 #include "../scene/node.hpp"
 #include "../scene/overlay.hpp"
@@ -227,6 +228,13 @@ struct AppConfig {
     /// dropped and the app carries on with the model as update left it.
     bool rollback_on_fault = true;
 
+    /// At most this many ms of rasterising glyphs never drawn before in one
+    /// frame, after the first; the rest come in the frames after (0: all at
+    /// once). A screen of CJK or emoji takes several frames' time on a phone,
+    /// and what moves stands still for it (FontStack::set_raster_budget). A
+    /// fast display's frames get less of it (raster_budget_for).
+    double raster_budget_ms = 0.0;
+
     /// Told about every fault (where, what). Empty: one line to stderr.
     std::function<void(std::string_view where, std::string_view what)> on_error = {};
 
@@ -253,6 +261,13 @@ struct AppConfig {
 /// One display refresh. The host paces frames itself when nothing better is
 /// available (headless, or a compositor that doesn't send frame callbacks).
 inline constexpr std::chrono::nanoseconds kFramePeriod{16'666'667};
+
+/// AppConfig::raster_budget_ms on a display with this refresh: never more than
+/// three tenths of one, the rest being for what else the frame does (5 ms is
+/// a third of a frame at 60 Hz, and most of one at 120).
+[[nodiscard]] constexpr double raster_budget_for(double budget_ms, std::chrono::nanoseconds period) noexcept {
+    return std::min(budget_ms, 0.3 * std::chrono::duration<double, std::milli>(period).count());
+}
 
 /// How long before a vblank the late-latch draw starts. Covers view, layout,
 /// paint and the GPU submit (~0.5 ms measured) with room to spare.
@@ -1783,6 +1798,7 @@ class window_host {
         if (const auto* r = std::get_if<ResizeEvent>(&ev)) {
             size_ = r->size;
             dpi_  = r->dpi_scale;
+            safe_ = r->safe;
             dirty_ = resized_ = true;
         }
         if (std::holds_alternative<FrameEvent>(ev)) return;   // the host owns the clock now
@@ -1929,6 +1945,7 @@ class window_host {
         const bool before_vis     = input_.focus_visible();
         const bool before_inside  = input_.press_inside();
         const auto gestures = input_.handle(ev, tree_, window_.now());
+        if constexpr (requires { window_.end_glide(); }) if (input_.take_glide_spent()) window_.end_glide();
         if (input_.hovered() != before_hover || input_.pressed() != before_pressed ||
             input_.focused() != before_focus || input_.focus_visible() != before_vis ||
             input_.press_inside() != before_inside) {
@@ -1973,7 +1990,7 @@ class window_host {
                 case K::enter:    (void)emit(cx, Entered{g.node_id}); break;
                 case K::leave:    (void)emit(cx, Left{g.node_id}); break;
                 case K::drag:     (void)emit(cx, Dragged{g.node_id, g.local, DragTravel{g.total}}); break;
-                case K::scroll:   (void)emit(cx, Scrolled{g.node_id, g.local, g.delta}); break;
+                case K::scroll:   (void)emit(cx, Scrolled{g.node_id, g.local, g.delta, g.ended, g.velocity, g.momentum, g.at}); break;
             }
         }
     }
@@ -1982,8 +1999,9 @@ class window_host {
 
     /// Where Tab moves: the topmost overlay that takes input, else a subtree
     /// that claims it (`focus_scope`), else the whole tree.
-    [[nodiscard]] const Node& focus_scope() const {
-        if (!cfg_.keyboard_navigation) return tree_;
+    [[nodiscard]] const Node& focus_scope() const { return cfg_.keyboard_navigation ? front() : tree_; }
+    /// ...what is in front, whoever asks: a screen reader reads that and nothing behind it.
+    [[nodiscard]] const Node& front() const {
         const Overlay* top = nullptr;
         for (const auto& o : overlays_.items())
             if (!o.passthrough && o.dismiss != Dismiss::never && (top == nullptr || o.layer >= top->layer)) top = &o;
@@ -2137,7 +2155,7 @@ class window_host {
                 case K::enter:    run(Entered{g.node_id}); break;
                 case K::leave:    run(Left{g.node_id}); break;
                 case K::drag:     run(Dragged{g.node_id, local, DragTravel{g.total}}); break;
-                case K::scroll:   run(Scrolled{g.node_id, local, g.delta}); break;
+                case K::scroll:   run(Scrolled{g.node_id, local, g.delta, g.ended, g.velocity, g.momentum, g.at}); break;
             }
             break;
         }
@@ -2462,7 +2480,7 @@ class window_host {
         if (frame_counter_ == 0) startup::mark("first draw begins");
         // A flood (SetBacklog): rasterise at most a few ms of new glyphs a
         // frame; the rest come in the frames after (FontStack::set_raster_budget).
-        cfg_.fonts->set_raster_budget(backlog_ && now_() < backlog_until_ ? kFloodRasterMs : 0.0);
+        cfg_.fonts->set_raster_budget(backlog_ && now_() < backlog_until_ ? kFloodRasterMs : frame_counter_ == 0 ? 0.0 : raster_budget_for(cfg_.raster_budget_ms, period_));
         const std::uint64_t deferred0 = cfg_.fonts->deferred();
         cfg_.fonts->begin_frame(frame_counter_++);
         FrameTiming frame{};
@@ -2492,6 +2510,7 @@ class window_host {
 
         Ctx ctx{size_, dpi_, time_, theme_, &latency_, {}, &bindings_->measurer,
                 &tracked_, &overlays_, &input_};
+        ctx.safe = safe_;
         if constexpr (platform::has<W, platform::cap::measures_photons>) ctx.photon = window_.photon_stats();
         // Pull last frame's memo() subtrees out of the tree view() replaces.
         memos_.begin_frame(frame_counter_);
@@ -2620,6 +2639,8 @@ class window_host {
                 paint_cache_.set_verify(verify_paint_);
                 po.cache = &paint_cache_;
             }
+            if constexpr (platform::has<W, platform::cap::speaks>)
+                if (window_.listened_to()) window_.speak(a11y::spoken(front(), tree_.frame()));
             render::paint(tree_, draws_, po);
             // The atlas had to move glyphs mid-paint (it overflowed): uvs
             // recorded before the move are stale. Paint again, without the
@@ -2782,6 +2803,7 @@ class window_host {
 
     Vec2                size_{};
     float               dpi_ = 1.0f;
+    SafeArea safe_{};
     double              time_ = 0.0;
     // The cascade's frame state: transitions in flight, the time they owe,
     // and which nodes existed last frame (for `starting(...)`).

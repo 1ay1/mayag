@@ -722,6 +722,44 @@ void test_accessibility() {
         for (const auto& c : save->children)
             if (c.label == save->label) ++save_text_children;
     check(save_text_children == 0, "a control does not repeat its own label as a child");
+
+    // what a reader is told: what is seen, and what a press on its middle would press
+    {
+        const auto key = [](std::string says, std::uint64_t id) {
+            return (box() | size(40, 40) | shrink(0.0f) | role(a11y::Role::button) | label(std::move(says)) | id_of_raw(id)).build();
+        };
+        ScrollState at{};
+        const auto told = [&](float covers) {
+            std::vector<Node> keys;
+            for (int i = 0; i < 5; ++i) keys.push_back(key("key " + std::to_string(i), 100 + static_cast<std::uint64_t>(i)));
+            std::vector<Node> row;
+            row.push_back((h(std::move(keys)) | size(100, 40) | shrink(0.0f) | scroll(at, ScrollAxis::horizontal) | id_of_raw(50)).build());
+            row.push_back(key("arrows", 60));
+            std::vector<Node> all;
+            all.push_back((h(std::move(row)) | size(200, 40)).build());
+            all.push_back((v(text_owned("")) | size(200, 20) | id_of_raw(80)).build());
+            if (covers > 0.0f) all.push_back((box() | size(covers, 200) | role(a11y::Role::button) | label("over it") | id_of_raw(70)).build());
+            Node page = (z(std::move(all)) | size(200, 200)).build();
+            layout::layout_tree(page, {200, 200}, layout::default_measurer());
+            return a11y::spoken(page, page.frame());
+        };
+        const auto named = [](const std::vector<a11y::Spoken>& v, std::string_view s) { const auto i = std::ranges::find(v, s, &a11y::Spoken::label); return i == v.end() ? nullptr : &*i; };
+        const auto strip = [](const std::vector<a11y::Spoken>& v) { const auto i = std::ranges::find(v, std::uint64_t{50}, &a11y::Spoken::id); return i == v.end() ? a11y::Scrolls{} : i->scrolls; };
+        auto now = told(0.0f);
+        check(std::ranges::none_of(now, [](const auto& x) { return x.role == a11y::Role::text && x.label.empty(); }), "a text with nothing in it is not told");
+        const auto* half = named(now, "key 2");
+        check(half != nullptr && half->bounds.right() <= 100.5f && half->bounds.size.x < 25.0f, "a key half out of its strip is as wide as what is seen of it");
+        check(named(now, "key 3") == nullptr && named(now, "arrows") != nullptr, "a key scrolled out of its strip is not told: a press on it would be the one's beside the strip");
+        check(strip(now) == a11y::Scrolls{.across = true, .back = false, .on = true}, "the strip says there is more to the right");
+        at.offset.x = at.max_offset.x;
+        now = told(0.0f);
+        check(named(now, "key 4") != nullptr && named(now, "key 0") == nullptr && strip(now) == a11y::Scrolls{.across = true, .back = true, .on = false}, "...and at its end, to the left");
+        now = told(200.0f);
+        check(named(now, "over it") != nullptr && named(now, "key 4") == nullptr && named(now, "arrows") == nullptr, "what lies under another is not told: that one would be pressed");
+        now = told(122.0f);   // (the arrows are at 100 to 140)
+        const auto* part = named(now, "arrows");
+        check(part != nullptr && part->bounds.left() >= 119.5f && part->bounds.size.x < 21.0f, "one whose middle is covered is told as the half that is free");
+    }
 }
 
 /// One bad message or frame must not end the session (fault_policy::skip).

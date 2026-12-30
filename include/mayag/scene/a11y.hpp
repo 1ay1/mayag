@@ -4,6 +4,8 @@
 #include "../core/a11y_types.hpp"
 #include "node.hpp"
 
+#include <algorithm>
+#include <array>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -17,6 +19,8 @@ struct Element {
     std::string   description;  ///< optional longer text
     State         state;
     Rect          bounds;
+    Rect          seen;         ///< what of `bounds` no clip around it cuts off
+    Scrolls       scrolls{};
     std::uint64_t id = 0;
 
     std::vector<Element> children;
@@ -144,11 +148,19 @@ inline void gather_text(const Node& n, std::string& out) {
     for (const auto& c : n.children()) gather_text(c, out);
 }
 
-inline Element build(const Node& n, std::uint64_t focused) {
+inline Element build(const Node& n, std::uint64_t focused, Rect clip) {
     Element e;
     e.role   = infer_role(n);
     e.id     = n.style().id;
     e.bounds = n.frame();
+    e.seen   = e.bounds.intersect(clip);
+    const ScrollState* s = n.style().layout.scroll;
+    if (s != nullptr) {
+        const auto some = [&](float at, float most) { e.scrolls.back |= at > 0.5f; e.scrolls.on |= at < most - 0.5f; };
+        e.scrolls.across = s->axis == ScrollAxis::horizontal;
+        if (e.scrolls.across) some(s->offset.x, s->max_offset.x); else some(s->offset.y, s->max_offset.y);
+    }
+    if (s != nullptr || n.style().clip) clip = e.seen;
 
     // A GROUP is a container; its meaning comes from its children, so it
     // does not gather their text into a label of its own. Doing so makes a
@@ -168,7 +180,7 @@ inline Element build(const Node& n, std::uint64_t focused) {
     e.state.focused = (n.style().id != 0 && n.style().id == focused);
 
     for (const auto& c : n.children()) {
-        Element child = build(c, focused);
+        Element child = build(c, focused, clip);
 
         // Drop a child that only restates this element's own label: a
         // screen reader saying "button Save, text Save" is noise.
@@ -191,14 +203,68 @@ inline Element build(const Node& n, std::uint64_t focused) {
     return e;
 }
 
+/// What a press at `p` goes to (as Interaction::identify_control finds it):
+/// no node, the node `id` or one in it, or another.
+enum class Lands : std::uint8_t { nowhere, there, elsewhere };
+[[nodiscard]] inline Lands lands(const Node& n, Vec2 p, std::uint64_t id) {
+    if (!n.frame().contains(p)) return Lands::nowhere;
+    for (auto it = n.children().rbegin(); it != n.children().rend(); ++it)
+        if (const Lands l = lands(*it, p, id); l != Lands::nowhere) return n.style().id == id ? Lands::there : l;
+    if (n.style().id == 0 || n.style().hit_only) return Lands::nowhere;
+    return n.style().id == id ? Lands::there : Lands::elsewhere;
+}
+
 }  // namespace detail
 
 /// Build the semantic tree for a laid-out node tree.
 [[nodiscard]] inline Tree snapshot(const Node& root, std::uint64_t focused = 0) {
     Tree t;
-    t.root = detail::build(root, focused);
+    constexpr float kAll = 1e6f;
+    t.root = detail::build(root, focused, Rect{-kAll, -kAll, 2.0f * kAll, 2.0f * kAll});
     if (t.root.role == Role::none) t.root.role = Role::group;
     return t;
+}
+
+/// What `root` shows in a window, as a list, with a number for each that stays:
+/// its node's own, or what it is and where among its parent's.
+///
+/// Only what is there for the eye: a reader presses the middle of a thing, so
+/// one that is scrolled away, or lies under another, would press that one.
+[[nodiscard]] inline std::vector<Spoken> spoken(const Node& root, Rect window) {
+    const Tree t = snapshot(root);
+    std::vector<Spoken> out;
+    const auto walk = [&](const auto& self, const Element& e, int parent, std::uint64_t under) -> void {
+        std::uint64_t nth = 0;
+        for (const Element& c : e.children) {
+            const std::uint64_t id = c.id != 0 ? c.id : (under ^ (static_cast<std::uint64_t>(c.role) + 1) * 0x9E3779B97F4A7C15ull) * 0x100000001B3ull + ++nth;
+            const int at = static_cast<int>(out.size());
+            Rect seen = c.seen.intersect(window);
+            if (seen.empty() && (c.is_interactive() || c.children.empty())) continue;
+            if (c.label.empty() && !c.is_interactive() && c.children.empty()) continue;   // (it has nothing to say)
+            if (c.is_interactive() && c.id != 0) {
+                const Vec2 o = seen.origin, all = seen.size, half = all * 0.5f;
+                // (a half that is free is where to press it)
+                const std::array tries{seen, Rect{o, {all.x, half.y}}, Rect{{o.x, o.y + half.y}, {all.x, half.y}}, Rect{o, {half.x, all.y}}, Rect{{o.x + half.x, o.y}, {half.x, all.y}}};
+                const auto free = std::ranges::find_if(tries, [&](const Rect& r) { return detail::lands(root, r.center(), c.id) != detail::Lands::elsewhere; });
+                if (free == tries.end()) continue;
+                seen = *free;
+            }
+            out.push_back({id, parent, c.role, c.state, seen, c.label, c.description, c.scrolls});
+            if (!c.is_interactive()) { self(self, c, at, id); continue; }
+            // one thing to press is one thing to hear: what else it says comes after its name
+            std::string rest;
+            const auto gather = [&](const auto& more, const Element& in) -> void {
+                for (const Element& k : in.children) {
+                    if (k.role == Role::text && !k.label.empty() && !c.label.contains(k.label)) rest += (rest.empty() ? "" : ", ") + k.label;
+                    if (k.role != Role::text_field) more(more, k);
+                }
+            };
+            gather(gather, c);
+            if (out.back().description.empty()) out.back().description = std::move(rest);
+        }
+    };
+    walk(walk, t.root, -1, 0xCBF29CE484222325ull);
+    return out;
 }
 
 }  // namespace mayag::a11y

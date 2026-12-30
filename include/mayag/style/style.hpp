@@ -508,6 +508,10 @@ struct Style {
     /// While this subtree is shown, Tab moves inside it and not out of it: a
     /// drawer or a panel that has the keyboard, the way an overlay has.
     bool          focus_scope = false;
+    /// Its transform changes from frame to frame: it is painted as it is, and
+    /// what was painted is moved and scaled. Its glyphs are those it has at
+    /// rest, not new ones for every size on the way.
+    bool          moves = false;
     /// Eight app-defined states, matched by `st::flag<N>`.
     std::uint8_t  flags = 0;
     Transition    transition{};

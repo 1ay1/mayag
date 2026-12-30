@@ -145,6 +145,7 @@ struct TermTheme {
 };
 
 struct TermViewOptions {
+    std::string says{};   ///< for a screen reader: what is on the screen ("": only that it is a terminal)
     float font_size = 13.0f;
     float line_height = 1.25f;      ///< multiple of the font size
     float cell_width = 1.0f;        ///< multiple of the face's advance (glyphs centred in the cell)
@@ -270,10 +271,16 @@ template <class C>
 /// A glyph that draws a SHAPE in its colour rather than a letter: box drawing,
 /// block elements, braille, Powerline. A TUI paints a groove or a half-block
 /// picture with them in the same colour as the ground on purpose; lifting
-/// that colour would draw a seam, so `distinguish` leaves them be.
+/// that colour would draw a seam, so neither `distinguish` nor `min_contrast`
+/// touches them (a card padded with half blocks of its own colour got a bright
+/// frame around it).
 [[nodiscard]] inline bool drawn_shape(const std::string& t) noexcept {
-    if (t.size() != 3) return false;
     const auto u = [&](std::size_t i) { return static_cast<unsigned char>(t[i]); };
+    if (t.size() == 4) {   // sextants, wedges, eighths; octants
+        const char32_t cp = static_cast<char32_t>((u(0) & 0x07) << 18 | (u(1) & 0x3F) << 12 | (u(2) & 0x3F) << 6 | (u(3) & 0x3F));
+        return (cp >= 0x1FB00 && cp <= 0x1FBAF) || (cp >= 0x1CD00 && cp <= 0x1CDE5);
+    }
+    if (t.size() != 3) return false;
     const char32_t cp = static_cast<char32_t>((u(0) & 0x0F) << 12 | (u(1) & 0x3F) << 6 | (u(2) & 0x3F));
     return (cp >= 0x2500 && cp <= 0x259F) || (cp >= 0x2800 && cp <= 0x28FF) || (cp >= 0xE0B0 && cp <= 0xE0D7);
 }
@@ -483,7 +490,7 @@ template <ControlContext C>
             return false;
         }();
         struct FgMemo {
-            bool on = false, default_fg = false, default_bg = false, fix_pair = false;
+            bool on = false, default_fg = false, default_bg = false, fix_pair = false, lift = false;
             std::uint16_t flags = 0, link = 0;
             std::uint32_t fg = 0, bg = 0;
             Color<Srgb> out{};
@@ -501,20 +508,21 @@ template <ControlContext C>
                 const bool shown = (cell.flags & term_attr::hidden) == 0;
                 // both colours the palette's (whichever way inverse swaps them): a pair the scheme made, not the program
                 const bool palette_pair = (cell.flags & (term_attr::rgb_fg | term_attr::rgb_bg)) == 0;
-                const bool fix_pair = th.distinguish > 1.0f && palette_pair && shown && !detail::drawn_shape(cell.text);
+                const bool words = shown && !((th.distinguish > 1.0f || th.min_contrast > 1.0f) && detail::drawn_shape(cell.text));
+                const bool fix_pair = th.distinguish > 1.0f && palette_pair && words, lift = th.min_contrast > 1.0f && words;
                 if (!row_spans && fg_memo.on && fg_memo.flags == cell.flags && fg_memo.link == cell.link &&
                     fg_memo.default_fg == cell.default_fg && fg_memo.default_bg == cell.default_bg &&
-                    fg_memo.fg == cell.fg && fg_memo.bg == cell.bg && fg_memo.fix_pair == fix_pair)
+                    fg_memo.fg == cell.fg && fg_memo.bg == cell.bg && fg_memo.fix_pair == fix_pair && fg_memo.lift == lift)
                     return fg_memo.out;
                 Color<Srgb> f = inv ? (cell.default_bg ? rgb_of(th.bg) : rgb_of(cell.bg))
                                     : (cell.default_fg ? rgb_of(th.fg) : rgb_of(cell.fg));
                 f = bright(f, (cell.flags & term_attr::bold) != 0 && (cell.flags & term_attr::exact) == 0);
-                if (faint || fix_pair || (th.min_contrast > 1.0f && shown)) {
+                if (faint || fix_pair || lift) {
                     const auto [has_bg, under] = cell_bg(col);
                     const Color<Srgb> b = has_bg ? under : rgb_of(th.bg);
                     // against the cell's own background (inverse: its fg colour); the
                     // last pair is remembered -- a run's cells share both colours
-                    float want = th.min_contrast > 1.0f && shown ? th.min_contrast : 1.0f;
+                    float want = lift ? th.min_contrast : 1.0f;
                     if (fix_pair && want < th.distinguish && ratio(f, b) < 2.0f) want = th.distinguish;
                     if (want > 1.0f) {
                         if (!(f == mc_in_f) || !(b == mc_in_b) || mc_want != want) { mc_in_f = f; mc_in_b = b; mc_want = want; mc_out = legible(f, b, want); }
@@ -532,7 +540,7 @@ template <ControlContext C>
                 }
                 if (cell.link != 0 && cell.link == g.hover_link) f = rgb_of(th.link);
                 f = veiled(f);
-                if (!row_spans) fg_memo = {true, cell.default_fg, cell.default_bg, fix_pair, cell.flags, cell.link, cell.fg, cell.bg, f};
+                if (!row_spans) fg_memo = {true, cell.default_fg, cell.default_bg, fix_pair, lift, cell.flags, cell.link, cell.fg, cell.bg, f};
                 return f;
             };
             const Color<Srgb> fa = fg_of(a, c0);
@@ -846,7 +854,7 @@ template <ControlContext C>
     // app's Tracked rect; here only the cell metrics are known.
     Node view = (z(h_list(std::move(layers))) | grow() | width(pct(100)) | height(pct(100)) | min_size(0, 0) | clip
                  | bg(rgb_of(th.bg, o.opacity)) | cursor(CursorShape::text)
-                 | role(a11y::Role::text_field) | label("terminal") | id_of(id)).build();
+                 | role(a11y::Role::text_field) | label(o.says.empty() ? std::string{"terminal"} : o.says) | id_of(id)).build();
     if (o.focused && cursor_here) {   // the input method's popup opens at the cursor's cell
         view.style().caret_rect = Rect{Vec2{col_x(g.cursor_col), text_y(static_cast<float>(g.cursor_row))}, Vec2{cw, ch}};
         view.style().takes_typing = o.takes_typing;
