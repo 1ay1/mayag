@@ -340,6 +340,74 @@ void studio() {
         check(!s.moving(z, safe), "with no motion it is there at once");
     }
 }
+/// Further up in a terminal: the newest lines at the foot, the command at the head.
+void reading(float wide, float tall, int rows) {
+    const Theme t = looks::touch();
+    Ctx c{{wide, tall}, 3.0f, 0.0, t, nullptr};
+    TermGrid g;
+    g.rows = rows;
+    g.cols = 20;
+    g.lines.resize(static_cast<std::size_t>(rows));
+    const TermBox b{.size = {wide, tall}, .cell_w = 8.0f, .cell_h = 16.0f, .font_size = 13.0f};
+    const std::string at = " (" + std::to_string(static_cast<int>(wide)) + " px, " + std::to_string(rows) + " lines)";
+    const auto laid = [&](std::vector<Node> in) { Node root = (z(std::move(in)) | width(wide) | height(tall)).build(); layout::layout_tree(root, c.size, layout::default_measurer()); return root; };
+    for (const std::int64_t fresh : {0, 12, 4'000'000}) {
+        float foot = -1.0f;
+        const Node root = laid(touch_live(c, "live", b, {.grid = &g, .rows = rows, .ease = 1.0f, .fresh = fresh}, &foot));
+        const Node* n = root.find(node_id("live"));
+        check(n != nullptr && n->children().size() == 1, "the newest lines are there with " + std::to_string(fresh) + " new" + at);
+        if (n == nullptr) return;
+        check(std::abs(n->frame().origin.y - (tall - foot)) < 0.01f && foot >= static_cast<float>(rows) * 16.0f && n->frame().size.y >= touch::kTarget, "...at the foot, all of them, and a thumb finds them" + at);
+    }
+    float foot = -1.0f;
+    check(touch_live(c, "live", b, {.grid = &g, .rows = rows, .ease = 0.0f}, &foot).empty() && foot == 0.0f, "out of view they are nothing, and take nothing" + at);
+    check(touch_live(c, "live", b, {.rows = rows, .ease = 1.0f}).empty(), "no lines, no leaf" + at);
+    for (const CommandState s : {CommandState::running, CommandState::ok, CommandState::failed}) {
+        const Node root = laid(std::vector<Node>(1, touch_command(c, "command", b, {}, {.line = std::string(300, 'x'), .time = "41s", .state = s, .exit_code = 2, .through = 7.0f, .ease = 1.0f})));
+        const Node* n = root.find(node_id("command"));
+        check(n != nullptr && n->frame().size.y >= 44.0f - 0.01f && std::abs(n->frame().origin.y) <= 1.01f, "the command is at the head" + at);
+        if (n == nullptr) return;
+        bool in = true;
+        const auto look = [&](auto&& self, const Node& x) -> void { for (const Node& k : x.children()) { in = in && k.frame().origin.x >= -1.01f && k.frame().origin.x + k.frame().size.x <= wide + 1.01f; self(self, k); } };
+        look(look, *n);
+        check(in, "a line of any length, and any part of it read, stays on the screen" + at);
+    }
+    check(touch_leaf::few(7) == "7" && touch_leaf::few(12'345) == "12k" && touch_leaf::few(4'000'000) == "4M", "many lines are said shortly");
+}
+/// A square screen, and a phone on its side.
+void low() {
+    const SafeArea safe{.edges = {53, 0, 24, 0}};
+    check(!StudioState::beside({412, 915}) && !StudioState::beside({320, 740}) && StudioState::beside({576, 576}) && StudioState::beside({915, 412}), "the settings stand beside the app where there is no height for them under it");
+    for (const Vec2 z : {Vec2{576, 576}, Vec2{915, 412}}) {
+        const std::string at = " (" + std::to_string(static_cast<int>(z.x)) + " by " + std::to_string(static_cast<int>(z.y)) + ")";
+        const auto on = StudioState::stage(z, safe);
+        check(on.middle.x + on.size.x * 0.5f <= z.x - StudioState::drawer(z), "the stage is clear of them" + at);
+        StudioState s;
+        s.enter({{0, 0}, z}, z);
+        for (int n = 0; s.moving(z, safe) && n < 400; ++n) s.step(1.0f / 60, z, safe);
+        const Vec2 a = s.app_at({on.middle.x - on.size.x * 0.5f, on.middle.y}, z, safe), b = s.app_at({on.middle.x + on.size.x * 0.5f, on.middle.y}, z, safe);
+        check(a.x <= 1.0f && b.x >= z.x - 1.0f, "all of the app is on it" + at);
+        s.look({{0, z.y - 80.0f}, {z.x, 80.0f}});
+        for (int n = 0; s.moving(z, safe) && n < 400; ++n) s.step(1.0f / 60, z, safe);
+        check(s.zoom >= 0.6f && s.app_at({on.middle.x - on.size.x * 0.5f, on.middle.y}, z, safe).x < 1.0f, "a row of it is large enough to judge, from where it begins" + at);
+        // a page: its title is in the bar, and what is filled in is not under the button
+        for (const float keys : {0.0f, 380.0f}) {
+            if (keys > z.y * 0.7f) continue;
+            Ctx c{z, 2.5f, 0.0, looks::touch(), nullptr};
+            c.safe = safe;
+            c.safe.keyboard = keys;
+            static const ScrollState still{};
+            static const TextEditState text{};
+            std::vector<Node> body, act;
+            body.push_back(touch_field(c, "field", text, {.label = "Address"}).build());
+            act.push_back(touch_button(c, "main", "Connect", {.wide = true}).build());
+            Node root = touch_page(c, "page", still, {.title = "Add a computer"}, std::move(body), std::move(act));
+            layout::layout_tree(root, z, layout::default_measurer());
+            const Node *field = root.find(node_id("field")), *button = root.find(node_id("main"));
+            check(field != nullptr && button != nullptr && field->frame().origin.y + field->frame().size.y <= button->frame().origin.y + 0.01f, "the button is under the field, not on it, with " + std::to_string(static_cast<int>(keys)) + " px of keyboard" + at);
+        }
+    }
+}
 void tuning(float wide) {
     static const ScrollState still{}, along{};
     const Theme t = looks::touch();
@@ -395,6 +463,7 @@ void tiles() {
 int main() {
     for (const float wide : {320.0f, 412.0f, 840.0f}) for (const float text : {1.0f, 1.5f}) targets(wide, text);
     for (const float wide : {320.0f, 412.0f, 840.0f}) tuning(wide);
+    reading(576, 390, 3); reading(360, 600, 4); reading(320, 200, 2); low();
     inks(); presence(); past_the_end(); scrollbars(); grips(); swipes(); pad(); ring(); studio(); tiles();
     std::printf("%s  %d checks, %d failures\n", failures == 0 ? "PASS" : "FAIL", checks, failures);
     return failures == 0 ? 0 : 1;

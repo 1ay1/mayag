@@ -7,7 +7,8 @@
 //   ├── stage     the program itself, live and smaller, a camera on the part
 //   │             that is being changed. Tapping a part of it goes to that part's
 //   │             settings
-//   └── drawer    the sections, and the settings of the one that is open
+//   └── drawer    the sections, and the settings of the one that is open: under
+//                 the stage, or beside it on a screen about as wide as it is tall
 //
 // The state is a StudioState in the model: look(part) aims the camera at a
 // rect of the app (in the app's own px), step() moves it there, app_at() says
@@ -41,8 +42,19 @@ struct StudioState {
     friend constexpr bool operator==(const StudioState&, const StudioState&) = default;
 
     static constexpr float kDrawer = 0.56f;   ///< of the screen's height
+    /// Half of a low screen's height is two rows of settings: there the drawer stands beside the stage, as tall as the screen.
+    [[nodiscard]] static constexpr bool beside(Vec2 screen) noexcept { return screen.x >= 480.0f && screen.x > screen.y * 0.85f; }
+    /// How wide it is there.
+    [[nodiscard]] static constexpr float drawer(Vec2 screen) noexcept { return std::clamp(screen.x * 0.6f, 300.0f, 460.0f); }
+    /// How wide a row in it is.
+    [[nodiscard]] static constexpr float room(Vec2 screen) noexcept { return (beside(screen) ? drawer(screen) : screen.x) - 40.0f; }
     struct Stage { Vec2 middle, size; };
     [[nodiscard]] static Stage stage(Vec2 screen, const SafeArea& safe) noexcept {
+        if (beside(screen)) {
+            const float left = safe.edges.left + 14.0f, top = safe.edges.top + 8.0f;
+            const Vec2 s{std::max(screen.x - safe.edges.right - drawer(screen) - 14.0f - left, 80.0f), std::max(screen.y - safe.edges.bottom - 12.0f - top, 80.0f)};
+            return {{left + s.x * 0.5f, top + s.y * 0.5f}, s};
+        }
         const float top = safe.edges.top + 8.0f, tall = std::max(screen.y * (1.0f - kDrawer) - top - 12.0f, 80.0f);
         return {{screen.x * 0.5f, top + tall * 0.5f}, {screen.x - 32.0f, tall}};
     }
@@ -50,11 +62,18 @@ struct StudioState {
     /// What shows `r` whole, as large as it can be; never larger than it is.
     [[nodiscard]] static Shot shot(const Rect& r, Vec2 screen, const SafeArea& safe) noexcept {
         const Stage s = stage(screen, safe);
-        const float z = std::clamp(std::min(s.size.x / std::max(r.size.x, 1.0f), s.size.y / std::max(r.size.y, 1.0f)), 0.2f, 0.94f);
+        const float tall = s.size.y / std::max(r.size.y, 1.0f);
+        float z = std::clamp(std::min(s.size.x / std::max(r.size.x, 1.0f), tall), 0.2f, 0.94f);
+        const bool strip = beside(screen) && r.size.x >= screen.x - 1.0f && r.size.y < screen.y * 0.9f;
+        if (strip) z = std::max(z, std::min(tall, 0.62f));   // (all of its width would be too small to judge: from where its lines begin)
         // (not past the app's own ends, where there is nothing to look at)
         const float half = s.size.y * 0.5f / z;
         Vec2 mid = r.center();
         mid.y = 2.0f * half >= screen.y ? screen.y * 0.5f : std::clamp(mid.y, half, screen.y - half);
+        if (beside(screen)) {
+            const float side = s.size.x * 0.5f / z;
+            mid.x = strip ? side : 2.0f * side >= screen.x ? screen.x * 0.5f : std::clamp(mid.x, side, screen.x - side);
+        }
         return {mid, z};
     }
     [[nodiscard]] bool seen() const noexcept { return open || shown > 0.0f; }
@@ -108,7 +127,10 @@ template <ControlContext C, class Undo>
     const Vec2 to{m.x - mid.x - s.zoom * (s.at.x - mid.x), m.y - mid.y - s.zoom * (s.at.y - mid.y)};
 
     // with the keyboard in, the drawer stands on it and takes the stage's room: what is found is seen as it is typed
-    const float keys = safe.keyboard, tall = rest + (z_.y - safe.edges.top - 8.0f - keys - rest) * num::saturate(keys / 200.0f);
+    const bool beside = StudioState::beside(z_);
+    const float keys = safe.keyboard, tall = beside ? z_.y - keys : rest + (z_.y - safe.edges.top - 8.0f - keys - rest) * num::saturate(keys / 200.0f);
+    const float wide = beside ? StudioState::drawer(z_) + safe.edges.right : z_.x, left = z_.x - wide, round = touch::rounded(t, 28.0f);
+    const Vec2 away = beside ? Vec2{wide * (1.0f - in), 0.0f} : Vec2{0.0f, tall * (1.0f - in)};
     const Color<Srgb> around = mix(t.background, colors::black, t.mode == Mode::dark ? 0.35f : 0.12f);
     constexpr float kRim = 16.0f;
     std::vector<Node> layers;
@@ -142,14 +164,18 @@ template <ControlContext C, class Undo>
                     | role(a11y::Role::button) | label("Done") | id_of(id, part_done)).build());
     layers.push_back((v(h(std::move(head)) | align(Align::center) | height(56) | pad(0.0f, 8.0f, 0.0f, 20.0f) | width(pct(100)),
                         h(std::move(chips)) | gap(8.0f) | scroll(chips_at, ScrollAxis::horizontal) | pad(0.0f, 20.0f) | height(touch::kTarget) | width(pct(100)) | shrink(0.0f) | id_of(id, part_sections),
-                        v(std::move(rows)) | gap(t.spaced(10)) | scroll(rows_at) | grow() | shrink() | min_size(0, 0) | width(pct(100))
-                            | pad(12.0f, 20.0f, (keys > 0.0f ? 0.0f : safe.edges.bottom) + 24.0f, 20.0f) | id_of(id))
-                      | width(pct(100)) | height(tall) | absolute(0.0f, z_.y - keys - tall) | radius(touch::rounded(t, 28.0f), touch::rounded(t, 28.0f), 0.0f, 0.0f) | bg(t.surface) | border(touch::line_of(t).width, touch::line_of(t).color)
-                      | shadow(40.0f, colors::black.fade(0.4f * in), {0.0f, -8.0f}) | translate(0.0f, tall * (1.0f - in))
+                        z(v(std::move(rows)) | gap(t.spaced(10)) | scroll(rows_at) | width(pct(100)) | height(pct(100))
+                              | pad(12.0f, 20.0f, (keys > 0.0f ? 0.0f : safe.edges.bottom) + 24.0f, 20.0f) | id_of(id),
+                          box() | width(pct(100)) | height(18.0f) | absolute(0.0f, 0.0f) | opacity(num::saturate(rows_at.offset.y / 18.0f)) | linear_gradient(t.surface, t.surface.fade(0.0f), {0.0f, 0.0f}, {0.0f, 1.0f}) | srgb_interpolation)
+                            | grow() | shrink() | min_size(0, 0) | width(pct(100)))
+                      | width(wide) | height(tall) | pad(beside ? safe.edges.top : 0.0f, beside ? safe.edges.right : 0.0f, 0.0f, 0.0f) | absolute(left, z_.y - keys - tall)
+                      | radius(round, beside ? 0.0f : round, 0.0f, 0.0f) | bg(t.surface) | border(touch::line_of(t).width, touch::line_of(t).color)
+                      | shadow(40.0f, colors::black.fade(0.4f * in), beside ? Vec2{-8.0f, 0.0f} : Vec2{0.0f, -8.0f}) | translate(away.x, away.y)
                       | role(a11y::Role::dialog) | label("Make it yours")).build());
     if (keys <= 0.0f) {   // its rows go off softly at the foot, under the system's handle
-        const float foot = safe.edges.bottom + 28.0f;
-        layers.push_back((box() | size(z_.x, foot) | absolute(0.0f, z_.y - foot) | linear_gradient(t.surface.fade(0.0f), t.surface, {0.0f, 0.0f}, {0.0f, 28.0f / foot}) | srgb_interpolation | translate(0.0f, tall * (1.0f - in))).build());
+        const float foot = safe.edges.bottom + 28.0f, rim = beside ? touch::line_of(t).width : 0.0f;
+        layers.push_back((box() | size(wide - rim, foot) | absolute(left + rim, z_.y - foot)
+                          | linear_gradient(t.surface.fade(0.0f), t.surface, {0.0f, 0.0f}, {0.0f, 28.0f / foot}) | srgb_interpolation | translate(away.x, away.y)).build());
     }
     return (z(std::move(layers)) | width(pct(100)) | height(pct(100)) | bg(around) | clip).build();
 }

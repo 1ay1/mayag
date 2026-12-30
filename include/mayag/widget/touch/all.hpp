@@ -8,6 +8,7 @@
 #include "motion.hpp"
 #include "notice.hpp"
 #include "page.hpp"
+#include "reading.hpp"
 #include "ring.hpp"
 #include "scrollbar.hpp"
 #include "sheet.hpp"

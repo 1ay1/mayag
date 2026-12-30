@@ -86,7 +86,7 @@ struct TouchScreen {
     return std::max(1, static_cast<int>((tall - o.inset) / std::max(o.font * o.line, 1.0f)));
 }
 
-/// A terminal, small: the lines given it, from its left edge, cut where the tile ends.
+/// A terminal, small: the lines given it, from its left edge, going off softly where the tile ends.
 template <ControlContext C>
 [[nodiscard]] inline Node touch_screen(const C& c, std::string_view id, const TermGrid& g, const TermTheme& th, const TouchScreen& o) {
     TermViewOptions v{};
@@ -100,7 +100,11 @@ template <ControlContext C>
     v.opacity = 0.0f;   // (the ground is this one's own, which has corners)
     Node view = terminal_view(c, id, g, th, v);
     view.style().id = 0;   // (a picture: what is touched is the tile)
-    return (h(node(std::move(view))) | width(pct(100)) | height(pct(100)) | bg(rgb_of(th.bg)) | clip).build();
+    const Color<Srgb> paper = rgb_of(th.bg);
+    const float r = std::max(c.theme.radius_medium - 1.0f, 0.0f), wide = 2.0f * r + 20.0f;   // (the tile's: a clip is square, and no corner is rounder than half its box)
+    return (z(h(node(std::move(view))) | width(pct(100)) | height(pct(100)),
+              h(spacer(), box() | width(wide) | height(pct(100)) | radius(0.0f, r, r, 0.0f) | linear_gradient(paper.fade(0.0f), paper, {1.0f - 20.0f / wide, 0.0f}, {1.0f, 0.0f}) | srgb_interpolation) | width(pct(100)) | height(pct(100)) | pad(0.0f, 0.0f, 12.0f, 0.0f))
+            | width(pct(100)) | height(pct(100)) | bg(paper) | clip).build();
 }
 
 /// Light from the screen's edges inward. It takes no touch.
