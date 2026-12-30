@@ -145,6 +145,7 @@ struct TermTheme {
 };
 
 struct TermViewOptions {
+    std::string says{};   ///< for a screen reader: what is on the screen ("": only that it is a terminal)
     float font_size = 13.0f;
     float line_height = 1.25f;      ///< multiple of the font size
     float cell_width = 1.0f;        ///< multiple of the face's advance (glyphs centred in the cell)
@@ -846,7 +847,7 @@ template <ControlContext C>
     // app's Tracked rect; here only the cell metrics are known.
     Node view = (z(h_list(std::move(layers))) | grow() | width(pct(100)) | height(pct(100)) | min_size(0, 0) | clip
                  | bg(rgb_of(th.bg, o.opacity)) | cursor(CursorShape::text)
-                 | role(a11y::Role::text_field) | label("terminal") | id_of(id)).build();
+                 | role(a11y::Role::text_field) | label(o.says.empty() ? std::string{"terminal"} : o.says) | id_of(id)).build();
     if (o.focused && cursor_here) {   // the input method's popup opens at the cursor's cell
         view.style().caret_rect = Rect{Vec2{col_x(g.cursor_col), text_y(static_cast<float>(g.cursor_row))}, Vec2{cw, ch}};
         view.style().takes_typing = o.takes_typing;

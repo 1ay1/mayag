@@ -95,4 +95,16 @@ struct State {
     friend constexpr bool operator==(const State&, const State&) = default;
 };
 
+/// One element of a screen, for a platform that speaks of them by number: in
+/// tree order, `parent` an index before its own (-1: the window's).
+struct Spoken {
+    std::uint64_t id = 0;       ///< the same from frame to frame while it is the same thing
+    int           parent = -1;
+    Role          role = Role::none;
+    State         state;
+    Rect          bounds;       ///< logical px, in the window
+    std::string   label, description;
+    friend bool operator==(const Spoken&, const Spoken&) = default;
+};
+
 }  // namespace mayag::a11y

@@ -32,6 +32,7 @@
 #include "../layout/flex.hpp"
 #include "../render/draw_list.hpp"
 #include "../render/painter.hpp"
+#include "../scene/a11y.hpp"
 #include "../scene/memo.hpp"
 #include "../scene/node.hpp"
 #include "../scene/overlay.hpp"
@@ -1984,8 +1985,9 @@ class window_host {
 
     /// Where Tab moves: the topmost overlay that takes input, else a subtree
     /// that claims it (`focus_scope`), else the whole tree.
-    [[nodiscard]] const Node& focus_scope() const {
-        if (!cfg_.keyboard_navigation) return tree_;
+    [[nodiscard]] const Node& focus_scope() const { return cfg_.keyboard_navigation ? front() : tree_; }
+    /// ...what is in front, whoever asks: a screen reader reads that and nothing behind it.
+    [[nodiscard]] const Node& front() const {
         const Overlay* top = nullptr;
         for (const auto& o : overlays_.items())
             if (!o.passthrough && o.dismiss != Dismiss::never && (top == nullptr || o.layer >= top->layer)) top = &o;
@@ -2623,6 +2625,8 @@ class window_host {
                 paint_cache_.set_verify(verify_paint_);
                 po.cache = &paint_cache_;
             }
+            if constexpr (platform::has<W, platform::cap::speaks>)
+                if (window_.listened_to()) window_.speak(a11y::spoken(a11y::snapshot(front())));
             render::paint(tree_, draws_, po);
             // The atlas had to move glyphs mid-paint (it overflowed): uvs
             // recorded before the move are stale. Paint again, without the

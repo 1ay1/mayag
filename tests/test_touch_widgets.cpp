@@ -93,6 +93,9 @@ void inks() {
         for (const Mode m : {Mode::dark, Mode::light}) {
             const Theme t = looks::touch({.accent = accent, .mode = m});
             check(contrast_ratio(t.on_accent, t.accent) >= 4.5f, "a filled button's label is readable on its accent");
+            check(contrast_ratio(t.on_danger, t.danger) >= 4.5f, "and one that ends something on its red");
+            const auto quiet = legible(t.readable(t.accent), t.background, 4.5f);
+            check(contrast_ratio(quiet, t.surface) >= 4.5f && contrast_ratio(quiet, t.background) >= 4.5f, "a quiet one on what it lies on");
         }
 }
 void swipes() {

@@ -201,4 +201,31 @@ inline Element build(const Node& n, std::uint64_t focused) {
     return t;
 }
 
+/// The tree as a list, with a number for each that stays: its node's own, or
+/// what it is and where among its parent's.
+[[nodiscard]] inline std::vector<Spoken> spoken(const Tree& t) {
+    std::vector<Spoken> out;
+    const auto walk = [&](const auto& self, const Element& e, int parent, std::uint64_t under) -> void {
+        std::uint64_t nth = 0;
+        for (const Element& c : e.children) {
+            const std::uint64_t id = c.id != 0 ? c.id : (under ^ (static_cast<std::uint64_t>(c.role) + 1) * 0x9E3779B97F4A7C15ull) * 0x100000001B3ull + ++nth;
+            const int at = static_cast<int>(out.size());
+            out.push_back({id, parent, c.role, c.state, c.bounds, c.label, c.description});
+            if (!c.is_interactive()) { self(self, c, at, id); continue; }
+            // one thing to press is one thing to hear: what else it says comes after its name
+            std::string rest;
+            const auto gather = [&](const auto& more, const Element& in) -> void {
+                for (const Element& k : in.children) {
+                    if (k.role == Role::text && !k.label.empty() && !c.label.contains(k.label)) rest += (rest.empty() ? "" : ", ") + k.label;
+                    if (k.role != Role::text_field) more(more, k);
+                }
+            };
+            gather(gather, c);
+            if (out.back().description.empty()) out.back().description = std::move(rest);
+        }
+    };
+    walk(walk, t.root, -1, 0xCBF29CE484222325ull);
+    return out;
+}
+
 }  // namespace mayag::a11y

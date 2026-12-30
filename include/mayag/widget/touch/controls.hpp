@@ -34,13 +34,13 @@ template <ControlContext C>
     const Theme& t = c.theme;
     const Sheet& s = sheet_of(t);
     const Look& look = o.tone == TouchTone::primary ? s.primary : o.tone == TouchTone::danger ? s.danger : o.tone == TouchTone::quiet ? s.ghost : s.button;
-    const Color<Srgb> ink = o.tone == TouchTone::primary ? t.on_accent : o.tone == TouchTone::danger ? t.danger : o.tone == TouchTone::quiet ? t.accent : t.text_primary;
+    const Color<Srgb> ink = o.tone == TouchTone::primary ? t.on_accent : o.tone == TouchTone::danger ? t.on_danger : o.tone == TouchTone::quiet ? legible(t.readable(t.accent), t.background, 4.5f) : t.text_primary;   // (it lies on a card or on the page)
     std::vector<Node> in;
     if (o.icon) in.push_back(Node(icon(c, *o.icon, 18.0f, ink)));
     std::string said = words;
     in.push_back((text_owned(std::move(words)) | with_look(s.label)).build());
     return h(std::move(in)) | center | gap(t.spaced(8)) | height(o.wide ? 56.0f : touch::kTarget) | min_size(touch::kTarget, touch::kTarget)
-         | width(o.wide ? pct(100) : auto_length) | surface_caps | with_look(look, t) | disabled(o.off)
+         | width(o.wide ? pct(100) : auto_length) | surface_caps | with_look(look, t) | fg(ink) | disabled(o.off)
          | role(a11y::Role::button) | label(said) | id_of(id);
 }
 

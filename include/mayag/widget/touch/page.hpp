@@ -15,6 +15,7 @@
 #include "controls.hpp"
 #include "../../core/scroll_state.hpp"
 
+#include <algorithm>
 #include <string>
 #include <utility>
 #include <vector>
@@ -25,6 +26,7 @@ struct TouchPage {
     std::string title, detail;
     std::vector<Node> before{}, after{};   ///< icons at either end of the bar
     bool large = true;                     ///< the title starts large, on the page
+    float widest = 680.0f;                 ///< what it says is in a column no wider: lines across a tablet are not read
     std::vector<Node> mark{};              ///< one node, a logo: in the bar instead of any title, always there
 };
 
@@ -48,6 +50,7 @@ template <ControlContext C>
         p.before.push_back((h(std::move(p.mark.front())) | align(Align::center) | height(touch::kBar) | shrink(0.0f) | pad(0.0f, 0.0f, 0.0f, touch::kEdge - 4.0f)).build());
     }
     const SafeArea safe = safe_of(c);
+    const float edge = touch::kEdge + std::max(0.0f, (c.size.x - safe.edges.left - safe.edges.right - 2.0f * touch::kEdge - p.widest) * 0.5f);
     const float top = safe.edges.top + touch::kBar, foot = safe.bottom() + (action.empty() ? 24.0f : 56.0f + 32.0f + 24.0f);
     // the large title has gone under the bar between these two
     const float gone = p.large ? num::saturate((scroll_.offset.y - 24.0f) / 24.0f) : 1.0f;
@@ -64,14 +67,14 @@ template <ControlContext C>
 
     const auto across = pad(0.0f, safe.edges.right, 0.0f, safe.edges.left);
     std::vector<Node> layers;
-    layers.push_back((v(std::move(page)) | gap(t.spaced(20)) | pad(top + (p.large ? 0.0f : 8.0f), touch::kEdge + safe.edges.right, foot, touch::kEdge + safe.edges.left)
+    layers.push_back((v(std::move(page)) | gap(t.spaced(20)) | pad(top + (p.large ? 0.0f : 8.0f), edge + safe.edges.right, foot, edge + safe.edges.left)
                       | scroll(scroll_) | width(pct(100)) | height(pct(100)) | id_of(id)).build());
     if (!action.empty()) {
         const float deck = safe.bottom() + 56.0f + 32.0f;
         layers.push_back((v(spacer(),
                             v(v(std::move(action)) | gap(t.spaced(8)) | width(pct(100)))
                                 | justify(Justify::end) | width(pct(100)) | height(deck + 24.0f)
-                                | pad(0.0f, touch::kEdge + safe.edges.right, safe.bottom() + 12.0f, touch::kEdge + safe.edges.left)
+                                | pad(0.0f, edge + safe.edges.right, safe.bottom() + 12.0f, edge + safe.edges.left)
                                 | linear_gradient(t.background.fade(0.0f), t.background, {0.0f, 0.0f}, {0.0f, 60.0f / (deck + 24.0f)}) | srgb_interpolation)   // (mixed by hue, a clear end greys)
                           | width(pct(100)) | height(pct(100))).build());
     }

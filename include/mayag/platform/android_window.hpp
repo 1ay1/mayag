@@ -59,12 +59,14 @@ struct Services {
     std::function<std::string()>     get_clipboard;
     std::function<void(bool, Rect)>  text_input;   ///< something takes text, and where its caret is (px)
     std::function<void()>            held;         ///< a hold began: a tick under the finger
+    std::function<void(std::vector<a11y::Spoken>, float)> speak;   ///< what is on the screen now, and px per logical px
 };
 
 /// Between the two threads.
 class Port {
   public:
     Services services;
+    std::atomic<bool> listened{false};   ///< a screen reader is on
 
     Port() : wake_(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {}
     Port(const Port&) = delete;
@@ -336,6 +338,8 @@ class AndroidWindow {
 
     [[nodiscard]] double now() const noexcept { return android::seconds(); }
     [[nodiscard]] double double_click_interval() const noexcept { return TouchGestures::kAgain; }
+    [[nodiscard]] bool listened_to() const noexcept { return s_ && s_->window != nullptr && android::port().listened.load(std::memory_order_relaxed); }
+    void speak(std::vector<a11y::Spoken> all) { if (const auto& f = android::port().services.speak; f && s_) f(std::move(all), s_->dpi); }
     /// What glides has nowhere left to go.
     void end_glide() noexcept { if (s_) s_->touch.rest(); }
     void set_title(std::string_view) {}
@@ -481,7 +485,7 @@ class AndroidWindow {
 };
 
 static_assert(check_capabilities<AndroidWindow, caps<cap::event_fd, cap::replaces_queued_frames, cap::counts_skipped_frames,
-                                                     cap::reports_display_timing, cap::asks_for_redraw, cap::knows_sight,
+                                                     cap::reports_display_timing, cap::asks_for_redraw, cap::knows_sight, cap::speaks,
                                                      cap::uploads_images, cap::takes_text_input>>());
 
 }  // namespace mayag::platform

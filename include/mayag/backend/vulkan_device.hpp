@@ -2424,7 +2424,9 @@ class VulkanDevice {
 
         const std::uint32_t pw = static_cast<std::uint32_t>(viewport_.x * dpi_ + 0.5f);
         const std::uint32_t ph = static_cast<std::uint32_t>(viewport_.y * dpi_ + 0.5f);
-        swap_extent_ = caps.currentExtent.width != 0xFFFFFFFFu ? caps.currentExtent
+        // (Android answers with the size of the swapchain before, also after the surface was turned: a picture of
+        // that size would be stretched over the new one for good. The window's own size is what the Activity said)
+        swap_extent_ = caps.currentExtent.width != 0xFFFFFFFFu && !target::android_wsi ? caps.currentExtent
                      : VkExtentClamp(caps, pw, ph);
         if (swap_extent_.width == 0 || swap_extent_.height == 0) return false;
 
