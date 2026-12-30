@@ -227,6 +227,13 @@ class Face {
     [[nodiscard]] bool has_outlines() const noexcept { return file_.has_outlines(); }
     /// True when the face carries colour or bitmap glyphs.
     [[nodiscard]] bool is_color() const noexcept { return file_.has_color(); }
+    /// Its glyphs are `sbix` pictures and nothing else: the outlines beside them only say where each stands
+    /// (their box's lower left) and are not drawn, unless the table's flag 1 asks for it. Android's Noto Color
+    /// Emoji is one; its space is a filled rectangle.
+    [[nodiscard]] bool pictures_only() const noexcept {
+        const auto t = file_.table(ot::tag("sbix"));
+        return t.size() >= 8 && has_outlines() && (static_cast<unsigned>(t[3]) & 2u) == 0;
+    }
 
     /// How CoreText sets Apple Color Emoji's sbix images, measured against
     /// CTFontGetBoundingRectsForGlyphs at every size (nothing in the font says
@@ -2292,6 +2299,11 @@ class FontStack : public Shaper {
                 // left offset. CoreText's emoji box moves the bottom to
                 // box.bottom em and centres the image in its tracked advance.
                 Vec2 bearing{cb.bearing_x * scale, -cb.bearing_y * scale};
+                if (int xb = 0, yb = 0, w = 0, h = 0; box.scale == 1.0f && box.bottom == 0.0f && face.pictures_only() && face.extents(gid, xb, yb, w, h)) {
+                    const float k = face.scale_for(size_px);   // (as FreeType places them)
+                    bearing.x += static_cast<float>(xb) * k;
+                    bearing.y -= static_cast<float>(yb + h) * k;
+                }
                 if (box.scale != 1.0f || box.bottom != 0.0f) {
                     // CoreText puts the image's bottom on a whole pixel,
                     // rounding half up (y-up): -2.5 px at 10 pt draws at -2,
@@ -2304,7 +2316,7 @@ class FontStack : public Shaper {
             // No usable strike: a face with outlines draws the outline (a
             // colour face's text glyphs); a bitmap-only one caches a blank so
             // we stop retrying.
-            if (o.empty()) return atlas_.insert(key, Bitmap{}, Vec2{}, advance, 1.0f, 0.0f, false);
+            if (o.empty() || face.pictures_only()) return atlas_.insert(key, Bitmap{}, Vec2{}, advance, 1.0f, 0.0f, false);
         }
 
         if (o.empty()) {
@@ -2731,7 +2743,14 @@ class StackMeasurer final : public layout::TextMeasurer {
         float pen = 0.0f, lo = std::numeric_limits<float>::max(), hi = std::numeric_limits<float>::lowest();
         for (const auto& g : shaped->glyphs) {
             int xb = 0, yb = 0, w = 0, h = 0;
-            if (const Face* f = stack_->face_at(g.face_index); f != nullptr && f->extents(g.glyph_id, xb, yb, w, h) && w > 0) {
+            const Face* f = stack_->face_at(g.face_index);
+            if (f != nullptr && f->pictures_only()) {
+                // its picture fills its natural advance; a variation selector left over is none
+                if (g.advance > 0.0f) {
+                    lo = std::min(lo, pen + g.offset.x);
+                    hi = std::max(hi, pen + g.offset.x + f->advance(g.glyph_id, st.size));
+                }
+            } else if (f != nullptr && f->extents(g.glyph_id, xb, yb, w, h) && w > 0) {
                 const float k = f->scale_for(st.size);
                 lo = std::min(lo, pen + g.offset.x + static_cast<float>(xb) * k);
                 hi = std::max(hi, pen + g.offset.x + static_cast<float>(xb + w) * k);
