@@ -243,15 +243,41 @@ struct ScrollEvent {
     /// 1:1 at once, not ease toward them (that lags the finger). False for a
     /// notched wheel, whose coarse jumps want a glide.
     bool precise = false;
+    /// The finger that dragged lifted (no delta), at `velocity` px/s: what
+    /// settles where it is let go -- a sheet, a swiped row -- decides by it.
+    bool ended = false;
+    Vec2 velocity{};
+    /// A finger on the screen: until it ended, and in the glide after, it is of
+    /// what it began on, wherever that has moved to.
+    bool touch = false;
+    /// Where that finger is now, whatever axis its drag keeps to (`position` is where it began).
+    Vec2 at{};
     friend constexpr bool operator==(const ScrollEvent&, const ScrollEvent&) = default;
 };
 
 // ── window ──────────────────────────────────────────────────────────────
 
+/// What the system draws over the window's edges, logical px: a phone's status
+/// bar, its camera, the strip a swipe home starts on, and its keyboard. The
+/// window reaches under all of it, so a background goes edge to edge; what is
+/// read or touched keeps clear. All zero on a desktop.
+struct SafeArea {
+    Insets edges{};          ///< bars and cutouts
+    float  keyboard = 0.0f;  ///< the keyboard's height from the bottom edge; 0: hidden
+    /// What to keep clear of below: whichever reaches higher.
+    [[nodiscard]] constexpr float bottom() const noexcept { return keyboard > edges.bottom ? keyboard : edges.bottom; }
+    /// The edges, with the keyboard: a page's padding.
+    [[nodiscard]] constexpr Insets all() const noexcept { return Insets{edges.top, edges.right, bottom(), edges.left}; }
+    friend constexpr bool operator==(const SafeArea&, const SafeArea&) = default;
+};
+
+/// The window's size, its scale, or its safe area changed (a keyboard sliding
+/// in is one of these a frame).
 struct ResizeEvent {
     Vec2  size{};            ///< logical client size
     float dpi_scale = 1.0f;  ///< physical / logical
-    std::optional<Vec2> screen_position; ///< normal outer-frame origin in physical screen pixels, when known
+    std::optional<Vec2> screen_position{}; ///< normal outer-frame origin in physical screen pixels, when known
+    SafeArea safe{};
     friend constexpr bool operator==(const ResizeEvent&, const ResizeEvent&) = default;
 };
 

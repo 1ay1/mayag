@@ -1783,6 +1783,7 @@ class window_host {
         if (const auto* r = std::get_if<ResizeEvent>(&ev)) {
             size_ = r->size;
             dpi_  = r->dpi_scale;
+            safe_ = r->safe;
             dirty_ = resized_ = true;
         }
         if (std::holds_alternative<FrameEvent>(ev)) return;   // the host owns the clock now
@@ -1929,6 +1930,7 @@ class window_host {
         const bool before_vis     = input_.focus_visible();
         const bool before_inside  = input_.press_inside();
         const auto gestures = input_.handle(ev, tree_, window_.now());
+        if constexpr (requires { window_.end_glide(); }) if (input_.take_glide_spent()) window_.end_glide();
         if (input_.hovered() != before_hover || input_.pressed() != before_pressed ||
             input_.focused() != before_focus || input_.focus_visible() != before_vis ||
             input_.press_inside() != before_inside) {
@@ -1973,7 +1975,7 @@ class window_host {
                 case K::enter:    (void)emit(cx, Entered{g.node_id}); break;
                 case K::leave:    (void)emit(cx, Left{g.node_id}); break;
                 case K::drag:     (void)emit(cx, Dragged{g.node_id, g.local, DragTravel{g.total}}); break;
-                case K::scroll:   (void)emit(cx, Scrolled{g.node_id, g.local, g.delta}); break;
+                case K::scroll:   (void)emit(cx, Scrolled{g.node_id, g.local, g.delta, g.ended, g.velocity, g.momentum, g.at}); break;
             }
         }
     }
@@ -2137,7 +2139,7 @@ class window_host {
                 case K::enter:    run(Entered{g.node_id}); break;
                 case K::leave:    run(Left{g.node_id}); break;
                 case K::drag:     run(Dragged{g.node_id, local, DragTravel{g.total}}); break;
-                case K::scroll:   run(Scrolled{g.node_id, local, g.delta}); break;
+                case K::scroll:   run(Scrolled{g.node_id, local, g.delta, g.ended, g.velocity, g.momentum, g.at}); break;
             }
             break;
         }
@@ -2492,6 +2494,7 @@ class window_host {
 
         Ctx ctx{size_, dpi_, time_, theme_, &latency_, {}, &bindings_->measurer,
                 &tracked_, &overlays_, &input_};
+        ctx.safe = safe_;
         if constexpr (platform::has<W, platform::cap::measures_photons>) ctx.photon = window_.photon_stats();
         // Pull last frame's memo() subtrees out of the tree view() replaces.
         memos_.begin_frame(frame_counter_);
@@ -2782,6 +2785,7 @@ class window_host {
 
     Vec2                size_{};
     float               dpi_ = 1.0f;
+    SafeArea safe_{};
     double              time_ = 0.0;
     // The cascade's frame state: transitions in flight, the time they owe,
     // and which nodes existed last frame (for `starting(...)`).

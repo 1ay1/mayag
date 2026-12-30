@@ -57,17 +57,20 @@ include(${MAYAG_JAAL_DIR}/cmake/JaalTarget.cmake)
 jaal_target_is(JAAL_OS_APPLE _mayag_apple)
 jaal_target_is(JAAL_OS_WINDOWS _mayag_windows)
 jaal_target_is(JAAL_OS_FREEDESKTOP _mayag_freedesktop)
+jaal_target_is(JAAL_OS_ANDROID _mayag_android)
 if(_mayag_apple)
     set(MAYAG_SYSTEM apple)
 elseif(_mayag_windows)
     set(MAYAG_SYSTEM windows)
+elseif(_mayag_android)   # (before the desktops: it is a Linux too)
+    set(MAYAG_SYSTEM android)
 elseif(_mayag_freedesktop)
     set(MAYAG_SYSTEM freedesktop)
 else()
     set(MAYAG_SYSTEM other)
 endif()
 # published: an app that adds mayag reads the same answer for its own build
-set(MAYAG_SYSTEM ${MAYAG_SYSTEM} CACHE INTERNAL "apple | windows | freedesktop | other")
+set(MAYAG_SYSTEM ${MAYAG_SYSTEM} CACHE INTERNAL "apple | windows | android | freedesktop | other")
 
 # ───────────────────────────────────────────────────────────────────────
 # Fast linker (mold, else lld) for mayag's own examples and tests
@@ -153,12 +156,13 @@ endif()
 # top). Every option default below and every "requires" check reads this.
 #                       backend   builds on                       ON by default
 set(_mayag_platform_backends
-    "VULKAN|windows,freedesktop,other|ON"
+    "VULKAN|windows,android,freedesktop,other|ON"
     "METAL|apple|ON"
     "D3D12|windows|OFF"
     "COCOA|apple|ON"
     "WAYLAND|freedesktop|ON"
-    "WIN32|windows|ON")
+    "WIN32|windows|ON"
+    "ANDROID|android|ON")
 # option(MAYAG_WITH_<B>) defaults ON where the table says so (and only on a
 # system it builds on); mayag_check_platform_backends() fails an explicit ON
 # anywhere else, after the options are read.
@@ -203,6 +207,7 @@ mayag_platform_option(VULKAN "Build the Vulkan backend")
 # framework whose whole design — one SDF kernel, one instance struct, one
 # draw call per batch — exists to feed a GPU.
 mayag_platform_option(METAL "Build the Metal backend")
+mayag_platform_option(ANDROID "Build the Android window backend")
 mayag_platform_option(D3D12 "Build the D3D12 backend")
 option(MAYAG_WITH_WEBGPU    "Build the WebGPU backend"     OFF)
 option(MAYAG_WITH_OPENGL    "Build the OpenGL backend"     OFF)
@@ -265,7 +270,10 @@ endif()
 target_link_libraries(mayag INTERFACE jaal::jaal)
 
 # ── backend feature macros ───────────────────────────────────────────────
-foreach(backend VULKAN METAL D3D12 WEBGPU OPENGL COCOA WAYLAND WIN32)
+if(MAYAG_WITH_ANDROID)
+    target_link_libraries(mayag INTERFACE android log)
+endif()
+foreach(backend VULKAN METAL D3D12 WEBGPU OPENGL COCOA WAYLAND WIN32 ANDROID)
     if(MAYAG_WITH_${backend})
         target_compile_definitions(mayag INTERFACE MAYAG_WITH_${backend})
     endif()
@@ -487,6 +495,16 @@ if(MAYAG_BUILD_TESTS)
     target_link_libraries(mayag_pacing_tests PRIVATE mayag)
     target_compile_options(mayag_pacing_tests PRIVATE ${MAYAG_WARNINGS})
     add_test(NAME mayag_pacing_tests COMMAND mayag_pacing_tests)
+
+    # Fingers as events, and what the system draws over a phone's window.
+    add_executable(mayag_touch_tests tests/test_touch.cpp)
+    target_link_libraries(mayag_touch_tests PRIVATE mayag)
+    target_compile_options(mayag_touch_tests PRIVATE ${MAYAG_WARNINGS})
+    add_test(NAME mayag_touch_tests COMMAND mayag_touch_tests)
+    add_executable(mayag_touch_widget_tests tests/test_touch_widgets.cpp)
+    target_link_libraries(mayag_touch_widget_tests PRIVATE mayag)
+    target_compile_options(mayag_touch_widget_tests PRIVATE ${MAYAG_WARNINGS})
+    add_test(NAME mayag_touch_widget_tests COMMAND mayag_touch_widget_tests)
 
     # Our stand-in for the macOS window shadow, against the system's profile.
     add_executable(mayag_window_shadow_tests tests/test_window_shadow.cpp)

@@ -135,6 +135,7 @@ enum { VK_STRUCTURE_TYPE_APPLICATION_INFO = 0,
        VK_STRUCTURE_TYPE_PRESENT_INFO_KHR = 1000001001,
        VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR = 1000006000,
        VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR = 1000009000,
+       VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR = 1000008000,
        VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO = 1000147000 };
 
 enum { VK_FORMAT_R8G8B8A8_UNORM = 37,
@@ -160,7 +161,7 @@ enum { VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 1, VK_BUFFER_USAGE_TRANSFER_DST_BIT = 
 enum { VK_IMAGE_USAGE_TRANSFER_SRC_BIT = 1, VK_IMAGE_USAGE_TRANSFER_DST_BIT = 2,
        VK_IMAGE_USAGE_SAMPLED_BIT = 4, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT = 16 };
 enum { VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 1, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 2,
-       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 4 };
+       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 4, VK_MEMORY_PROPERTY_HOST_CACHED_BIT = 8 };
 enum { VK_SHARING_MODE_EXCLUSIVE = 0 };
 enum { VK_IMAGE_TYPE_2D = 1, VK_IMAGE_VIEW_TYPE_2D = 1 };
 enum { VK_IMAGE_TILING_OPTIMAL = 0, VK_IMAGE_TILING_LINEAR = 1 };
@@ -624,6 +625,9 @@ struct VkPresentInfoKHR {
 struct VkWaylandSurfaceCreateInfoKHR {
     int sType; const void* pNext; Flags flags; void* display; void* surface;
 };
+struct VkAndroidSurfaceCreateInfoKHR {
+    int sType; const void* pNext; Flags flags; void* window;
+};
 #if MAYAG_OS_WINDOWS
 struct VkWin32SurfaceCreateInfoKHR {
     int sType; const void* pNext; Flags flags; void* hinstance; void* hwnd;
@@ -752,6 +756,7 @@ struct Api {
     VkResult (*AcquireNextImageKHR)(VkDevice, VkSwapchainKHR, std::uint64_t, VkSemaphore, VkFence, std::uint32_t*) = nullptr;
     VkResult (*QueuePresentKHR)(VkQueue, const VkPresentInfoKHR*) = nullptr;
     VkResult (*CreateWaylandSurfaceKHR)(VkInstance, const VkWaylandSurfaceCreateInfoKHR*, const void*, VkSurfaceKHR*) = nullptr;
+    VkResult (*CreateAndroidSurfaceKHR)(VkInstance, const VkAndroidSurfaceCreateInfoKHR*, const void*, VkSurfaceKHR*) = nullptr;
 #if MAYAG_OS_WINDOWS
     VkResult (*CreateWin32SurfaceKHR)(VkInstance, const void*, const void*, VkSurfaceKHR*) = nullptr;
 #endif
@@ -840,6 +845,8 @@ class VulkanBackend final : public Device {
         // vkCreateWin32SurfaceKHR only needs the HWND -- so unlike Wayland it
         // is not required to be present.
         if (!self->dev_.attach_win32(s.display, s.surface, logical, dpi)) return nullptr;
+#elif MAYAG_OS_ANDROID
+        if (!self->dev_.attach_android(s.surface, logical, dpi)) return nullptr;
 #else
         if (s.display == nullptr) return nullptr;
         if (!self->dev_.attach_wayland(s.display, s.surface, logical, dpi)) return nullptr;

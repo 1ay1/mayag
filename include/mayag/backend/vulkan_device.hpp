@@ -132,6 +132,48 @@ class VulkanDevice {
         return finish_attach(logical, dpi);
     }
 
+    /// Device + swapchain on an ANativeWindow. After detach_surface() the same
+    /// device goes on: only the swapchain is new.
+    [[nodiscard]] bool attach_android(void* window, Vec2 logical, float dpi) {
+        if (!prepare()) return false;
+        if (api_->CreateAndroidSurfaceKHR == nullptr) return false;
+
+        vk::VkAndroidSurfaceCreateInfoKHR sci{};
+        sci.sType = vk::VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+        sci.window = window;
+        if (api_->CreateAndroidSurfaceKHR(instance_, &sci, nullptr, &surface_) != vk::VK_SUCCESS) return false;
+        if (pipeline_ == nullptr) return finish_attach(logical, dpi);
+        const int drawn_as = swap_format_;
+        dpi_ = dpi;
+        viewport_ = logical;
+        // (the pipelines were made for the old one's format: another needs a new device)
+        if (!create_swapchain() || swap_format_ != drawn_as) return false;
+        make_framebuffers();
+        rebuild_swapchain_ = false;
+        valid_ = !lost_;
+        return valid_;
+    }
+
+    /// The surface is going away; the device, pipelines, atlas and textures stay.
+    void detach_surface() {
+        if (device_ == nullptr || surface_ == nullptr) return;
+        (void)api_->DeviceWaitIdle(device_);
+        destroy_swapchain_objects();
+        if (swapchain_) api_->DestroySwapchainKHR(device_, swapchain_, nullptr);
+        api_->DestroySurfaceKHR(instance_, surface_, nullptr);
+        swapchain_ = nullptr;
+        surface_ = nullptr;
+        valid_ = false;
+        if (acquired_) {   // a frame was begun: its semaphore is signalled, and nothing will wait on it now
+            api_->DestroySemaphore(device_, image_available_, nullptr);
+            vk::VkSemaphoreCreateInfo si{};
+            si.sType = vk::VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+            image_available_ = nullptr;
+            (void)works(api_->CreateSemaphore(device_, &si, nullptr, &image_available_));
+            acquired_ = false;
+        }
+    }
+
 #if MAYAG_OS_WINDOWS
     /// Device + swapchain on a live HWND. Calls prepare() first if nobody did.
     ///
@@ -459,7 +501,9 @@ class VulkanDevice {
             pi.pNext = &regions;
         }
         VkResultCheck pr = api_->QueuePresentKHR(queue_, &pi);
-        if (pr == vk::VK_ERROR_OUT_OF_DATE_KHR || pr == vk::VK_SUBOPTIMAL_KHR) {
+        // (Android says suboptimal for every frame of a turned phone whose images it
+        // turns itself: the size is what matters there, and the window tells that)
+        if (pr == vk::VK_ERROR_OUT_OF_DATE_KHR || (pr == vk::VK_SUBOPTIMAL_KHR && !target::android_wsi)) {
             rebuild_swapchain_ = true;
         }
         const bool shown = pr >= 0;
@@ -1404,7 +1448,9 @@ class VulkanDevice {
         std::vector<const char*> exts;
         if (want_surface) {
             exts.push_back("VK_KHR_surface");
-#if MAYAG_OS_FREEDESKTOP
+#if MAYAG_OS_ANDROID
+            exts.push_back("VK_KHR_android_surface");
+#elif MAYAG_OS_FREEDESKTOP
             exts.push_back("VK_KHR_wayland_surface");
 #elif MAYAG_OS_WINDOWS
             exts.push_back("VK_KHR_win32_surface");
@@ -1443,6 +1489,7 @@ class VulkanDevice {
         MG_LOAD(GetPhysicalDeviceSurfaceFormatsKHR, "vkGetPhysicalDeviceSurfaceFormatsKHR");
         MG_LOAD(GetPhysicalDeviceSurfacePresentModesKHR, "vkGetPhysicalDeviceSurfacePresentModesKHR");
         MG_LOAD(CreateWaylandSurfaceKHR, "vkCreateWaylandSurfaceKHR");
+        MG_LOAD(CreateAndroidSurfaceKHR, "vkCreateAndroidSurfaceKHR");
 #if MAYAG_OS_WINDOWS
         MG_LOAD(CreateWin32SurfaceKHR, "vkCreateWin32SurfaceKHR");
 #endif
@@ -1686,6 +1733,7 @@ class VulkanDevice {
                     vk::VkPhysicalDevicePropertiesPrefix p{};
                     api_->GetPhysicalDeviceProperties(dev, &p);
                     std::snprintf(device_name_, sizeof device_name_, "%s", p.deviceName);
+                    integrated_ = p.deviceType == vk::VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
                 }
                 return true;
             }
@@ -1853,6 +1901,22 @@ class VulkanDevice {
         return 0;
     }
 
+    /// Memory both the CPU and the GPU see.
+    ///
+    /// An Android whose GPU is no phone's (not integrated) is the emulator on a
+    /// PC's card. Its guest maps memory the PC has uncached as cached: what is
+    /// written there reaches the GPU late or in part (glyphs of other words,
+    /// smeared boxes; 19 of test_vulkan's 52 checks), coherent as it says it is.
+    /// Memory cached on both sides is snooped, and right.
+    [[nodiscard]] std::uint32_t shared_memory(std::uint32_t type_bits) const {
+        constexpr vk::Flags seen = vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        constexpr vk::Flags snooped = seen | vk::VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        if (target::android_wsi && !integrated_)
+            if (const std::uint32_t t = find_memory(type_bits, snooped);
+                (type_bits >> t & 1u) != 0 && (mem_props_.memoryTypes[t].propertyFlags & snooped) == snooped) return t;
+        return find_memory(type_bits, seen);
+    }
+
     struct Buffer { vk::VkBuffer buf = nullptr; vk::VkDeviceMemory mem = nullptr; void* mapped = nullptr; };
 
     [[nodiscard]] Buffer make_buffer(vk::DeviceSize size, vk::Flags usage, bool host_visible) {
@@ -1867,9 +1931,8 @@ class VulkanDevice {
         vk::VkMemoryAllocateInfo ai{};
         ai.sType = vk::VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         ai.allocationSize = req.size;
-        ai.memoryTypeIndex = find_memory(req.memoryTypeBits,
-            host_visible ? (vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-                         : vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        ai.memoryTypeIndex = host_visible ? shared_memory(req.memoryTypeBits)
+                                          : find_memory(req.memoryTypeBits, vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         api_->AllocateMemory(device_, &ai, nullptr, &b.mem);
         api_->BindBufferMemory(device_, b.buf, b.mem, 0);
         if (host_visible) api_->MapMemory(device_, b.mem, 0, size, 0, &b.mapped);
@@ -2423,6 +2486,9 @@ class VulkanDevice {
         // Translucent: premultiplied alpha (what the blend state produces);
         // fall back to inherit, then opaque, by what the surface supports.
         composite_alpha_ = vk::VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        if ((caps.supportedCompositeAlpha & vk::VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) == 0 &&   // (many Android drivers)
+            (caps.supportedCompositeAlpha & vk::VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) != 0)
+            composite_alpha_ = vk::VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
         if (transparent_) {
             if (caps.supportedCompositeAlpha & vk::VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR)
                 composite_alpha_ = vk::VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
@@ -3235,6 +3301,7 @@ class VulkanDevice {
     std::uint32_t queue_family_ = 0;
     vk::VkPhysicalDeviceMemoryProperties mem_props_{};
     char device_name_[256] = "vulkan";
+    bool integrated_ = false;   ///< its memory is the CPU's
     int  present_mode_ = 2;   // VK_PRESENT_MODE_FIFO_KHR until a swapchain exists
   public:
     /// A newer frame replaces one still queued (MAILBOX), or shows at once

@@ -49,3 +49,9 @@ platform/wayland_protocol.hpp: const_cast
 # render_to_pixels' default FontStack: one per thread, so two threads can never
 # draw through one atlas (the language guarantees it; no lock, no claim).
 mayag.hpp: thread_local
+
+# Android calls the window on its own UI thread, and takes the surface back the
+# moment that call returns: Port is the one door between that thread and the
+# program's, and surface_gone() has to WAIT until nothing draws. Vsync's thread
+# exists because Android tells the refresh only to a thread with a looper.
+platform/android_window.hpp: thread mutex atomic condvar

@@ -55,6 +55,9 @@ struct DragTravel {
 /// A drag on `node`: where the pointer is in it (`local`) and how far it has
 /// come since the press (`travel`).
 struct Dragged  { std::uint64_t node = 0; Vec2 local{}; DragTravel travel{}; };
-struct Scrolled { std::uint64_t node = 0; Vec2 local{}; Vec2 delta{}; };
+/// `ended`: the finger that dragged lifted, at `velocity` px/s (no delta).
+struct Scrolled { std::uint64_t node = 0; Vec2 local{}; Vec2 delta{}; bool ended = false; Vec2 velocity{};
+                  bool momentum = false;     ///< momentum: it glides by itself
+                  Vec2 at{}; };              ///< the finger, now, in the window: off the axis its drag keeps to as well
 
 }  // namespace mayag

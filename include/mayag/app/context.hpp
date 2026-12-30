@@ -76,6 +76,8 @@ struct Ctx {
     /// Counts hover/press/focus questions this frame, shared by every copy of
     /// the frame's Ctx; memo() uses it to see whether a subtree depends on them.
     std::uint64_t* interaction_reads = nullptr;
+    /// What the system draws over the edges (a phone's bars, its keyboard).
+    SafeArea safe{};
     void note_read() const noexcept { if (interaction_reads != nullptr) ++*interaction_reads; }
     [[nodiscard]] std::uint64_t reads() const noexcept { return interaction_reads != nullptr ? *interaction_reads : 0; }
 

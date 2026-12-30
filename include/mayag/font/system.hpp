@@ -307,6 +307,9 @@ using EnvLookup = const char* (*)(const char*);
             under("WINDIR", "\\Fonts");
             under("LOCALAPPDATA", "\\Microsoft\\Windows\\Fonts");
             break;
+        case target::os_kind::android:
+            dirs.emplace_back("/system/fonts");
+            break;
         default: {   // the free desktops and every other POSIX
             under("XDG_DATA_HOME", "/fonts");
             under("HOME", "/.local/share/fonts");

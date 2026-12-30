@@ -1,0 +1,296 @@
+// The touch widgets: what a finger can hit is big enough, on a small phone and
+// with large text; a label is readable on what it is on; and the pieces that
+// carry a gesture's meaning (swipes, the sheet, the arrow pad) settle right.
+
+#include <mayag/mayag.hpp>
+#include <mayag/widget/touch/all.hpp>
+
+#include <array>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+using namespace mayag;
+using namespace mayag::dsl;
+
+namespace {
+int failures = 0, checks = 0;
+void check(bool ok, const std::string& what) {
+    ++checks;
+    if (!ok) { ++failures; std::printf("  FAIL  %s\n", what.c_str()); }
+}
+struct Go {};
+
+std::vector<Node> rows(const Ctx& c) {
+    std::vector<Node> r;
+    r.push_back((touch_row(c, "r1", {.title = "a title much longer than any phone is wide, and then some more", .subtitle = "/a/path/just/as/long/as/the/title/above/it",
+                                     .detail = "2m", .icon = Icon::terminal, .opens = true}) | on_click(Go{})).build());
+    r.push_back(touch_row(c, "r2", {.title = "short"}).build());
+    return r;
+}
+Node screen(const Ctx& c) {
+    static const ScrollState still{}, along{};   // (one each: a state knows its axis)
+    static const TextEditState text{};
+    std::vector<Node> body, act, in, two;
+    body.push_back(touch_group(c, "Tabs", rows(c)));
+    body.push_back(touch_banner(c, "banner", {.title = "A title", .body = "and more", .action = "Do it"}));
+    body.push_back(touch_section(c, "a name longer than there is any room for on a phone", touch_status(c, "Not connected", c.theme.danger), {}, "section"));
+    act.push_back(touch_button(c, "main", "The page's action", {.icon = Icon::plus, .wide = true}).build());
+    TouchPage p{.title = "Title"};
+    p.before.push_back(touch_icon(c, "back", Icon::chevron_left, "Back").build());
+    p.after.push_back(touch_icon(c, "gear", Icon::settings, "Settings").build());
+    in.push_back(touch_field(c, "field", text, {.label = "Name"}).build());
+    two.push_back(touch_button(c, "no", "No", {.tone = TouchTone::plain}).build());
+    two.push_back(touch_button(c, "yes", "Yes").build());
+    static const SwipeState up{};
+    std::vector<Node> all;
+    all.push_back(touch_page(c, "page", still, std::move(p), std::move(body), std::move(act)));
+    all.push_back(touch_sheet(c, "sheet", up, {.title = "A question"}, std::move(in), std::move(two), Go{}));
+    all.push_back((v(spacer(), touch_keys(c, "keys", along, {{"esc"}, {"tab"}, {"ctrl", true}, {"|"}})) | width(pct(100)) | height(pct(100))).build());
+    static const TextEditState found = [] { TextEditState s; s.insert("error"); return s; }();
+    all.push_back((v(touch_find(c, "find", found, {.at = 128, .of = 1024})) | width(pct(100)) | height(pct(100)) | pad(0.0f, 12.0f)).build());
+    all.push_back(touch_grip(c, "sel", 0, {100, 300}, "Start"));
+    return (z(std::move(all)) | width(pct(100)) | height(pct(100))).build();
+}
+void targets(float wide, float text) {
+    Theme t = looks::touch();
+    t.font_size *= text;
+    const Vec2 size{wide, 740.0f};
+    Ctx c{size, 3.0f, 0.0, t, nullptr};
+    c.safe = {.edges = {40, 0, 24, 0}};
+    Node root = screen(c);
+    layout::layout_tree(root, size, layout::default_measurer());
+    const std::string at = " (" + std::to_string(static_cast<int>(wide)) + " px, text x" + std::to_string(text).substr(0, 3) + ")";
+    const auto hit = [&](std::uint64_t id, const char* what) {
+        const Node* n = root.find(id);
+        check(n != nullptr, std::string{what} + " is on the screen" + at);
+        if (n == nullptr) return;
+        const Rect f = n->frame();
+        check(f.size.y >= touch::kTarget - 0.01f || std::string_view{what} == "the pad", std::string{what} + " is " + std::to_string(f.size.y) + " px tall" + at);
+        check(f.size.x >= 44.0f, std::string{what} + " is " + std::to_string(f.size.x) + " px wide" + at);
+        check(f.origin.x >= -0.01f && f.origin.x + f.size.x <= wide + 0.01f, std::string{what} + " is inside the screen" + at);
+    };
+    for (const char* id : {"r1", "r2", "banner", "section", "main", "back", "gear", "field", "no", "yes"}) hit(node_id(id), id);
+    for (std::size_t i = 0; i < 4; ++i) hit(node_id("keys", i), "a key");
+    hit(node_id("keys", part_pad), "the pad");
+    if (const Node* p = root.find(node_id("keys", part_pad)); p != nullptr)
+        check(std::abs(p->frame().origin.x + p->frame().size.x * 0.5f - wide * 0.5f) < 0.6f, "the pad is in the middle: " + std::to_string(p->frame().origin.x + p->frame().size.x * 0.5f) + at);
+    for (const std::size_t part : {part_dec, part_inc, part_done}) hit(node_id("find", part), "a find button");
+    hit(node_id("find"), "the find field");
+    hit(node_id("sel", 0), "a grip");
+    const Node* grip = root.find(node_id("sel", 0));
+    check(grip != nullptr && std::abs(grip->frame().origin.x + grip_edge(0) - 100.0f) < 0.01f && std::abs(grip->frame().origin.y - 300.0f) < 0.01f, "a grip hangs from where it was put" + at);
+}
+void grips() {
+    GripDrag g;
+    // taken 10 px right of the edge it moves and 30 below where it hangs
+    g.begin({.local = {grip_edge(1) + 10.0f, 30.0f}}, 1, {100, 300});
+    check((g.to({.at = {110, 330}}) - Vec2{100, 300}).length() < 0.01f, "taken anywhere, a grip does not jump");
+    check((g.to({.at = {150, 250}}) - Vec2{140, 220}).length() < 0.01f, "and goes as the finger does, both ways at once");
+}
+void inks() {
+    for (const auto accent : {rgb<0xCBA6F7>, rgb<0x8839EF>, rgb<0x1E66F5>, rgb<0xA6E3A1>, rgb<0xF9E2AF>, rgb<0x101010>, rgb<0xFFFFFF>})
+        for (const Mode m : {Mode::dark, Mode::light}) {
+            const Theme t = looks::touch({.accent = accent, .mode = m});
+            check(contrast_ratio(t.on_accent, t.accent) >= 4.5f, "a filled button's label is readable on its accent");
+        }
+}
+void swipes() {
+    SwipeState s;
+    s.drag(-20, -88, 0);
+    check(!s.release(0, -88) && s.target == 0.0f, "pulled a little and let go: shut again");
+    s.put(0); s.drag(-20, -88, 0);
+    check(s.release(-900, -88) && s.target == -88.0f, "the same little pull, flicked: open");
+    int n = 0;
+    while (s.step(1.0f / 60) && n < 200) ++n;
+    check(s.at == -88.0f && n > 5 && n < 60, "...and there within a second");
+    SwipeState a = {.at = 0, .target = 100}, b = a;
+    for (int i = 0; i < 6; ++i) (void)a.step(1.0f / 60);
+    for (int i = 0; i < 12; ++i) (void)b.step(1.0f / 120);
+    check(num::abs(a.at - b.at) < 0.05f, "as far at 60 Hz as at 120");
+    SwipeState sheet;
+    check(!sheet_drag(sheet, {.delta = {0, 40}}) && sheet.at == 40.0f, "a sheet follows the finger down");
+    check(sheet_drag(sheet, {.ended = true, .velocity = {0, 4000}}) && sheet.target == kSheetAway, "flung, it goes");
+    check(!swipe_drag(s, {.delta = {0, 30}}), "a finger going up the list opens no row");
+}
+void pad() {
+    KeyPad p;
+    int x = 0;
+    for (int i = 0; i < 10; ++i) x += p.steps({.delta = {5, 0}}).x;
+    check(x == 3, "fifty px along the pad: three steps, however many moves");
+    (void)p.steps({.ended = true});
+    check(p.steps({.delta = {15, 0}}).x == 0, "a new slide starts from nothing");
+    // out to the right and there it stays
+    const auto drag = [](Vec2 d, Vec2 at) { return Scrolled{.delta = d, .at = at}; };
+    const auto rest = [](KeyPad& k, float s) { KeyPad::Steps n; for (float t = 0.0f; t < s; t += 1.0f / 60) { const auto a = k.tick(1.0f / 60); n.x += a.x; n.y += a.y; } return n; };
+    KeyPad q;
+    (void)q.steps(drag({10, 0}, {110, 100}));
+    check(rest(q, 1.0f).x == 0, "near where it came down, a resting finger moves nothing");
+    (void)q.steps(drag({}, {146, 100}));
+    check(!q.running() && rest(q, 0.1f).x == 0, "farther out it waits a moment: a quick slide is only that");
+    (void)rest(q, 0.3f);
+    const int just = rest(q, 1.0f).x;
+    check(q.running() && just >= 8 && just <= 16, "and then goes on, slowly: " + std::to_string(just) + " a second");
+    // pushed farther in small moves, as a thumb does: it never pauses, and never slows
+    int least = 99, was = 0;
+    for (int i = 0; i < 40; ++i) {
+        check(q.steps(drag({}, {146.0f + static_cast<float>(i), 100})) == KeyPad::Steps{}, "moving the stick is no step of its own");
+        was += rest(q, 0.05f).x;
+        if (i % 4 == 3) { least = std::min(least, was); was = 0; }
+    }
+    check(least >= 1, "no fifth of a second without a step while it is pushed: " + std::to_string(least));
+    (void)q.steps(drag({}, {260, 100}));
+    const int most = rest(q, 1.0f).x;
+    check(most > 5 * just && most <= 84, "all the way out it flies: " + std::to_string(most) + " a second");
+    // the middle came along: the way back is no longer than the stick is
+    (void)q.steps(drag({}, {190, 100}));
+    check(rest(q, 0.5f).x == 0 && !q.running(), "brought back, it stops");
+    (void)q.steps(drag({}, {120, 100}));
+    check(rest(q, 1.0f).x < -5, "and past the middle it goes the other way");
+    // a corner, with the drag's own axis still along x
+    (void)q.steps({.ended = true});
+    (void)q.steps(drag({10, 0}, {110, 100}));
+    (void)q.steps(drag({}, {150, 100}));
+    (void)rest(q, 0.5f);
+    (void)q.steps(drag({}, {150, 180}));
+    const auto down = rest(q, 1.0f);
+    check(down.x == 0 && down.y > 10 && down.y <= 31, "it turns down without being lifted, at a pace for lines: " + std::to_string(down.y));
+    (void)q.steps({.ended = true});
+    check(!q.held && rest(q, 1.0f).x == 0 && q.lean() == Vec2{}, "lifted, it is over");
+    // a side: tapped, held
+    check(pad_side({40, 4}) == PadSteps{1, 0} && pad_side({-40, -6}) == PadSteps{-1, 0} && pad_side({5, -18}) == PadSteps{0, -1} && pad_side({-6, 18}) == PadSteps{0, 1} && pad_side({3, 3}) == PadSteps{}, "its sides, and its middle");
+    check(q.press({60, 20}, {-1, 0}) == KeyPad::Steps{-1, 0} && rest(q, 1.0f).x <= -8, "held on a side, it goes that way at once and on");
+    const int pushed = q.made;
+    check(pushed >= 9 && q.way == PadSteps{-1, 0}, "and counts");
+}
+void ring() {
+    // fourteen keys around a pad in the middle: the first six are the ones in view
+    {
+        const Theme t = looks::touch();
+        const Ctx c{{360, 640}, 3.0f, 0.0, t, nullptr};
+        for (const std::size_t n : {std::size_t{1}, std::size_t{4}, std::size_t{6}, std::size_t{7}, std::size_t{8}, std::size_t{9}, std::size_t{14}}) {
+            const std::vector<TouchKey> caps(n, TouchKey{"x"});
+            const ScrollState none{};
+            Node bar = touch_keys(c, "k", none, caps);
+            layout::layout_tree(bar, {360, 60}, layout::default_measurer());
+            const float pad_at = bar.find(node_id("k", part_pad))->frame().origin.x;
+            std::size_t there = 0;
+            for (std::size_t i = 0; i < n; ++i) there += bar.find(node_id("k", i)) != nullptr ? 1 : 0;
+            check(there == n, "every one of " + std::to_string(n) + " keys is there once");
+            if (n < 7) continue;
+            for (std::size_t i = 0; i < 6; ++i) {
+                const float x = bar.find(node_id("k", i))->frame().origin.x;
+                check(i < 3 ? x < pad_at : x > pad_at && x < 340.0f, "key " + std::to_string(i) + " of " + std::to_string(n) + " is beside the pad: " + std::to_string(x));
+            }
+        }
+        const ScrollState near{}, far{};
+        Node both = touch_keys(c, "k", near, std::vector<TouchKey>(14, TouchKey{"x"}), {.far = &far});
+        layout::layout_tree(both, {360, 60}, layout::default_measurer());
+        check(near.max_offset.x > 40.0f && far.max_offset.x > 40.0f && std::abs(near.viewport.x - far.viewport.x) < 0.6f, "either half scrolls by itself: " + std::to_string(near.max_offset.x) + ", " + std::to_string(far.max_offset.x));
+    }
+    RingState r;
+    r.begin({380, 800});
+    check(r.pick(8) == -1, "a finger that has not moved has chosen nothing");
+    const Vec2 to[] = {{0, -60}, {42, -42}, {60, 0}, {42, 42}, {0, 60}, {-42, 42}, {-60, 0}, {-42, -42}};
+    for (int i = 0; i < 8; ++i) { r.move(Vec2{380, 800} + to[i]); check(r.pick(8) == i, "direction " + std::to_string(i) + ", clockwise from the top"); }
+    r.move({380 - 4, 800 - 60});
+    check(r.pick(8) == 0, "a little left of the top is the top");
+    r.move({380 + 10, 800 - 10});
+    check(r.pick(8) == -1 && r.pick(0) == -1, "back in the middle: nothing again");
+    r.end();
+    int n = 0;
+    for (r.shown = 1.0f; r.moving() && n < 200; ++n) r.step(1.0f / 60);
+    check(!r.seen() && n < 40, "let go, it is gone soon");
+    // wherever it is held, all of it is on the glass
+    const Theme t = looks::touch();
+    Ctx c{{320, 640}, 3.0f, 0.0, t, nullptr};
+    for (const Vec2 at : {Vec2{4, 630}, Vec2{316, 630}, Vec2{160, 20}, Vec2{316, 4}}) {
+        RingState s;
+        s.begin(at);
+        s.shown = 1.0f;
+        Node root = touch_ring(c, "ring", s, std::vector<RingItem>(8, RingItem{.cap = "x", .says = "x"}));
+        layout::layout_tree(root, c.size, layout::default_measurer());
+        const Rect f = root.children().back().frame();
+        check(f.origin.x >= 0 && f.origin.y >= 0 && f.origin.x + f.size.x <= 320.01f && f.origin.y + f.size.y <= 640.01f, "the ring is whole on the screen");
+    }
+}
+void studio() {
+    const Vec2 z{412, 915};
+    const SafeArea safe{.edges = {52, 0, 24, 0}};
+    for (const Rect part : {Rect{{0, 0}, z}, Rect{{0, 780}, {412, 135}}, Rect{{0, 52}, {412, 56}}, Rect{{0, 400}, {412, 200}}}) {
+        StudioState s;
+        s.enter(part, z);
+        check(s.app_at({100, 200}, z, safe).x == 100.0f && s.app_at({100, 200}, z, safe).y == 200.0f, "as it opens the app is where it was");
+        int n = 0;
+        for (; s.moving(z, safe) && n < 400; ++n) s.step(1.0f / 60, z, safe);
+        check(n < 90, "the camera is there within a second and a half");
+        const auto on = StudioState::stage(z, safe);
+        const Vec2 up = s.app_at({on.middle.x, on.middle.y - on.size.y * 0.5f}, z, safe), low = s.app_at({on.middle.x, on.middle.y + on.size.y * 0.5f}, z, safe);
+        check(up.y <= part.origin.y + 1.0f && low.y >= part.origin.y + part.size.y - 1.0f, "all of the part is on the stage");
+        s.leave();
+        for (n = 0; s.seen() && n < 400; ++n) s.step(1.0f / 60, z, safe);
+        check(n < 90, "...and back");
+        s.enter(part, z);
+        s.step(1.0f / 60, z, safe, 0.0f);
+        check(!s.moving(z, safe), "with no motion it is there at once");
+    }
+}
+void tuning(float wide) {
+    static const ScrollState still{}, along{};
+    const Theme t = looks::touch();
+    Ctx c{{wide, 740}, 3.0f, 0.0, t, nullptr};
+    static constexpr std::array<std::string_view, 3> names{"One", "Two", "Three"};
+    const std::vector<TouchChip> chips(7, TouchChip{.cap = "esc"});
+    const std::array<Color<Srgb>, 6> colours{};
+    std::vector<Node> rows;
+    rows.push_back(touch_slider(c, "slider", {.name = "Size", .value = "13 px", .at = 0.0f}));
+    rows.push_back(touch_hue(c, "hue", 359.0f));
+    rows.push_back(touch_switch(c, "switch", {.name = "On", .says = "a line that is long enough that it has to be broken on a small phone"}).build());
+    rows.push_back(touch_choice(c, "choice", "Which", names, 1));
+    rows.push_back(touch_swatches(c, "swatch", colours, 0));
+    rows.push_back(touch_chips(c, "chip", chips, 5));
+    StudioState s;
+    s.open = true;
+    s.shown = 1.0f;
+    Node root = touch_studio(c, "studio", (box() | width(pct(100)) | height(pct(100))).build(), s, {.sections = names, .at = 0}, still, along, std::move(rows), Go{});
+    layout::layout_tree(root, c.size, layout::default_measurer());
+    const auto hit = [&](std::uint64_t id, const std::string& what, float least) {
+        const Node* n = root.find(id);
+        check(n != nullptr, what + " is there");
+        if (n == nullptr) return;
+        const Rect f = n->frame();
+        check(f.size.y >= least - 0.01f, what + " is " + std::to_string(f.size.y) + " px tall");
+        check(f.size.x >= 44.0f && f.origin.x >= -0.01f && f.origin.x + f.size.x <= wide + 0.01f, what + " is wide enough, and on the screen");
+    };
+    for (const char* id : {"slider", "hue", "switch"}) hit(node_id(id), id, touch::kTarget);
+    for (std::size_t i = 0; i < 3; ++i) hit(node_id("choice", i), "a choice", 44.0f);
+    for (std::size_t i = 0; i < 6; ++i) hit(node_id("swatch", i), "a swatch", touch::kTarget);
+    for (std::size_t i = 0; i < 7; ++i) hit(node_id("chip", i), "a chip", touch::kTarget);
+    hit(node_id("studio", part_done), "Done", touch::kTarget);
+    check(slide_by(5, {.delta = {100, 0}}, 200, 0, 10) == 10.0f && slide_by(5, {.delta = {-20, 0}}, 200, 0, 10) == 4.0f, "a slider goes as far as the finger");
+    check(slide_by(5, {.delta = {100, 0}, .ended = true}, 200, 0, 10) == 5.0f, "...and not when it lifts");
+}
+void tiles() {
+    // what is touched on a tile is the tile, all over it
+    const Theme t = looks::touch();
+    Ctx c{{412, 740}, 3.0f, 0.0, t, nullptr};
+    TermGrid g;
+    g.cols = 20; g.rows = 3;
+    g.lines.resize(3);
+    for (auto& l : g.lines) l.cells.resize(20);
+    Node root = (v(touch_tile(c, "tile", {.title = "vim", .size = {180, 150}}, touch_screen(c, "look", g, TermTheme{}, {}))) | width(pct(100)) | height(pct(100))).build();
+    layout::layout_tree(root, c.size, layout::default_measurer());
+    const Rect f = root.find(node_id("tile"))->frame();
+    for (const Vec2 at : {Vec2{12, 12}, Vec2{90, 40}, Vec2{90, 140}}) check(Interaction::identify_control(root, f.origin + at) == node_id("tile"), "a tile takes its own touches");
+    TouchKeys two{.rows = 2};
+    check(two.height(true) > TouchKeys{}.height(true) && TouchKeys{.pad = TouchKeys::Pad::none}.height(false) == 0.0f, "no keys and no pad take no room");
+}
+}  // namespace
+
+int main() {
+    for (const float wide : {320.0f, 412.0f, 840.0f}) for (const float text : {1.0f, 1.5f}) targets(wide, text);
+    for (const float wide : {320.0f, 412.0f, 840.0f}) tuning(wide);
+    inks(); grips(); swipes(); pad(); ring(); studio(); tiles();
+    std::printf("%s  %d checks, %d failures\n", failures == 0 ? "PASS" : "FAIL", checks, failures);
+    return failures == 0 ? 0 : 1;
+}
