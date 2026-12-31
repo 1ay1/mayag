@@ -30,6 +30,7 @@
 
 #include "../core/animation.hpp"
 #include "../core/color.hpp"
+#include "../core/swipe_state.hpp"
 #include "memo.hpp"
 #include "node.hpp"
 #include "../style/state.hpp"
@@ -519,7 +520,7 @@ struct Walk {
         resolve_colors(s, sc);
         resolve_numbers(s, th);
         resolve_motion(s.transition, th);
-        if (s.transition.on()) any_transition = true;
+        if (s.transition.on() || s.glides != 0) any_transition = true;
 
         const bool disabled_here = (self & state::bit::disabled) != 0;
         const state::Mask g = s.group ? self : group_state;
@@ -638,14 +639,20 @@ class StyleMotion {
     /// Spring every transitioning node under `root`. Any number of roots per
     /// frame (the main tree, then each overlay); give each a distinct `salt`.
     void visit_root(Node& root, double dt, std::uint64_t salt = 0) {
+        // (what stands over the page is placed anew each time; and a window of another size has laid all of it out anew)
+        gliding_ = salt == 0 && pace_ > 0.0f;
+        if (gliding_) { turned_ = root.frame().size != room_; room_ = root.frame().size; }
+        ground_ = {};
         visit(root, dt, 0xCBF29CE484222325ull ^ (salt * 0x9E3779B97F4A7C15ull));
     }
+    /// How fast what glides does, the theme's motion_scale; 0: it is where it is.
+    void set_pace(float k) noexcept { pace_ = k; }
 
     [[nodiscard]] bool animating() const noexcept { return moving_; }
     [[nodiscard]] std::size_t size() const noexcept { return springs_.size(); }
     /// Where memo roots report their motion (the host's cache).
     void set_memos(MemoCache* c) noexcept { memos_ = c; }
-    void clear() { springs_.clear(); moving_ = false; }
+    void clear() { springs_.clear(); glides_.clear(); grounds_.clear(); moving_ = false; }
 
     /// The animatable state of a style, flattened to floats. Colours in
     /// Oklab (perceptual) with alpha; geometry in logical px.
@@ -698,6 +705,22 @@ class StyleMotion {
         bool  has_rest = false;
         std::uint32_t frame = 0;   ///< last frame this node was in a tree
         bool  primed = false;      ///< x/vel hold real state (built on first motion)
+    };
+
+    /// One that glides: where it is among its like, how far it is drawn from there, how much of it is in.
+    struct Glide {
+        Vec2  at{}, off{}, vel{};
+        float in = 1.0f, in_vel = 0.0f, wait = 0.0f;
+        std::uint64_t ground = 0;
+        std::uint32_t frame = 0;
+        bool  moving = false;
+    };
+    /// What its place counts from. `stood`: it was there the frame before, so what is new on it has just come.
+    struct Ground {
+        std::uint64_t  key = 0;
+        Vec2           origin{};
+        bool           stood = false;
+        std::uint32_t* news = nullptr;
     };
 
     static void put_color(float*& p, Color<Srgb> c) {
@@ -805,14 +828,64 @@ class StyleMotion {
         // next frame it's re-resolved (springs need true targets, and a
         // reused subtree holds last frame's in-between values).
         if (n.memo_key() != 0 && memos_ != nullptr) {
-            const bool before = moving_now_;
-            moving_now_ = false;
+            const bool before = moving_now_, glid = gliding_;
+            moving_now_ = gliding_ = false;   // (reused, it would hold where it was on its way)
             visit_node(n, dt, path);
+            gliding_ = glid;
             memos_->set_animating(n.memo_key(), moving_now_);
             moving_now_ = moving_now_ || before;
             return;
         }
+        const std::uint64_t who = gliding_ ? std::as_const(n).style().glides : 0;
+        const bool scrolls = gliding_ && std::as_const(n).style().layout.scroll != nullptr;
+        if (who == 0 && !scrolls) { visit_node(n, dt, path); return; }
+        const Ground on = ground_;
+        const std::uint64_t key = who != 0 ? who : path;
+        std::uint32_t news = 0;
+        ground_ = {key, n.frame().origin - (scrolls ? std::as_const(n).style().layout.scroll->offset : Vec2{}), grounds_.contains(key), &news};
         visit_node(n, dt, path);
+        grounds_[key] = frame_;
+        ground_ = on;
+        if (who != 0) glide(n, who, on, dt);
+    }
+    /// After its own springs: they are to see the style it has at rest.
+    void glide(Node& n, std::uint64_t who, const Ground& on, double dt) {
+        const Vec2 at = n.frame().origin - on.origin;
+        auto [it, fresh] = glides_.try_emplace(who);
+        Glide& g = it->second;
+        if (!fresh && g.frame == frame_) return;   // (two of one name: the first is it)
+        g.frame = frame_;
+        if (fresh) {
+            g.in = on.stood ? 0.0f : 1.0f;
+            if (on.stood && on.news != nullptr) g.wait = 0.035f * static_cast<float>(std::min(++*on.news, 9u) - 1u) / pace_;   // (one after the other)
+        } else if (turned_ || g.ground != on.key) {
+            g.off = g.vel = {};
+        } else if (const Vec2 d = g.at - at; std::abs(d.x) + std::abs(d.y) > 0.5f) {
+            g.off = g.off + d;
+        }
+        g.at = at;
+        g.ground = on.key;
+        if (g.off == Vec2{} && g.vel == Vec2{} && g.in == 1.0f && g.in_vel == 0.0f) { g.moving = false; return; }
+        float h = g.moving ? num::clamp(static_cast<float>(dt), 0.0f, 0.1f) : 1.0f / 120.0f;   // (as step() leaves rest)
+        g.moving = true;
+        spring_toward(g.off.x, g.vel.x, 17.0f * pace_, 0.18f, h);
+        spring_toward(g.off.y, g.vel.y, 17.0f * pace_, 0.18f, h);
+        if (std::abs(g.off.x) + std::abs(g.off.y) < 0.3f && std::abs(g.vel.x) + std::abs(g.vel.y) < 10.0f) g.off = g.vel = {};
+        const float waited = std::min(g.wait, h);
+        g.wait -= waited;
+        h -= waited;
+        if (h > 0.0f && (g.in != 1.0f || g.in_vel != 0.0f)) {
+            float x = g.in - 1.0f;
+            spring_toward(x, g.in_vel, 20.0f * pace_, 0.32f, h);
+            g.in = 1.0f + x;
+            if (std::abs(x) < 0.004f && std::abs(g.in_vel) < 0.08f) { g.in = 1.0f; g.in_vel = 0.0f; }
+        }
+        Style& s = n.style();
+        const float k = 0.78f + 0.22f * g.in;
+        s.transform = Affine::translation(g.off) * Affine::scaling({k, k}) * s.transform;
+        s.opacity *= num::saturate(g.in * 1.8f);
+        s.moves = true;
+        moving_now_ = true;
     }
     void visit_node(Node& n, double dt, std::uint64_t path) {
         const Style& cs = std::as_const(n).style();
@@ -944,11 +1017,19 @@ class StyleMotion {
     /// whether anything is still moving.
     void end_frame() {
         std::erase_if(springs_, [&](const auto& kv) { return kv.second.frame != frame_; });
+        std::erase_if(glides_, [&](const auto& kv) { return kv.second.frame != frame_; });
+        std::erase_if(grounds_, [&](const auto& kv) { return kv.second != frame_; });
         moving_ = moving_now_;
     }
 
   private:
     std::unordered_map<std::uint64_t, Spring1> springs_;
+    std::unordered_map<std::uint64_t, Glide> glides_;
+    std::unordered_map<std::uint64_t, std::uint32_t> grounds_;   ///< the last frame each was in
+    Ground ground_{};
+    Vec2   room_{};
+    float  pace_ = 1.0f;
+    bool   gliding_ = false, turned_ = false;
     std::uint32_t frame_ = 0;
     bool moving_ = false;
     bool moving_now_ = false;

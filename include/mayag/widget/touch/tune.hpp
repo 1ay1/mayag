@@ -83,7 +83,7 @@ template <ControlContext C>
     words.push_back((text_owned(o.name) | type(Tier::body) | fg(t.text_primary) | ellipsis | width(pct(100))).build());
     if (!o.says.empty()) words.push_back((text_owned(o.says) | type(Tier::small) | fg(t.text_secondary) | wrap_text | width(pct(100))).build());
     return h(v(std::move(words)) | gap(t.spaced(3)) | grow() | shrink() | min_size(0, 0),
-             h(box() | size(24, 24) | radius(touch::rounded(t, 12.0f)) | bg(o.on ? t.on_accent : t.text_secondary) | translate(o.on ? 20.0f : 0.0f, 0.0f) | transition())
+             h(box() | size(24, 24) | radius(touch::rounded(t, 12.0f)) | bg(o.on ? t.on_accent : t.text_secondary) | translate(o.on ? 20.0f : 0.0f, 0.0f) | transition(var::motion_emphasis))
                  | align(Align::center) | size(52, 32) | pad(4.0f) | shrink(0.0f) | radius(touch::rounded(t, 16.0f)) | bg(o.on ? t.accent : t.overlay) | transition())
          | align(Align::center) | gap(t.spaced(16)) | min_size(0, 56) | width(pct(100)) | role(a11y::Role::checkbox) | checked(o.on) | label(o.name) | id_of(id);
 }
@@ -158,7 +158,7 @@ template <ControlContext C>
     return v(h(box() | size(18, 4) | radius(2) | bg(o.accent), box() | size(10, 4) | radius(2) | bg(o.ink.fade(0.5f))) | gap(4.0f),
              spacer(), text_owned(o.name) | type(Tier::small) | semibold | fg(o.ink) | ellipsis | width(pct(100)), h(std::move(dots)) | gap(4.0f))
          | gap(t.spaced(6)) | width(0.0f) | grow() | height(84) | pad(12.0f) | radius(t.radius_small) | bg(o.paper)
-         | border(o.on ? 3.0f : 1.0f, o.on ? t.accent : t.border) | when(state::pressed, scale(0.97f)) | transition()
+         | border(o.on ? 3.0f : 1.0f, o.on ? t.accent : t.border) | when(state::pressed, scale(0.97f)) | moves | transition()
          | role(a11y::Role::button) | checked(o.on) | label(o.name) | id_of(id, part);
 }
 

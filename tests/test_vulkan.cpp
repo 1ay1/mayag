@@ -344,6 +344,18 @@ int main() {
               "no pixel differs systematically (max < 85/255)");
         check(d.frac_over8 < 0.0115,
               "fewer than 1.15% of pixels differ by more than 8/255");
+
+        // Glyphs that come later are all that is sent of the atlas then, and those before stay as they were.
+        bool same = true;
+        std::string said;
+        for (const char* more : {"@", "Qx%", "&jW~", "{}|", "gyp#"}) {
+            said += more;
+            Node t = (v(text_owned(said) | font(22) | fg(rgb<0xF2F5FA>)) | pad(16) | width(420) | height(120)).build();
+            layout::layout_tree(t, {420.0f, 120.0f}, measurer);
+            const Diff now = compare(dev, t, 420, 120, bg_color, stack.get());
+            same = same && now.mean < 0.29 && now.max < 85;
+        }
+        check(same, "glyphs added a few at a time are drawn as the CPU draws them");
     }
 
     // ── coloured text blends as CoreGraphics does ─────────────────────────
@@ -575,7 +587,7 @@ int main() {
         const auto glyph_at = [](DrawList& dl, float x, float y) {
             dl.glyph(Rect{Vec2{x, y}, Vec2{8, 12}}, Rect{Vec2{0, 0}, Vec2{0.01f, 0.01f}}, rgb<0xFFFFFF>);
         };
-        bool once = true, order = true, classes = true, told = true;
+        bool once = true, order = true, classes = true, told = true, roomy = true;
         std::size_t grouped = 0, entries = 0;
         for (int round = 0; round < 300 && once && order && classes; ++round) {
             // recordings as a painter makes them: rows of text (some on cell
@@ -650,6 +662,10 @@ int main() {
                         const std::size_t i = pl.runs[r].first + k;
                         once = once && at[i] < 0;
                         at[i] = pos++;
+                        // (what the GPU is given of the target for this run's pass holds all of it)
+                        const auto b = box(i);
+                        const auto& run = pl.runs[r];
+                        roomy = roomy && (b[2] <= b[0] || b[3] <= b[1] || (run.x0 <= b[0] && run.y0 <= b[1] && run.x1 >= b[2] && run.y1 >= b[3]));
                         // a shape never draws through the text view; a glyph only with the shapes past the last text layer
                         if (st.kind == render::PassStep::Kind::text) classes = classes && text(i);
                         else if (text(i)) { classes = classes && pl.passes() > render::FramePlanner::max_text_layer; fell = true; }
@@ -675,6 +691,7 @@ int main() {
         check(once, "with groups: every instance that shows is drawn exactly once");
         check(order, "with groups: of two instances that overlap, the later draws later (300 random frames)");
         check(classes, "with groups: glyphs in text passes, shapes in shape passes");
+        check(roomy, "with groups: what a run draws is in what it says it covers");
         check(told, "with groups: a plan that draws a glyph with the shapes says so (fell_back: no boxes for that frame)");
 
         // a terminal: every row replayed, each its backgrounds then its text -- still two passes
@@ -690,6 +707,17 @@ int main() {
         term.fill_rect(Rect{Vec2{0, 0}, Vec2{800, 640}}, rgb<0x1E1E2E>);
         for (int r = 0; r < 40; ++r) term.replay(rows[static_cast<std::size_t>(r)], Vec2{0.0f, static_cast<float>(r) * 16.0f});
         check(term.groups().size() == 40 && planner.plan(term, 800, 640, true).passes() == 2, "a screen of replayed rows: 40 lines, two passes");
+
+        // a header whose words have a shape over them, above a page: that third pass is the header's, and says so
+        DrawList page;
+        page.fill_rect(Rect{Vec2{0, 0}, Vec2{800, 640}}, rgb<0x1E1E2E>);
+        glyph_at(page, 20.0f, 10.0f);
+        page.fill_rect(Rect{Vec2{18, 14}, Vec2{12, 2}}, rgb<0xFF0000>);
+        for (int c = 0; c < 90; ++c) glyph_at(page, 20.0f + static_cast<float>(c) * 8.0f, 300.0f);
+        const auto& three = planner.plan(page, 800, 640, true);
+        bool above = three.passes() == 3;
+        for (std::uint32_t r = three.steps.back().runs_begin; r < three.steps.back().runs_end; ++r) above = above && three.runs[r].y1 < 32.0f;
+        check(above, "a pass over a header's words reaches no further than the header");
     }
 
     // ── what a list knows of itself: spans, and the storage it was in ────
@@ -997,7 +1025,7 @@ int main() {
                 still = !same_list || ga == glast;
                 if (same_list) ++skipped;
                 // and the boxes it tells the compositor hold every pixel that changed
-                const bool some = render::damage(away, last_away, changed, W, H, boxes);
+                const bool some = render::damage(away, last_away, changed, W, H, boxes, t % 3 == 0 ? 8 : backend::VulkanDevice::kParts);
                 parts = parts && in_part.render_offscreen(away, W, H, clear, gp, some ? &boxes : nullptr) && gp == ga;
                 if (some) {
                     ++boxed;
@@ -1023,6 +1051,54 @@ int main() {
         check(still && skipped > 0, "lists that are the same draw the same picture");
         check(bounded && boxed > 20 && retyped > 10, "damage holds every pixel that differs from the frame before");
         check(parts, "a frame drawn in part, over the one before, is the frame drawn whole");
+
+        // letters that rain: in every row one comes, one goes or one is another
+        // colour, over a paper seen through, and the row is recorded anew
+        backend::VulkanDevice rain;
+        rain.set_partial(true);
+        bool same_rain = rain.init_offscreen(), all_told = true;
+        double most_drawn = 0.0;
+        constexpr int kRows = H / 16, kCols = W / 16;
+        std::vector<std::vector<int>> cells(kRows, std::vector<int>(kCols, 0));
+        std::vector<std::shared_ptr<DrawList::Recording>> under(kRows), text(kRows);
+        DrawList now, was;
+        now.keep_away(true);
+        was.keep_away(true);
+        for (int t = 0; t < 60 && same_rain; ++t) {
+            now.clear();
+            now.fill_rect(Rect{Vec2{0, 0}, Vec2{static_cast<float>(W), static_cast<float>(H)}}, rgb<0x1E1E2E>);
+            for (int r = 0; r < kRows; ++r) {
+                auto& row = cells[static_cast<std::size_t>(r)];
+                if (rnd(4) != 0) { int& c = row[static_cast<std::size_t>(rnd(kCols))]; c = c == 0 ? 1 + rnd(4) : rnd(5); }
+                const auto paint = [&](std::shared_ptr<DrawList::Recording>& into, auto&& body) {
+                    DrawList scratch;
+                    body(scratch);
+                    into = std::make_shared<DrawList::Recording>();
+                    scratch.record_since(0, scratch.clip(), *into, ++rec_ids);
+                };
+                if (t == 0) paint(under[static_cast<std::size_t>(r)], [&](DrawList& dl) { dl.fill_rect(Rect{Vec2{0, 0}, Vec2{static_cast<float>(W), 16}}, rgb<0x45475A>.fade(0.5f)); });
+                paint(text[static_cast<std::size_t>(r)], [&](DrawList& dl) {
+                    for (int c = 0; c < kCols; ++c)
+                        if (const int k = row[static_cast<std::size_t>(c)]; k != 0) dl.fill_rect(Rect{Vec2{static_cast<float>(c) * 16.0f + 2.25f, 3}, Vec2{6, 10}}, inks[k - 1].fade(0.8f), Corners{1.5f});
+                });
+            }
+            for (auto* half : {&under, &text})
+                for (int r = 0; r < kRows; ++r)
+                    if (!(*half)[static_cast<std::size_t>(r)]->instances.empty()) now.replay((*half)[static_cast<std::size_t>(r)], Vec2{0, static_cast<float>(r) * 16.0f});
+            now.diff(was, changed);
+            const bool some = t > 0 && render::damage(now, was, changed, W, H, boxes, backend::VulkanDevice::kParts);
+            if (t > 0) {
+                all_told = all_told && some;
+                double px = 0;
+                for (const auto& bx : boxes) px += static_cast<double>(bx.x1 - bx.x0) * (bx.y1 - bx.y0);
+                most_drawn = std::max(most_drawn, px / (static_cast<double>(W) * H));
+            }
+            same_rain = dev.render_offscreen(now, W, H, clear, ga) && rain.render_offscreen(now, W, H, clear, gp, some ? &boxes : nullptr) && gp == ga;
+            was.swap_commands(now);
+        }
+        check(same_rain, "rain drawn letter by letter, over the frame before, is the frame drawn whole");
+        std::printf("       at most %.3f of the target drawn in a frame of it\n", most_drawn);
+        check(all_told && most_drawn < 0.12, "...and what is drawn of it is the letters that changed, not the screen");
     }
 
     std::printf("\n%s  %d checks, %d failures\n",

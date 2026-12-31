@@ -124,6 +124,7 @@ class Port : public Native {
         Native::drop(std::exchange(surface_, nullptr));
         const auto mine = ++generation_;
         this->wake();
+        if (!held_) return;   // the program has not come as far as to take one: it answers nobody yet
         // (bounded: the window drawing holds a reference of its own, so a late
         // frame draws on an abandoned surface, which is an error and no crash)
         came_.wait_for(lk, std::chrono::seconds{1}, [&] { return settled_ >= mine || closed_; });
@@ -166,13 +167,15 @@ class Port : public Native {
         return now_locked();
     }
     void settled(std::uint64_t generation) {
-        { std::lock_guard lk{mu_}; settled_ = generation; }
+        { std::lock_guard lk{mu_}; settled_ = generation; held_ = given_; }
         came_.notify_all();
     }
 
   private:
     [[nodiscard]] Now now_locked() {
         Native::keep(surface_);
+        given_ = surface_ != nullptr;
+        held_ = held_ || given_;
         return Now{surface_, generation_, px_w_, px_h_, dpi_, closed_, safe_};
     }
 
@@ -184,6 +187,7 @@ class Port : public Native {
     int            px_w_ = 0, px_h_ = 0;
     float          dpi_ = 1.0f;
     bool           closed_ = false;
+    bool           given_ = false, held_ = false;   ///< the last take had a surface; the program may be drawing on one
     Px             safe_{};
 };
 

@@ -43,7 +43,16 @@ struct DrawRun {
     std::uint32_t first = 0;
     std::uint32_t count = 0;
     std::uint32_t batch = 0;
+    /// What it draws is all in here (one that says nothing: anywhere).
+    float x0 = 0, y0 = 0, x1 = 1e9f, y1 = 1e9f;
+    /// It bit by bit (FramePlan::pieces), for who draws only some places of
+    /// the target: a screen of text is one run, and each line of it is not
+    /// everywhere. None: it is not known by less than all of it.
+    std::uint32_t pieces_begin = 0, pieces_end = 0;
 };
+
+/// The next `count` instances of a run, and what holds what they draw.
+struct RunPiece { std::uint32_t count = 0; float x0 = 0, y0 = 0, x1 = 0, y1 = 0; };
 
 /// One step of the frame: a pass of shapes, a pass of text (drawn through
 /// the encoded view), or a backdrop capture of the region `capture_instance`
@@ -58,6 +67,7 @@ struct PassStep {
 struct FramePlan {
     std::vector<PassStep> steps;
     std::vector<DrawRun>  runs;
+    std::vector<RunPiece> pieces;
     /// Some text ran out of layers (FramePlanner::max_text_layer) and is
     /// drawn with the shapes, in their blend. WHICH text depends on how the
     /// list is grouped, not only on what is in it: the same instances as
@@ -66,7 +76,7 @@ struct FramePlan {
     /// lists (render::damage) -- whoever presents boxes presents all of a
     /// frame planned anew with this set, or after one that had it.
     bool fell_back = false;
-    void clear() { steps.clear(); runs.clear(); fell_back = false; }
+    void clear() { steps.clear(); runs.clear(); pieces.clear(); fell_back = false; }
     [[nodiscard]] std::size_t passes() const noexcept {
         std::size_t n = 0;
         for (const auto& s : steps) n += s.kind != PassStep::Kind::capture;
@@ -135,6 +145,12 @@ class FramePlanner {
 
   private:
     struct Box { float x0 = 0, y0 = 0, x1 = 0, y1 = 0; };
+    /// What holds both (one with nothing in it adds nothing).
+    [[nodiscard]] static Box both(const Box& a, const Box& b) noexcept {
+        if (a.x1 <= a.x0 || a.y1 <= a.y0) return b;
+        if (b.x1 <= b.x0 || b.y1 <= b.y0) return a;
+        return {std::min(a.x0, b.x0), std::min(a.y0, b.y0), std::max(a.x1, b.x1), std::max(a.y1, b.y1)};
+    }
 
     /// Everything plan() reads of a list, into sig_next_: the target, the
     /// batches, and what is placed as one (plan_segment's own rule: a group
@@ -323,9 +339,9 @@ class FramePlanner {
                 const auto put = [&](std::uint16_t l) {
                     if (!pieces_.empty()) {
                         Piece& p = pieces_.back();
-                        if (p.layer == l && p.batch == b && p.first + p.count == i) { p.count += count; return; }
+                        if (p.layer == l && p.batch == b && p.first + p.count == i && p.count < piece_from) { p.count += count; p.in = both(p.in, r); return; }
                     }
-                    pieces_.push_back(Piece{i, count, b, l});
+                    pieces_.push_back(Piece{i, count, b, l, r});
                 };
                 if (r.x1 <= r.x0 || r.y1 <= r.y0) { put(text ? 1 : 0); continue; }
                 if (!text && pane_area > 0 && r.x0 >= pane.x0 && r.y0 >= pane.y0 && r.x1 <= pane.x1 && r.y1 <= pane.y1) {
@@ -446,18 +462,28 @@ class FramePlanner {
             const auto runs_begin = static_cast<std::uint32_t>(plan_.runs.size());
             for (const Piece& p : pieces_) {
                 if (p.layer != L) continue;
+                const auto piece = static_cast<std::uint32_t>(plan_.pieces.size());
+                plan_.pieces.push_back(RunPiece{p.count, p.in.x0, p.in.y0, p.in.x1, p.in.y1});
                 if (plan_.runs.size() > runs_begin) {
                     DrawRun& last = plan_.runs.back();
-                    if (last.batch == p.batch && last.first + last.count == p.first) { last.count += p.count; continue; }
+                    if (last.batch == p.batch && last.first + last.count == p.first) {
+                        const Box in = both(Box{last.x0, last.y0, last.x1, last.y1}, p.in);
+                        last.count += p.count;
+                        last.x0 = in.x0; last.y0 = in.y0; last.x1 = in.x1; last.y1 = in.y1;
+                        last.pieces_end = piece + 1;
+                        continue;
+                    }
                 }
-                plan_.runs.push_back(DrawRun{p.first, p.count, p.batch});
+                plan_.runs.push_back(DrawRun{p.first, p.count, p.batch, p.in.x0, p.in.y0, p.in.x1, p.in.y1, piece, piece + 1});
             }
             close_step((L & 1u) ? PassStep::Kind::text : PassStep::Kind::shapes, runs_begin);
         }
     }
 
-    /// Instances placed together: [first, first + count) of one batch, on one layer.
-    struct Piece { std::uint32_t first, count, batch; std::uint16_t layer; };
+    /// Instances placed together: [first, first + count) of one batch, on one
+    /// layer. One of this many takes no more.
+    static constexpr std::uint32_t piece_from = 32;
+    struct Piece { std::uint32_t first, count, batch; std::uint16_t layer; Box in; };
     struct Entry { Box b; std::uint16_t layer; };
     /// A tile: the entries that reach it (a chain through links_, the latest
     /// first), the layer of the last that covered it whole (-1: none; the

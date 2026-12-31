@@ -293,7 +293,7 @@ vertex Varyings mayag_vertex(uint vid [[vertex_id]],
                              constant float2& viewport [[buffer(1)]]) {
     const device Instance& I = instances[iid];
     // Shadows need the quad grown so the blur is not clipped at the edge.
-    float pad = (I.kind == 6u && (I.flags & 32u) == 0u) ? I.params.x * 3.0 + 2.0 : 1.0;
+    float pad = (I.kind == 6u && (I.flags & 32u) == 0u) ? I.params.x + 1.0 : 1.0;
     float2 corner = float2((vid << 1) & 2, vid & 2) * 0.5;
     float2 centre = I.rect.xy + I.rect.zw * 0.5;
     return mg_vary(I, centre + (corner * 2.0 - 1.0) * (I.rect.zw * 0.5 + float2(pad)), viewport);

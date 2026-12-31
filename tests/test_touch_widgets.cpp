@@ -212,6 +212,7 @@ void pad() {
     }
 }
 /// How things come and go.
+const ScrollState& list_at_rest() { static const ScrollState s; return s; }
 void presence() {
     Presence p;
     p.go(true);
@@ -248,6 +249,15 @@ void presence() {
     const Rect small = frame(0.0f), big = frame(1.0f);
     check(std::abs(small.origin.x - 180) < 0.1f && std::abs(small.size.x - 160) < 0.1f && std::abs(small.size.y - 150) < 0.1f, "at first it is the card");
     check(std::abs(big.origin.x) < 0.1f && std::abs(big.size.y - 800) < 0.1f, "at last the screen");
+    for (const bool lit : {false, true}) {
+        Node whole = (v(box() | size(360, 100)) | width(pct(100)) | height(pct(100)) | bg(colors::white)).build();
+        if (lit) whole = z(std::move(whole), box() | width(pct(100)) | height(pct(100))).build();
+        const Node n_ = touch_grow((box() | size(360, 800)).build(), std::move(whole), 0.5f, {.from = {{180, 300}, {160, 150}}, .screen = {360, 800}, .corner = 20});
+        const Node& card = n_.children().back();
+        const Node& in_ = card.children().front().children().front();
+        check(card.style().fill.color == colors::white && card.style().fill.visible() && card.style().corners.tl > 10.0f, "on its way the card has corners, and the ground in them is its own");
+        check(!in_.style().fill.visible() && !(lit && in_.children().front().style().fill.visible()), "...and nobody's square one lies over it");
+    }
     // painted at rest and moved is where it would have been painted
     const Ctx cc{{400, 400}, 1.0f, 0.0, t, nullptr};
     const auto ink = [&](bool moving) {
@@ -267,6 +277,97 @@ void presence() {
     bool same = there.size() == moved.size() && !there.empty();
     for (std::size_t i = 0; same && i < there.size(); ++i) same = std::abs(there[i] - moved[i]) < 0.01f;
     check(same, "what moves is the same picture, scaled: " + std::to_string(there.size()) + " and " + std::to_string(moved.size()) + " numbers");
+    // ...and so is what moves within it: the hot one of a ring that comes in
+    const auto twice = [&](bool moving) {
+        auto inner = v(box() | size(60, 40) | radius(9) | bg(colors::white) | border(2.0f, colors::black), Node(icon(cc, Icon::search, 40.0f, colors::white))) | size(100, 100) | absolute(20.0f, 20.0f) | scale(1.25f);
+        Node in_ = moving ? z(std::move(inner) | moves).build() : z(std::move(inner)).build();
+        auto outer = v(std::move(in_)) | size(200, 200) | absolute(0.0f, 0.0f) | transform(Affine::translation({30, 20}) * Affine::scaling({0.5f, 0.5f}));
+        Node n_ = moving ? z(std::move(outer) | moves).build() : z(std::move(outer)).build();
+        n_.style().layout.width = px(400); n_.style().layout.height = px(400);
+        layout::layout_tree(n_, {400, 400}, layout::default_measurer());
+        DrawList dl;
+        render::paint(n_, dl, {});
+        std::vector<float> all;
+        for (const auto& i : dl.instances()) for (const float x : {static_cast<float>(i.kind), i.rect.x, i.rect.y, i.rect.z, i.rect.w, i.radii.x, i.params.x}) all.push_back(x);
+        return all;
+    };
+    const auto flat = twice(false), deep = twice(true);
+    same = flat.size() == deep.size() && !flat.empty();
+    for (std::size_t i = 0; same && i < flat.size(); ++i) same = std::abs(flat[i] - deep[i]) < 0.01f;
+    check(same, "a move within a move is the same picture");
+}
+/// What starts at a tap starts at once, and what lands has some weight.
+void pushes() {
+    Presence soft, quick;
+    soft.go(true); quick.go(true, 7.0f); quick.go(true, 7.0f);
+    check(quick.velocity == 7.0f, "told twice, it is pushed once");
+    (void)soft.step(1.0f / 60); (void)quick.step(1.0f / 60);
+    check(quick.at > 2.0f * soft.at && quick.at < 0.3f, "pushed, its first frame is seen: " + std::to_string(quick.at) + " and not " + std::to_string(soft.at));
+    float most = 0.0f;
+    for (int i = 0; i < 200 && quick.step(1.0f / 60); ++i) most = std::max(most, quick.at);
+    check(quick.settled() && most <= 1.0f, "and it goes past nothing");
+    Presence land;
+    land.put(true); land.go(false, 7.0f);
+    float least = 1.0f;
+    int n = 0;
+    for (; n < 200 && land.step(1.0f / 60, 1.0f, 0.26f); ++n) least = std::min(least, land.at);
+    check(land.gone() && n < 60 && least < -0.01f && least > -0.06f, "with a bounce it falls a little past, and rests within the second: " + std::to_string(least) + ", " + std::to_string(n) + " frames");
+    Presence a, b;
+    a.go(true, 7.0f); b.go(true, 7.0f);
+    for (int i = 0; i < 9; ++i) (void)a.step(1.0f / 60, 1.0f, 0.3f);
+    for (int i = 0; i < 18; ++i) (void)b.step(1.0f / 120, 1.0f, 0.3f);
+    check(std::abs(a.at - b.at) < 0.001f, "a bounce is the same at 60 Hz and at 120");
+    SwipeState sheet;
+    sheet.put(kSheetAway); sheet.go(0.0f, 9.0f);
+    float up = 0.0f;
+    for (int i = 0; i < 200 && sheet.step(1.0f / 60, 420.0f, 0.24f); ++i) up = std::min(up, sheet.at);
+    check(sheet.at == 0.0f && up < -2.0f && up > -kSheetSpare, "a sheet comes up past its place by less than it has to spare: " + std::to_string(up));
+}
+/// One goes, the rest close up; one comes, and grows in.
+void gliding() {
+    const Theme t = looks::touch();
+    const Ctx c{{360, 800}, 3.0f, 0.0, t, nullptr};
+    StyleMotion m;
+    struct Seen { float x, y, scale, opacity; };
+    const auto frame = [&](std::vector<std::string> ids, std::string_view of, float wide = 360.0f, float above = 0.0f) {
+        std::vector<Node> tiles, in;
+        for (const std::string& id : ids) tiles.push_back(touch_tile_new(c, id, id, {150, 100}).build());
+        in.push_back(touch_tiles(c, 2, std::move(tiles)));
+        ScrollState list;
+        list.offset.y = above;
+        Node root = (v(touch_section(c, "one", (box() | size(1, 1)).build(), std::move(in)), box() | size(10, 3000) | shrink(0.0f)) | scroll(list) | size(wide, 800) | id_of("list")).build();
+        cascade_static(root, t, {wide, 800});
+        layout::layout_tree(root, {wide, 800}, layout::default_measurer());
+        m.apply(root, 1.0 / 60);
+        const Node* n = std::as_const(root).find(node_id(of));
+        return n == nullptr ? Seen{} : Seen{n->style().transform.tx, n->style().transform.ty, n->style().transform.a, n->style().opacity};
+    };
+    const auto still = [](const Seen& s) { return s.x == 0.0f && s.y == 0.0f && s.scale == 1.0f && s.opacity == 1.0f; };
+    check(still(frame({"a", "b", "c"}, "a")) && !m.animating(), "a page that has just come stands still");
+    check(still(frame({"a", "b", "c"}, "c", 360.0f, 240.0f)) && !m.animating(), "scrolled, nothing on it glides");
+    const Seen b0 = frame({"b", "c"}, "b");   // (a is ended)
+    check(m.animating() && b0.x > 120.0f && b0.x < 163.0f && b0.y == 0.0f, "one goes: the next sets out from where it was: " + std::to_string(b0.x));
+    const Seen c0 = frame({"b", "c"}, "c");
+    check(c0.x < 0.0f && c0.y > 0.0f, "the first of a row goes up to the end of the one above");
+    int n = 0;
+    float past = 0.0f;
+    while (m.animating() && n < 200) { past = std::min(past, frame({"b", "c"}, "b").x); ++n; }
+    check(n > 8 && n < 60 && past > -8.0f && still(frame({"b", "c"}, "b")), "and is there within the second: " + std::to_string(n) + " frames");
+    const Seen d0 = frame({"b", "c", "d"}, "d");
+    check(m.animating() && d0.scale < 0.9f && d0.opacity < 0.5f, "a new one grows in");
+    float big = 0.0f;
+    for (n = 0; m.animating() && n < 200; ++n) big = std::max(big, frame({"b", "c", "d"}, "d").scale);
+    check(n < 60 && big > 1.001f && big < 1.05f && still(frame({"b", "c", "d"}, "d")), "past its size by a little, and rests: " + std::to_string(big));
+    (void)frame({"b", "c", "d"}, "d", 500.0f);
+    check(!m.animating(), "a screen that is turned lays all out anew: nothing glides");
+    m.set_pace(0.0f);
+    check(still(frame({"c", "d"}, "c", 500.0f)) && !m.animating(), "and where nothing is to move, nothing does");
+    // a page's rows come after it
+    std::vector<Node> rows;
+    for (const char* id : {"r1", "r2", "r3"}) rows.push_back((box() | size(100, 40) | id_of(id)).build());
+    const Node page = touch_page(c, "page", list_at_rest(), {.title = "Page", .large = false, .there = 0.5f}, std::move(rows));
+    const auto off = [&](const char* id) { return page.find(node_id(id))->style().transform.tx; };
+    check(off("r1") > 0.0f && off("r2") > off("r1") && off("r3") > off("r2"), "each a little after the one above");
 }
 /// A list pulled past its end gives, is drawn so, and comes back.
 void past_the_end() {
@@ -500,6 +601,44 @@ void tiles() {
     layout::layout_tree(root, c.size, layout::default_measurer());
     const Rect f = root.find(node_id("tile"))->frame();
     for (const Vec2 at : {Vec2{12, 12}, Vec2{90, 40}, Vec2{90, 140}}) check(Interaction::identify_control(root, f.origin + at) == node_id("tile"), "a tile takes its own touches");
+    {   // the light of one that prints reaches no other: over the words of the next it would be drawn in a pass of its own
+        std::vector<Node> two_;
+        for (const char* id : {"one", "other"}) two_.push_back(touch_tile(c, id, {.title = "vim", .stir = 1.0f, .size = {180, 150}}, touch_screen(c, id, g, TermTheme{}, {})).build());
+        Node n = touch_tiles(c, 2, std::move(two_));
+        layout::layout_tree(n, c.size, layout::default_measurer());
+        DrawList dl;
+        render::paint(n, dl, {});
+        const Rect other = n.find(node_id("other"))->frame();
+        bool lit = false, apart = true;
+        for (const auto& i : dl.instances()) {
+            if (i.kind != static_cast<std::uint32_t>(ShapeKind::shadow) || i.rect.x >= other.left()) continue;
+            lit = true;
+            apart = apart && i.rect.x + i.rect.z + ink_pad(i) <= other.left();
+        }
+        check(lit && apart, "the light of a tile ends short of the one beside it");
+    }
+    {   // a line as wide as it gets ends within the tile's round corner
+        for (auto& l : g.lines) for (auto& cell_ : l.cells) { cell_.text = "x"; cell_.bg = 0xff0000; cell_.default_bg = false; }
+        Node n = touch_tile(c, "wide", {.title = "vim", .size = {60, 150}}, touch_screen(c, "wide look", g, TermTheme{}, {})).build();
+        layout::layout_tree(n, c.size, layout::default_measurer());
+        DrawList dl;
+        render::paint(n, dl, {});
+        const float r = t.radius_medium - 1.0f, wide = n.frame().size.x;
+        int seen = 0;
+        std::string said;
+        bool within = true;
+        for (const auto& b : dl.batches())
+            for (std::uint32_t i = 0; i < b.count; ++i) {
+                const auto& x = dl.instances()[b.first + i];
+                if (x.color.x < 0.5f || x.color.y > 0.3f || x.color.z > 0.3f || x.rect.y > r) continue;
+                ++seen;
+                const float right = std::min(x.rect.x + x.rect.z, b.clip.right()), up = r + 1.0f - x.rect.y, most = wide - r - 1.0f + std::sqrt(std::max(r * r - up * up, 0.0f)) + 0.5f;
+                said += "  y " + std::to_string(x.rect.y) + " to " + std::to_string(right) + " of " + std::to_string(most);
+                within = within && right <= most;
+            }
+        check(seen > 0 && within, "what a card shows ends within its corners:" + said);
+    }
+    check(touch_tile(c, "a", {.title = "a"}, box().build()).build().style().moves && touch_tile_new(c, "b", "New", {100, 100}).build().style().moves, "a pressed tile is the picture it was, smaller");
     TouchKeys two{.rows = 2};
     check(two.height(true) > TouchKeys{}.height(true) && TouchKeys{.pad = TouchKeys::Pad::none}.height(false) == 0.0f, "no keys and no pad take no room");
 }
@@ -509,7 +648,7 @@ int main() {
     for (const float wide : {320.0f, 412.0f, 840.0f}) for (const float text : {1.0f, 1.5f}) targets(wide, text);
     for (const float wide : {320.0f, 412.0f, 840.0f}) tuning(wide);
     reading(576, 390, 3); reading(360, 600, 4); reading(320, 200, 2); low();
-    inks(); presence(); past_the_end(); scrollbars(); grips(); swipes(); pad(); ring(); studio(); tiles();
+    inks(); presence(); pushes(); gliding(); past_the_end(); scrollbars(); grips(); swipes(); pad(); ring(); studio(); tiles();
     std::printf("%s  %d checks, %d failures\n", failures == 0 ? "PASS" : "FAIL", checks, failures);
     return failures == 0 ? 0 : 1;
 }

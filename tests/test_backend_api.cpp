@@ -272,8 +272,9 @@ static int check_metal_mirrors() {
     }
     // The vertex quad pad: kernel::quad_pad, spelled with the same numbers.
     const std::string pad = "(I.kind == " + std::to_string(k::KIND_SHADOW) + "u && (I.flags & " +
-                            std::to_string(k::FLAG_INSET) + "u) == 0u) ? I.params.x * 3.0 + 2.0 : 1.0";
-    if (msl.find(pad) == std::string_view::npos || k::quad_pad(k::KIND_SHADOW, 0u, 4.0f) != 14.0f ||
+                            std::to_string(k::FLAG_INSET) + "u) == 0u) ? I.params.x + 1.0 : 1.0";
+    if (msl.find(pad) == std::string_view::npos || k::quad_pad(k::KIND_SHADOW, 0u, 4.0f) != 5.0f ||
+        k::shadow_coverage(k::quad_pad(k::KIND_SHADOW, 0u, 4.0f) - 1.0f, 4.0f) != 0.0f ||   // (nothing of it is past its quad)
         k::quad_pad(k::KIND_GLYPH, 0u, 4.0f) != 1.0f) {
         std::printf("  FAIL  Metal shader's quad pad differs from kernel::quad_pad\n");
         ++bad;

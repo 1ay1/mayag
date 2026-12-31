@@ -41,12 +41,12 @@ namespace sheets {
 
         x.button = look(
             pad(0.0f, var::space(2.5f)), radius(var::radius_lg), bg(var::surface_raised), fg(var::text_primary),
-            pressed(bg(var::overlay), scale(0.97f)),
+            pressed(bg(var::overlay), scale(0.96f)),
             focus_visible(border(var::line_focus, var::focus_ring)),
-            when(state::disabled, opacity(0.4f)), transition());
-        x.primary = extend(x.button, bg(var::accent), fg(var::on_accent), pressed(bg(var::accent_active), scale(0.97f)));
-        x.danger  = extend(x.button, bg(var::danger), fg(var::on_danger), pressed(opacity(0.8f), scale(0.97f)));   // (solid: what cannot be undone is not whispered)
-        x.ghost   = extend(x.button, bg(var::surface_raised.fade(0.0f)), fg(var::accent), pressed(bg(var::accent.fade(0.14f)), scale(0.97f)));
+            when(state::disabled, opacity(0.4f)), transition(var::motion_emphasis), moves);   // (`moves`: pressed, its words are not drawn anew at every size on the way)
+        x.primary = extend(x.button, bg(var::accent), fg(var::on_accent), pressed(bg(var::accent_active), scale(0.96f)));
+        x.danger  = extend(x.button, bg(var::danger), fg(var::on_danger), pressed(opacity(0.8f), scale(0.96f)));   // (solid: what cannot be undone is not whispered)
+        x.ghost   = extend(x.button, bg(var::surface_raised.fade(0.0f)), fg(var::accent), pressed(bg(var::accent.fade(0.14f)), scale(0.96f)));
 
         x.card  = look(bg(var::surface), radius(var::radius_lg));
         x.panel = look(bg(var::surface), radius(var::radius_lg), shadow(40.0f, colors::black.fade(0.34f), {0.0f, 8.0f}, -4.0f));
@@ -57,9 +57,9 @@ namespace sheets {
                       when(state::selected, bg(var::accent.fade(0.14f))),
                       when(state::disabled, opacity(0.4f)), transition());
         x.icon_button = look(radius(var::radius_full), bg(var::surface_raised.fade(0.0f)), fg(var::text_primary),
-                             pressed(bg(var::surface_raised), scale(0.92f)),
+                             pressed(bg(var::surface_raised), scale(0.88f)),
                              when(state::selected, bg(var::accent.fade(0.16f)), fg(var::accent)),
-                             when(state::disabled, opacity(0.4f)), transition());
+                             when(state::disabled, opacity(0.4f)), transition(var::motion_emphasis), moves);
         x.segment = look(radius(var::radius_md), bg(var::surface_raised.fade(0.0f)), fg(var::text_secondary),
                          when(state::checked, bg(var::surface_raised), fg(var::text_primary)), transition());
         return x;
@@ -150,6 +150,7 @@ namespace looks {
         t.on_accent = contrast_ratio(light, t.accent) > contrast_ratio(colors::black, t.accent) ? light : colors::black;
     t.on_danger = contrast_ratio(colors::white, t.danger) > contrast_ratio(colors::black, t.danger) ? colors::white : colors::black;
     t.sheet = &sheets::touch();
+    t.motion_emphasis = {480.0f, 28.0f};   // (what a finger lets go of springs back at once, and once)
     return t;
 }
 /// ...in one of mayag's looks; a square one has no corners whatever the seed says.

@@ -5,12 +5,21 @@
 // Cocoa window, so they are tested here, headless, on every platform --
 // not only on the machine that has the backend.
 
+#include <mayag/core/diag.hpp>
 #include <mayag/platform/keys.hpp>
 #include <mayag/platform/photon.hpp>
 #include <mayag/platform/compositor_queue.hpp>
+#include <mayag/platform/phone.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <thread>
 
 using namespace mayag;
 using namespace mayag::platform;
@@ -217,12 +226,110 @@ void test_photon() {
     }
 }
 
+/// A phone's surface that knows who has it, and whether it is still the system's to lend.
+struct Lent { std::atomic<int> held{0}; std::atomic<bool> gone{false}; };
+struct Lends {
+    using Surface = Lent*;
+    static void keep(Surface s) { if (s != nullptr) ++s->held; }
+    static void drop(Surface s) { if (s != nullptr) --s->held; }
+    void wake() noexcept { ++woken; woken.notify_all(); }
+    std::atomic<int> woken{0};
+};
+
+void test_phone_port() {
+    using Port = phone::Port<Lends>;
+    using Clock = std::chrono::steady_clock;
+    {   // the app is left before the program has come to its first surface
+        Port port;
+        Lent s;
+        port.surface(&s, 10, 10, 1.0f);
+        const auto from = Clock::now();
+        port.surface_gone();
+        check(Clock::now() - from < std::chrono::milliseconds{500}, "a surface nobody took is given back without a wait");
+        check(s.held == 0, "...and nobody has it");
+    }
+    {   // two threads: what is pushed comes once and in order, and nothing is drawn on after it is given back
+        Port port;
+        constexpr int kTurns = 400, kEach = 5;
+        std::vector<Lent> all(kTurns);
+        std::atomic<bool> late{false}, there{false};
+        int got = 0;
+        bool ordered = true;
+        std::thread program{[&] {
+            auto now = port.wait_surface();
+            there = true;
+            there.notify_all();
+            Lent* on = nullptr;
+            std::uint64_t generation = 0;
+            std::vector<Port::In> in;
+            for (;;) {
+                if (now.generation != generation) {
+                    Port::drop(std::exchange(on, now.surface));
+                    generation = now.generation;
+                    port.settled(generation);
+                } else Port::drop(now.surface);
+                for (const auto& e : in) ordered = ordered && std::get<TouchInput>(e).id == got++;
+                if (now.closed) break;
+                if (on != nullptr && on->gone) late = true;   // (a frame)
+                const int seen = port.woken;
+                in.clear();
+                now = port.take(in);
+                if (now.generation == generation && in.empty() && !now.closed) {
+                    Port::drop(now.surface);
+                    port.woken.wait(seen);
+                    now = port.take(in);
+                }
+            }
+            Port::drop(on);
+        }};
+        int n = 0;
+        bool quick = true;
+        for (Lent& s : all) {
+            port.surface(&s, 10, 10, 1.0f);
+            there.wait(false);   // (a program that comes after the last of it has nothing to take)
+            for (int i = 0; i < kEach; ++i) { TouchInput t{}; t.id = n++; port.touch(t); }
+            const auto from = Clock::now();
+            port.surface_gone();
+            quick = quick && Clock::now() - from < std::chrono::milliseconds{900};
+            s.gone = true;
+        }
+        port.close();
+        program.join();
+        check(quick, "the system's thread never waits its time out for a program that runs");
+        check(!late, "nothing is drawn on a surface that was given back");
+        check(ordered && got == kTurns * kEach, "every touch comes once, in order");
+        int left = 0;
+        for (const Lent& s : all) left += s.held;
+        check(left == 0, "every reference is let go");
+    }
+}
+
+/// Last: stderr is a file from here on.
+void test_last_words() {
+    const std::string file = (std::filesystem::temp_directory_path() / ("mayag-last-words-" + std::to_string(std::random_device{}()))).string();
+    if (std::freopen(file.c_str(), "w", stderr) == nullptr) { check(false, "a file for stderr"); return; }
+    constexpr int kLines = 2000;
+    for (int i = 0; i < kLines; ++i) diag::say("%d\n", i);
+    check(diag::flush(std::chrono::seconds{20}), "what was said is written in time");
+    int n = 0;
+    {
+        std::ifstream in{file};
+        for (int i = 0; in >> i && i == n;) ++n;
+    }
+    check(n == kLines, "...all of it, in order");
+    std::fclose(stderr);
+    std::error_code none;
+    std::filesystem::remove(file, none);
+}
+
 }  // namespace
 
 int main() {
     test_keys();
     test_photon();
     test_compositor_queue();
+    test_phone_port();
+    test_last_words();
     std::printf("platform shared: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

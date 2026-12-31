@@ -23,6 +23,7 @@
 namespace mayag::dsl {
 
 inline constexpr float kSheetAway = 640.0f, kSheetWide = 560.0f;   ///< where it is gone; on a wide screen it is no wider
+inline constexpr float kSheetSpare = 40.0f;   ///< of it under the screen's edge, for the bounce it comes with
 
 /// A finger's Scrolled over a sheet. True: it was thrown away.
 inline bool sheet_drag(SwipeState& s, const Scrolled& e) noexcept {
@@ -61,9 +62,9 @@ template <ControlContext C, class M>
     }
     return (z(box() | width(pct(100)) | height(pct(100)) | bg(colors::black.fade(0.62f * here)) | on_click(std::move(close)),
               v(spacer(),
-                v(std::move(in)) | gap(t.spaced(16)) | width(std::min(c.size.x, kSheetWide)) | pad(4.0f, 24.0f, safe.bottom() + 20.0f, 24.0f)
+                v(std::move(in)) | gap(t.spaced(16)) | width(std::min(c.size.x, kSheetWide)) | pad(4.0f, 24.0f, safe.bottom() + 20.0f + kSheetSpare, 24.0f)
                     | radius(touch::rounded(t, 28.0f), touch::rounded(t, 28.0f), 0.0f, 0.0f) | bg(t.surface) | border(touch::line_of(t).width, touch::line_of(t).color) | role(a11y::Role::dialog) | label(o.title) | id_of(id))
-                  | align(Align::center) | width(pct(100)) | height(pct(100)) | translate(0.0f, s.at))
+                  | align(Align::center) | width(pct(100)) | height(pct(100)) | translate(0.0f, s.at + kSheetSpare))
             | width(pct(100)) | height(pct(100)) | focus_scope).build();
 }
 

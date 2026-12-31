@@ -262,15 +262,16 @@ class VulkanDevice {
             recreate_atlas_image(w, h);
             full = true;
         }
+        // A glyph that is new is in space no frame sampled: what is on the screen
+        // is as it was, and only the frame that draws it differs, by its list.
+        const bool moved = std::exchange(atlas_content_, atlas.content) != atlas.content;
+        if (moved) content_changed_ = true;
         if (full || atlas.coverage_dirty) {
             const auto ta = std::chrono::steady_clock::now();
-            const std::size_t bytes = static_cast<std::size_t>(w) * h;
-            ensure_staging(bytes);
-            std::memcpy(staging_ptr_, atlas.coverage, bytes);
-            upload_plane(atlas_image_, w, h, /*channels=*/1);
-            if (lost_) return;   // still dirty: the next device needs it
+            if (full) forget_planes(false);
+            send_plane(false, atlas.coverage, w, h, /*channels=*/1, full ? Rect{} : atlas.coverage_part);
             atlas.ack_coverage();
-            content_changed_ = true;
+            if (full) content_changed_ = true;
             static const bool trace = [] { const char* e = std::getenv("MAYAG_GPU_TRACE"); return e && *e && *e != '0'; }();
             if (trace)
                 ::mayag::diag::say("gpu: atlas upload %dx%d%s %.2f ms\n", w, h, full ? " (new image)" : "",
@@ -287,13 +288,10 @@ class VulkanDevice {
                 color_full = true;
             }
             if (color_full || atlas.color_dirty) {
-                const std::size_t bytes = static_cast<std::size_t>(w) * h * 4;
-                ensure_staging(bytes);
-                std::memcpy(staging_ptr_, atlas.color, bytes);
-                upload_plane(color_image_, w, h, /*channels=*/4);
-                if (lost_) return;
+                if (color_full) forget_planes(true);
+                send_plane(true, atlas.color, w, h, /*channels=*/4, color_full ? Rect{} : atlas.color_part);
                 atlas.ack_color();
-                content_changed_ = true;
+                if (color_full) content_changed_ = true;
             }
         }
     }
@@ -306,9 +304,16 @@ class VulkanDevice {
     /// pull in; the api tag is the honest answer until it does.
     [[nodiscard]] std::string adapter_name() const { return "vulkan"; }
 
-    /// Copy the current staging buffer into `image`, wrapping the transfer in
-    /// the layout transitions a sampled image needs.
-    void upload_plane(vk::VkImage image, int w, int h, int /*channels*/) {
+    /// Copy `part` of a `w` x `h` plane into `image` (empty: all of it), wrapping
+    /// the transfer in the layout transitions a sampled image needs.
+    void upload_plane(vk::VkImage image, const std::uint8_t* pixels, int w, int h, int channels, Rect part = {}) {
+        if (part.empty()) part = Rect{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
+        const int x0 = std::clamp(static_cast<int>(std::floor(part.left())), 0, w - 1), x1 = std::clamp(static_cast<int>(std::ceil(part.right())), x0 + 1, w);
+        const int y0 = std::clamp(static_cast<int>(std::floor(part.top())), 0, h - 1), y1 = std::clamp(static_cast<int>(std::ceil(part.bottom())), y0 + 1, h);
+        const std::size_t row = static_cast<std::size_t>(x1 - x0) * channels, pitch = static_cast<std::size_t>(w) * channels;
+        ensure_staging(row * (y1 - y0));
+        for (int y = y0; y < y1; ++y)
+            std::memcpy(static_cast<std::uint8_t*>(staging_ptr_) + row * (y - y0), pixels + pitch * y + static_cast<std::size_t>(x0) * channels, row);
         one_shot([&](vk::VkCommandBuffer cb) {
             barrier_image(cb, image, vk::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                           vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -316,7 +321,8 @@ class VulkanDevice {
                           vk::VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, vk::VK_PIPELINE_STAGE_TRANSFER_BIT);
             vk::VkBufferImageCopy region{};
             region.imageSubresource = {vk::VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.imageExtent = {static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), 1};
+            region.imageOffset = {x0, y0};
+            region.imageExtent = {static_cast<std::uint32_t>(x1 - x0), static_cast<std::uint32_t>(y1 - y0), 1};
             api_->CmdCopyBufferToImage(cb, staging_buf_.buf, image,
                                        vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
             barrier_image(cb, image, vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -324,6 +330,60 @@ class VulkanDevice {
                           vk::VK_ACCESS_TRANSFER_WRITE_BIT, vk::VK_ACCESS_SHADER_READ_BIT,
                           vk::VK_PIPELINE_STAGE_TRANSFER_BIT, vk::VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         });
+    }
+
+    /// (their image is a new one, sent whole)
+    void forget_planes(bool color) { std::erase_if(planes_, [&](const Plane& p) { return p.color == color; }); }
+    void send_plane(bool color, const std::uint8_t* pixels, int w, int h, int channels, Rect part = {}) {
+        if (part.empty()) part = Rect{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
+        const int x0 = std::clamp(static_cast<int>(std::floor(part.left())), 0, w - 1), x1 = std::clamp(static_cast<int>(std::ceil(part.right())), x0 + 1, w);
+        const int y0 = std::clamp(static_cast<int>(std::floor(part.top())), 0, h - 1), y1 = std::clamp(static_cast<int>(std::ceil(part.bottom())), y0 + 1, h);
+        const std::size_t row = static_cast<std::size_t>(x1 - x0) * channels, pitch = static_cast<std::size_t>(w) * channels;
+        const std::size_t at = (planes_bytes_.size() + 3) & ~std::size_t{3};   // (a copy starts at a whole texel, and at four bytes)
+        planes_bytes_.resize(at + row * (y1 - y0));
+        for (int y = y0; y < y1; ++y)
+            std::memcpy(planes_bytes_.data() + at + row * (y - y0), pixels + pitch * y + static_cast<std::size_t>(x0) * channels, row);
+        vk::VkBufferImageCopy region{};
+        region.bufferOffset = at;
+        region.imageSubresource = {vk::VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageOffset = {x0, y0};
+        region.imageExtent = {static_cast<std::uint32_t>(x1 - x0), static_cast<std::uint32_t>(y1 - y0), 1};
+        planes_.push_back({color, region});
+    }
+    /// What send_plane was given goes with the frame that is being recorded, ahead
+    /// of what samples it. (By itself, it was waited for: a new glyph kept the
+    /// program until the GPU was through with the frame before.) No other frame
+    /// is on its way: the buffer is free.
+    void flush_planes(vk::VkCommandBuffer cb) {
+        if (planes_.empty()) return;
+        if (planes_bytes_.size() > planes_size_) {
+            if (planes_buf_.buf) destroy_buffer(planes_buf_);
+            planes_size_ = std::max(planes_bytes_.size(), std::size_t{64} << 10);
+            planes_buf_ = make_buffer(planes_size_, vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+        }
+        std::memcpy(planes_buf_.mapped, planes_bytes_.data(), planes_bytes_.size());
+        for (const bool color : {false, true}) {
+            const vk::VkImage image = color ? color_image_ : atlas_image_;
+            plane_regions_.clear();
+            for (const Plane& p : planes_) if (p.color == color) plane_regions_.push_back(p.region);
+            if (plane_regions_.empty()) continue;
+            barrier_image(cb, image, vk::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          vk::VK_ACCESS_SHADER_READ_BIT, vk::VK_ACCESS_TRANSFER_WRITE_BIT,
+                          vk::VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, vk::VK_PIPELINE_STAGE_TRANSFER_BIT);
+            // (one at a time: a place written twice is as the later one left it)
+            for (const auto& r : plane_regions_) {
+                if (&r != plane_regions_.data())
+                    barrier_image(cb, image, vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  vk::VK_ACCESS_TRANSFER_WRITE_BIT, vk::VK_ACCESS_TRANSFER_WRITE_BIT,
+                                  vk::VK_PIPELINE_STAGE_TRANSFER_BIT, vk::VK_PIPELINE_STAGE_TRANSFER_BIT);
+                api_->CmdCopyBufferToImage(cb, planes_buf_.buf, image, vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+            }
+            barrier_image(cb, image, vk::VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          vk::VK_ACCESS_TRANSFER_WRITE_BIT, vk::VK_ACCESS_SHADER_READ_BIT,
+                          vk::VK_PIPELINE_STAGE_TRANSFER_BIT, vk::VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        }
+        planes_.clear();
+        planes_bytes_.clear();
     }
 
     // ── the frame ────────────────────────────────────────────────────────
@@ -519,9 +579,10 @@ class VulkanDevice {
             for (const DrawList::Span& s : list.spans()) { spanned += s.count; if (s.away != 0) away += s.count; }
             draws = draws_recorded_;
             const auto& ps = planner_.stats;
-            ::mayag::diag::say("gpu: fence %.2f  acquire %.2f  record %.2f  submit+present %.2f ms  (%zu inst: %zu in %zu groups, %zu in %zu spans, %zu kept; sent %zu + %zu; %zu draws in %u passes; plan: %s %u placed, %u wide + %u in %u tiles read; changed: %s; drawn %ux%u)\n",
+            ::mayag::diag::say("gpu: fence %.2f  acquire %.2f  record %.2f  submit+present %.2f ms  (%zu inst: %zu in %zu groups, %zu in %zu spans, %zu kept; sent %zu + %zu; %zu draws in %u passes over %.2f of it, %zu parts, %.2f of it; plan: %s %u placed, %u wide + %u in %u tiles read; changed: %s; drawn %ux%u)\n",
                          fence_ms_, acquire_ms_, ms(t2, t3), ms(t3, tclk::now()), list.instances().size(),
-                         grouped, list.groups().size(), spanned, list.spans().size(), away, sent_list_, sent_kept_, draws, passes_recorded_,
+                         grouped, list.groups().size(), spanned, list.spans().size(), away, sent_list_, sent_kept_, draws, passes_recorded_, static_cast<double>(passes_px_) / std::max(1.0, static_cast<double>(swap_extent_.width) * swap_extent_.height),
+                         parts_.size(), [&] { double px = 0; for (const vk::VkRect2D& p : parts_) px += static_cast<double>(p.extent.width) * p.extent.height; return px / std::max(1.0, static_cast<double>(swap_extent_.width) * swap_extent_.height); }(),
                          ps.planned ? "new," : "kept,", ps.items, ps.wide_read, ps.tile_read, ps.tiles,
                          !told ? "all" : (std::to_string(damage->size()) + " boxes").c_str(), drawn.extent.width, drawn.extent.height);
         }
@@ -623,6 +684,7 @@ class VulkanDevice {
     }
 
     [[nodiscard]] std::uint64_t frames_presented() const noexcept { return frames_; }
+    /// The display can be told when to show a frame (Android).
     [[nodiscard]] const char* device_name() const noexcept { return device_name_; }
     /// Prefer tearing IMMEDIATE presentation over MAILBOX (call before the
     /// swapchain is built; takes effect on the next rebuild otherwise).
@@ -742,10 +804,7 @@ class VulkanDevice {
             it = textures_.emplace(id, t).first;
         }
 
-        const std::size_t bytes = static_cast<std::size_t>(w) * h * 4;
-        ensure_staging(bytes);
-        std::memcpy(staging_ptr_, rgba, bytes);
-        upload_plane(it->second.image, w, h, /*channels=*/4);
+        upload_plane(it->second.image, rgba, w, h, /*channels=*/4);
         content_changed_ = true;
         return id;
     }
@@ -1374,6 +1433,8 @@ class VulkanDevice {
         if (kept_buf_.buf) destroy_buffer(kept_buf_);
         kept_.clear(); kept_holes_.clear(); kept_capacity_ = 0;
         if (staging_buf_.buf) destroy_buffer(staging_buf_);
+        if (planes_buf_.buf) destroy_buffer(planes_buf_);
+        planes_.clear(); planes_bytes_.clear();
         if (atlas_view_) api_->DestroyImageView(device_, atlas_view_, nullptr);
         if (atlas_image_) api_->DestroyImage(device_, atlas_image_, nullptr);
         if (atlas_mem_) api_->FreeMemory(device_, atlas_mem_, nullptr);
@@ -1398,6 +1459,8 @@ class VulkanDevice {
         if (render_pass_load_mid_) api_->DestroyRenderPass(device_, render_pass_load_mid_, nullptr);
         if (render_pass_part_) api_->DestroyRenderPass(device_, render_pass_part_, nullptr);
         if (render_pass_part_mid_) api_->DestroyRenderPass(device_, render_pass_part_mid_, nullptr);
+        if (render_pass_parts_) api_->DestroyRenderPass(device_, render_pass_parts_, nullptr);
+        if (render_pass_parts_mid_) api_->DestroyRenderPass(device_, render_pass_parts_mid_, nullptr);
         if (capture_view_) api_->DestroyImageView(device_, capture_view_, nullptr);
         if (capture_image_) api_->DestroyImage(device_, capture_image_, nullptr);
         if (capture_mem_) api_->FreeMemory(device_, capture_mem_, nullptr);
@@ -1685,6 +1748,7 @@ class VulkanDevice {
         MG_LOAD(CmdPushConstants, "vkCmdPushConstants");
         MG_LOAD(CmdSetViewport, "vkCmdSetViewport");
         MG_LOAD(CmdSetScissor, "vkCmdSetScissor");
+        MG_LOAD(CmdClearAttachments, "vkCmdClearAttachments");
         MG_LOAD(CmdDraw, "vkCmdDraw");
         MG_LOAD(CmdCopyBufferToImage, "vkCmdCopyBufferToImage");
         MG_LOAD(CmdCopyImageToBuffer, "vkCmdCopyImageToBuffer");
@@ -2228,8 +2292,10 @@ class VulkanDevice {
         if (api_->CreateRenderPass(device_, &rpci4, nullptr, &render_pass_load_mid_) != vk::VK_SUCCESS) return false;
 
         // The first pass of a frame drawn in part (set_partial): it clears
-        // the part alone, and what the image held around it stays.
-        for (const auto& [from, out] : {std::pair{&att, &render_pass_part_}, std::pair{&att3, &render_pass_part_mid_}}) {
+        // the part alone, and what the image held around it stays. One drawn in
+        // several parts clears none of what is between them: each by itself.
+        for (const auto& [from, out] : {std::pair{&att, &render_pass_part_}, std::pair{&att3, &render_pass_part_mid_},
+                                        std::pair{&att2, &render_pass_parts_}, std::pair{&att4, &render_pass_parts_mid_}}) {
             vk::VkAttachmentDescription ap = *from;
             ap.initialLayout = att.finalLayout;
             vk::VkRenderPassCreateInfo pci = rpci;
@@ -2883,31 +2949,52 @@ class VulkanDevice {
         return unsure;
     }
     /// Where `image` is not what `list` draws, once this frame changed
-    /// `damage` of the picture (null: no telling). It is taken as drawn. The
-    /// whole of it: a frame from nothing, as part_drawn_ says.
+    /// `damage` of the picture (null: no telling): into parts_, and what holds
+    /// them all. It is taken as drawn. The whole of it: a frame from nothing,
+    /// as part_drawn_ says.
     [[nodiscard]] vk::VkRect2D stale_part(std::uint32_t image, const std::vector<render::DamageBox>* damage, const DrawList& list,
                                           std::uint32_t vw, std::uint32_t vh) {
         const vk::VkRect2D whole{{0, 0}, {vw, vh}};
         part_drawn_ = false;
+        parts_.assign(1, whole);
         if (!partial_ || image >= stale_.size()) return whole;
         for (Stale& s : stale_) {
-            if (damage == nullptr) { s = {}; continue; }
-            for (const render::DamageBox& d : *damage) {
-                if (d.x1 <= d.x0 || d.y1 <= d.y0) continue;
-                if (s.box.x1 <= s.box.x0) s.box = d;
-                else s.box = {std::min(s.box.x0, d.x0), std::min(s.box.y0, d.y0), std::max(s.box.x1, d.x1), std::max(s.box.y1, d.y1)};
-            }
+            if (damage == nullptr) { s.all = true; s.boxes.clear(); continue; }
+            if (!s.all) for (const render::DamageBox& d : *damage) render::join(s.boxes, d, kParts);
         }
-        const Stale mine = std::exchange(stale_[image], Stale{.all = false});
-        if (mine.all || list.has_backdrop()) return whole;   // (glass reads what is around it)
+        Stale& mine = stale_[image];
+        const bool all = std::exchange(mine.all, false) || list.has_backdrop();   // (glass reads what is around it)
         const std::int32_t w = static_cast<std::int32_t>(vw), h = static_cast<std::int32_t>(vh);
-        const std::int32_t x0 = std::clamp(mine.box.x0, 0, w), x1 = std::clamp(mine.box.x1, x0, w);
-        const std::int32_t y0 = std::clamp(mine.box.y0, 0, h), y1 = std::clamp(mine.box.y1, y0, h);
+        render::DamageBox in{w, h, 0, 0};
+        std::int64_t drawn = 0;
+        if (!all) parts_.clear();
+        for (const render::DamageBox& d : mine.boxes) {
+            if (all) break;
+            const render::DamageBox b{std::clamp(d.x0, 0, w), std::clamp(d.y0, 0, h), std::clamp(d.x1, 0, w), std::clamp(d.y1, 0, h)};
+            if (b.x1 <= b.x0 || b.y1 <= b.y0) continue;
+            parts_.push_back({{b.x0, b.y0}, {static_cast<std::uint32_t>(b.x1 - b.x0), static_cast<std::uint32_t>(b.y1 - b.y0)}});
+            drawn += static_cast<std::int64_t>(b.x1 - b.x0) * (b.y1 - b.y0);
+            in = {std::min(in.x0, b.x0), std::min(in.y0, b.y0), std::max(in.x1, b.x1), std::max(in.y1, b.y1)};
+        }
+        mine.boxes.clear();
+        if (all) return whole;
         part_drawn_ = true;
-        if (x1 == x0 || y1 == y0) return {{0, 0}, {1, 1}};   // (it is the picture already, and a pass draws something)
-        return {{x0, y0}, {static_cast<std::uint32_t>(x1 - x0), static_cast<std::uint32_t>(y1 - y0)}};
+        if (parts_.empty()) parts_.push_back({{0, 0}, {1, 1}});   // (it is the picture already, and a pass draws something)
+        if (parts_.size() == 1) return parts_.front();
+        const vk::VkRect2D area{{in.x0, in.y0}, {static_cast<std::uint32_t>(in.x1 - in.x0), static_cast<std::uint32_t>(in.y1 - in.y0)}};
+        // (most of it: drawn once, all of it, rather than once for each)
+        if (drawn * 2 > static_cast<std::int64_t>(area.extent.width) * area.extent.height) parts_.assign(1, area);
+        return area;
     }
 
+  public:
+    /// In how many places a frame is drawn at most (set_partial): what
+    /// render::damage is asked for by who draws with this device. (cmatrix
+    /// on a phone's screen, over an image three frames old: 128 boxes hold a
+    /// twentieth of it; 64, a third, and some frames nearly all.)
+    static constexpr std::size_t kParts = 128;
+
+  private:
     /// `area_of`: asked once the frame is planned, how much of it to draw
     /// (stale_part).
     template <class Area>
@@ -2915,6 +3002,7 @@ class VulkanDevice {
                      const DrawList& list,
                      Color<Srgb> clear, std::uint32_t vw, std::uint32_t vh,
                      vk::VkFramebuffer text_fb, Area&& area_of) {
+        flush_planes(cb);
         if (atlas_dirty_binding_) update_atlas_descriptor();
         // Client buffers this frame samples: acquired from the foreign queue
         // now, released back to it after the last pass (foreign_barriers).
@@ -2927,23 +3015,52 @@ class VulkanDevice {
         const render::FramePlan& plan = planner_.plan(list, vw, vh, encoded);
         const vk::VkRect2D area = area_of();
         const bool part = part_drawn_;
-        const auto scissor_of = [&](const render::DrawRun& run) {
-            vk::VkRect2D s = clamp_scissor(batches[run.batch].clip, vw, vh);
-            if (!part) return s;
-            const std::int32_t x0 = std::max(s.offset.x, area.offset.x), y0 = std::max(s.offset.y, area.offset.y);
-            const std::int32_t x1 = std::min(s.offset.x + static_cast<std::int32_t>(s.extent.width), area.offset.x + static_cast<std::int32_t>(area.extent.width));
-            const std::int32_t y1 = std::min(s.offset.y + static_cast<std::int32_t>(s.extent.height), area.offset.y + static_cast<std::int32_t>(area.extent.height));
+        const auto meet = [](const vk::VkRect2D& a, const vk::VkRect2D& b) {
+            const std::int32_t x0 = std::max(a.offset.x, b.offset.x), y0 = std::max(a.offset.y, b.offset.y);
+            const std::int32_t x1 = std::min(a.offset.x + static_cast<std::int32_t>(a.extent.width), b.offset.x + static_cast<std::int32_t>(b.extent.width));
+            const std::int32_t y1 = std::min(a.offset.y + static_cast<std::int32_t>(a.extent.height), b.offset.y + static_cast<std::int32_t>(b.extent.height));
             if (x1 <= x0 || y1 <= y0) return vk::VkRect2D{};
             return vk::VkRect2D{{x0, y0}, {static_cast<std::uint32_t>(x1 - x0), static_cast<std::uint32_t>(y1 - y0)}};
         };
+        // Where a pass draws at all. A GPU that draws in tiles (a phone's)
+        // reads what it draws over back into each, and writes each out again:
+        // a pass of a few words over the whole target cost what the page did.
+        // (Whole tiles: a part of one is read and written as all of it.)
+        // By what its runs draw, those that reach the part: a header's shapes
+        // over its words are a pass of nothing where only the page changed,
+        // and their clip, the whole window's, said they were not.
+        const auto scissor_of = [&](const render::DrawRun& run, const vk::VkRect2D& within) { return meet(clamp_scissor(batches[run.batch].clip, vw, vh), within); };
+        const auto pixels = [&](const auto& in) {   // (a run's box or a piece's)
+            const auto whole = [](float v, std::uint32_t most) { return std::clamp(v, 0.0f, static_cast<float>(most)); };
+            const auto x0 = static_cast<std::int32_t>(std::floor(whole(in.x0, vw))), y0 = static_cast<std::int32_t>(std::floor(whole(in.y0, vh)));
+            const auto x1 = static_cast<std::int32_t>(std::ceil(whole(in.x1, vw))), y1 = static_cast<std::int32_t>(std::ceil(whole(in.y1, vh)));
+            if (x1 <= x0 || y1 <= y0) return vk::VkRect2D{};
+            return vk::VkRect2D{{x0, y0}, {static_cast<std::uint32_t>(x1 - x0), static_cast<std::uint32_t>(y1 - y0)}};
+        };
+        const auto room = [&](const render::PassStep& step) {
+            constexpr std::int32_t kTile = 32;
+            std::int32_t x0 = INT32_MAX, y0 = INT32_MAX, x1 = 0, y1 = 0;
+            for (std::uint32_t r = step.runs_begin; r < step.runs_end; ++r) {
+                const vk::VkRect2D ink = scissor_of(plan.runs[r], pixels(plan.runs[r]));
+                for (const vk::VkRect2D& p : parts_) {
+                    const vk::VkRect2D in = meet(ink, p);
+                    if (in.extent.width == 0) continue;
+                    x0 = std::min(x0, in.offset.x); x1 = std::max(x1, in.offset.x + static_cast<std::int32_t>(in.extent.width));
+                    y0 = std::min(y0, in.offset.y); y1 = std::max(y1, in.offset.y + static_cast<std::int32_t>(in.extent.height));
+                }
+            }
+            if (x1 <= x0) return vk::VkRect2D{};
+            x0 = x0 / kTile * kTile; y0 = y0 / kTile * kTile;
+            x1 = (x1 + kTile - 1) / kTile * kTile; y1 = (y1 + kTile - 1) / kTile * kTile;
+            return meet(area, vk::VkRect2D{{x0, y0}, {static_cast<std::uint32_t>(x1 - x0), static_cast<std::uint32_t>(y1 - y0)}});
+        };
         // a pass none of whose runs reach the part is none
         const auto reaches = [&](const render::PassStep& step) {
-            if (!part || step.kind == render::PassStep::Kind::capture) return true;
-            for (std::uint32_t r = step.runs_begin; r < step.runs_end; ++r)
-                if (scissor_of(plan.runs[r]).extent.width != 0) return true;
-            return false;
+            return !part || step.kind == render::PassStep::Kind::capture || room(step).extent.width != 0;
         };
-        const vk::VkRenderPass first_mid = part ? render_pass_part_mid_ : render_pass_clear_mid_, first_last = part ? render_pass_part_ : render_pass_;
+        const bool several = parts_.size() > 1;
+        const vk::VkRenderPass first_mid = several ? render_pass_parts_mid_ : part ? render_pass_part_mid_ : render_pass_clear_mid_;
+        const vk::VkRenderPass first_last = several ? render_pass_parts_ : part ? render_pass_part_ : render_pass_;
 
         // The colour attachment is _SRGB, so the hardware sRGB-encodes on
         // store — including the clear. Give it a LINEAR value so the stored
@@ -2964,6 +3081,7 @@ class VulkanDevice {
         Vec2 pushed{};
         draws_recorded_ = 0;
         passes_recorded_ = 0;
+        passes_px_ = 0;
         const auto use = [&](bool kept, Vec2 d) {
             if (kept != from_kept) {
                 const vk::DeviceSize o0 = 0;
@@ -3008,14 +3126,22 @@ class VulkanDevice {
         vk::VkPipeline bound_pipe = nullptr;
         bool bound_frame = false;
         vk::VkDescriptorSet bound_tex = nullptr;
-        auto begin = [&](vk::VkRenderPass rp, vk::VkFramebuffer target_fb, vk::VkPipeline pipe) {
+        auto begin = [&](vk::VkRenderPass rp, vk::VkFramebuffer target_fb, vk::VkPipeline pipe, const vk::VkRect2D& within) {
             vk::VkRenderPassBeginInfo bi{};
             bi.sType = vk::VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
             bi.renderPass = rp; bi.framebuffer = target_fb;
-            bi.renderArea = area;
+            bi.renderArea = within;
             bi.clearValueCount = 1; bi.pClearValues = &cv;
             api_->CmdBeginRenderPass(cb, &bi, vk::VK_SUBPASS_CONTENTS_INLINE);
             ++passes_recorded_;
+            passes_px_ += static_cast<std::uint64_t>(within.extent.width) * within.extent.height;
+            if (several && (rp == first_mid || rp == first_last)) {   // (the others were cleared by their load)
+                std::array<vk::VkClearRect, kParts> rects;
+                std::uint32_t n = 0;
+                for (const vk::VkRect2D& p : parts_) rects[n++] = {p, 0, 1};
+                const vk::VkClearAttachment paper{vk::VK_IMAGE_ASPECT_COLOR_BIT, 0, cv};
+                api_->CmdClearAttachments(cb, 1, &paper, n, rects.data());
+            }
             if (pipe != bound_pipe) {
                 api_->CmdBindPipeline(cb, vk::VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
                 bound_pipe = pipe;
@@ -3051,7 +3177,7 @@ class VulkanDevice {
             if (!reaches(step)) continue;
             if (step.kind == render::PassStep::Kind::capture) {
                 if (!started) {   // nothing drawn yet: the capture still needs the clear
-                    begin(first_mid, fb, pipeline_);
+                    begin(first_mid, fb, pipeline_, area);
                     api_->CmdEndRenderPass(cb);
                     started = true;
                 }
@@ -3059,40 +3185,58 @@ class VulkanDevice {
                 continue;
             }
             const bool last = s == last_pass;
+            vk::VkRect2D within = room(step);
+            if (within.extent.width == 0) within = {{0, 0}, {1, 1}};   // (nothing of it shows, and a pass draws something)
             if (step.kind == render::PassStep::Kind::text) {
                 if (!started) {   // a frame that starts with text: clear first
-                    begin(first_mid, fb, pipeline_);
+                    begin(first_mid, fb, pipeline_, area);
                     api_->CmdEndRenderPass(cb);
                     started = true;
                 }
-                begin(last ? text_render_pass_last_ : text_render_pass_, text_fb, text_pipeline_);
+                begin(last ? text_render_pass_last_ : text_render_pass_, text_fb, text_pipeline_, within);
             } else if (!started) {
-                begin(last ? first_last : first_mid, fb, pipeline_);
+                begin(last ? first_last : first_mid, fb, pipeline_, area);   // (it clears: all there is)
             } else {
-                begin(last ? render_pass_load_ : render_pass_load_mid_, fb, pipeline_);
+                begin(last ? render_pass_load_ : render_pass_load_mid_, fb, pipeline_, within);
             }
             started = true;
             // Set 1 follows the batch's texture; rebinding only when it
             // changes keeps the common case (no images) at one bind.
-            for (std::uint32_t r = step.runs_begin; r < step.runs_end; ++r) {
-                const render::DrawRun& run = plan.runs[r];
-                const vk::VkRect2D scissor = scissor_of(run);
-                if (part && scissor.extent.width == 0) continue;
-                const vk::VkDescriptorSet want = tex_set_for(batches[run.batch].texture);
-                if (want != bound_tex) {
-                    api_->CmdBindDescriptorSets(cb, vk::VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &want, 0,
-                                                nullptr);
-                    bound_tex = want;
+            vk::VkRect2D at{};   // the scissor, as this pass has it
+            for (const vk::VkRect2D& p : parts_) {
+                const vk::VkRect2D here = meet(within, p);
+                if (here.extent.width == 0) continue;
+                for (std::uint32_t r = step.runs_begin; r < step.runs_end; ++r) {
+                    const render::DrawRun& run = plan.runs[r];
+                    const vk::VkRect2D scissor = scissor_of(run, here);
+                    if (scissor.extent.width == 0 || meet(pixels(run), scissor).extent.width == 0) continue;
+                    const vk::VkDescriptorSet want = tex_set_for(batches[run.batch].texture);
+                    if (want != bound_tex) {
+                        api_->CmdBindDescriptorSets(cb, vk::VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &want, 0,
+                                                    nullptr);
+                        bound_tex = want;
+                    }
+                    if (std::memcmp(&at, &scissor, sizeof at) != 0) api_->CmdSetScissor(cb, 0, 1, &scissor);
+                    at = scissor;
+                    if (!several) { draw(run.first, run.count); continue; }
+                    // of a run that is all over the target, what is here
+                    std::uint32_t first = run.first, upto = run.first;
+                    for (std::uint32_t k = run.pieces_begin; k < run.pieces_end; ++k) {
+                        const render::RunPiece& piece = plan.pieces[k];
+                        if (meet(pixels(piece), scissor).extent.width != 0) { upto += piece.count; continue; }
+                        if (upto > first) draw(first, upto - first);
+                        first = upto = upto + piece.count;
+                    }
+                    if (run.pieces_begin == run.pieces_end) upto = run.first + run.count;
+                    if (upto > first) draw(first, upto - first);
                 }
-                api_->CmdSetScissor(cb, 0, 1, &scissor);
-                draw(run.first, run.count);
             }
             api_->CmdEndRenderPass(cb);
         }
         if (!started || last_pass == plan.steps.size()) {
             // Empty frame, or one that ended on a capture: finish with a pass
             // that leaves the image in its final layout.
-            begin(started ? render_pass_load_ : first_last, fb, pipeline_);
+            begin(started ? render_pass_load_ : first_last, fb, pipeline_, area);
             api_->CmdEndRenderPass(cb);
         }
         foreign_barriers(cb, foreign, /*acquire=*/false);
@@ -3378,6 +3522,7 @@ class VulkanDevice {
     }
 
     const A* api_ = nullptr;
+    std::uint64_t atlas_content_ = 0;   ///< AtlasView::content as last uploaded
     bool content_changed_ = true;   ///< pixels changed since the last present (texture upload)
     bool acquire_failed_ = false;   ///< the last submit drew nothing
     static constexpr std::uint64_t kImageWait = 100'000'000;   ///< ns: begin()'s patience, many refreshes past any image a live compositor owes
@@ -3423,10 +3568,13 @@ class VulkanDevice {
     // The two that begin a frame drawn in part: they clear it and keep the rest.
     vk::VkRenderPass render_pass_part_ = nullptr;
     vk::VkRenderPass render_pass_part_mid_ = nullptr;
+    vk::VkRenderPass render_pass_parts_ = nullptr;       // (one in several parts: they keep all of it)
+    vk::VkRenderPass render_pass_parts_mid_ = nullptr;
     bool partial_ = false;       ///< set_partial
     bool part_drawn_ = false;    ///< this frame is drawn in part
-    /// What an image lacks of the picture: a box, or `all` of it.
-    struct Stale { bool all = true; render::DamageBox box{}; };
+    std::vector<vk::VkRect2D> parts_;   ///< ...where: apart from each other, or the whole target
+    /// What an image lacks of the picture: these boxes, or `all` of it.
+    struct Stale { bool all = true; std::vector<render::DamageBox> boxes{}; };
     std::vector<Stale> stale_;   ///< per swapchain image (offscreen: the one)
     vk::VkPipelineLayout layout_ = nullptr;
     vk::VkPipeline pipeline_ = nullptr;
@@ -3463,6 +3611,11 @@ class VulkanDevice {
     vk::VkSampler sampler_ = nullptr;
 
     // atlas
+    struct Plane { bool color = false; vk::VkBufferImageCopy region{}; };
+    std::vector<Plane> planes_;                  ///< what changed of the two, for the next frame to take along
+    std::vector<std::uint8_t> planes_bytes_;     ///< ...and its pixels
+    std::vector<vk::VkBufferImageCopy> plane_regions_;
+    Buffer planes_buf_{}; std::size_t planes_size_ = 0;
     vk::VkImage atlas_image_ = nullptr; vk::VkDeviceMemory atlas_mem_ = nullptr;
     vk::VkImageView atlas_view_ = nullptr;
     int atlas_w_ = 0, atlas_h_ = 0;
@@ -3488,6 +3641,7 @@ class VulkanDevice {
     std::uint64_t kept_turn_ = 0;
     std::size_t sent_list_ = 0, sent_kept_ = 0, draws_recorded_ = 0;   // the last frame's, for MAYAG_GPU_TRACE
     std::uint32_t passes_recorded_ = 0;
+    std::uint64_t passes_px_ = 0;       ///< what they load and store, together
     bool shown_fell_back_ = false;     // the plan of the frame last submitted had text drawn with the shapes
     bool planned_elsewhere_ = false;   // render() planned a list since
     bool   holds_last_submit_ = false;   // instance_buf_ is the last submit()'s list, whole

@@ -18,6 +18,7 @@
 #include <jaal/kernel/pool.hpp>
 #include "target.hpp"   // MAYAG_PRINTF_FMT
 
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <string>
@@ -62,6 +63,12 @@ MAYAG_PRINTF_FMT(1, 2) inline void say(const char* fmt, ...) {
         std::fputs(s.c_str(), stderr);
         std::fflush(stderr);
     }, std::move(line));
+}
+
+/// For a process about to end without its destructors (_exit): what was said
+/// so far is written, or `most` has passed. Blocks: never from a frame path.
+inline bool flush(std::chrono::milliseconds most) {
+    return detail::writer().submit(+[](std::stop_token) {}).wait_for_at_root(most);
 }
 
 /// Synchronous, for a process about to exit (could not open a window...).

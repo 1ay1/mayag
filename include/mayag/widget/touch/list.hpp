@@ -86,7 +86,7 @@ template <ControlContext C>
                       | when(state::pressed, opacity(0.6f)) | transition() | role(a11y::Role::button) | label(said) | id_of(id)).build());
     }
     for (Node& n : cards) in.push_back(std::move(n));
-    return (v(std::move(in)) | gap(t.spaced(8)) | width(pct(100))).build();
+    return (v(std::move(in)) | gap(t.spaced(8)) | width(pct(100)) | glides("section " + (id.empty() ? said : std::string{id}))).build();
 }
 
 inline constexpr std::size_t part_swipe = part_dec + 40;

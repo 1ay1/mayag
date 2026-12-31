@@ -352,7 +352,7 @@ inline void paint_node(const Node& node, DrawList& dl, const PaintOptions& opts,
         for (std::uint8_t i = 0; i < st.shadow_count; ++i) {
             const Shadow& sh = st.shadows[i];
             if (!sh.inset)
-                reach = num::max(reach, (num::abs(sh.offset.x) + num::abs(sh.offset.y) + sh.spread + sh.blur * 3.0f) * k + 2.0f);
+                reach = num::max(reach, (num::abs(sh.offset.x) + num::abs(sh.offset.y) + sh.spread + sh.blur) * k + 1.0f);
         }
         own_visible = !frame.expand(reach + 1.0f).intersect(clip).empty();
         // Off-screen and nothing below that could be elsewhere: done. (A

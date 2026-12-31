@@ -1935,6 +1935,16 @@ struct MovesMod {
 };
 inline constexpr MovesMod moves{};
 
+/// One of several that stand together, by a name no other of them has: when one
+/// goes or comes the rest glide to their new places, and the new one grows in
+/// (Style::glides). Where it is counts from the nearest thing around it that
+/// glides or scrolls. Not inside a memo.
+struct GlidesMod {
+    MAYAG_MODIFIER(GlidesMod, caps::none, caps::none, caps::none, "glides");
+    std::uint64_t who = 0;
+    constexpr void apply(Style& s) const { s.glides = who; }
+};
+
 /// Semantic state, announced alongside the role, and matched by the cascade
 /// (`state::selected`, `state::checked`, ...).
 ///
@@ -2011,6 +2021,7 @@ struct Id {
 template <fixed_string Name>
 inline constexpr Id id{node_id(Name.view())};
 [[nodiscard]] constexpr Id id_of(std::string_view s) { return {node_id(s)}; }
+[[nodiscard]] constexpr GlidesMod glides(std::string_view who) { return {.who = node_id(who)}; }
 /// Indexed row id in the view, matching `node_id(base, index)` in subscribe:
 /// `row_box | id_of("row", i)`.
 [[nodiscard]] constexpr Id id_of(std::string_view base, std::size_t index) {

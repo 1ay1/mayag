@@ -177,6 +177,8 @@ struct AtlasView {
     bool coverage_dirty = false;
     bool color_dirty    = false;
     bool has_color      = false;
+    Rect coverage_part{}, color_part{};       ///< what is dirty of each, in texels
+    std::uint64_t content = 0;                ///< GlyphAtlas::content_version(): the same, and no frame before sampled what is dirty
 
     /// Acknowledge a successful upload. Cleared through the owner so the atlas
     /// stops reporting the region as dirty on the next frame.
@@ -196,11 +198,14 @@ template <typename AtlasT>
     v.width  = atlas.width();
     v.height = atlas.height();
     v.coverage = atlas.pixels().data();
-    v.coverage_dirty = !atlas.dirty_region().empty();
+    v.coverage_part = atlas.dirty_region();
+    v.coverage_dirty = !v.coverage_part.empty();
+    v.content = atlas.content_version();
     v.has_color = atlas.has_color();
     if (v.has_color) {
         v.color = atlas.color_pixels().data();
-        v.color_dirty = !atlas.color_dirty_region().empty();
+        v.color_part = atlas.color_dirty_region();
+        v.color_dirty = !v.color_part.empty();
     }
     v.owner = &atlas;
     v.clear_dirty = [](void* o, bool coverage_plane) {

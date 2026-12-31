@@ -561,6 +561,8 @@ struct VkCommandBufferBeginInfo {
 };
 union VkClearColorValue { float float32[4]; std::uint32_t uint32[4]; std::int32_t int32[4]; };
 struct VkClearValue { VkClearColorValue color; };
+struct VkClearAttachment { Flags aspectMask; std::uint32_t colorAttachment; VkClearValue clearValue; };
+struct VkClearRect { VkRect2D rect; std::uint32_t baseArrayLayer, layerCount; };
 struct VkRenderPassBeginInfo {
     int sType; const void* pNext; VkRenderPass renderPass; VkFramebuffer framebuffer;
     VkRect2D renderArea; std::uint32_t clearValueCount; const VkClearValue* pClearValues;
@@ -731,6 +733,7 @@ struct Api {
     // command recording
     void (*CmdBeginRenderPass)(VkCommandBuffer, const VkRenderPassBeginInfo*, int) = nullptr;
     void (*CmdEndRenderPass)(VkCommandBuffer) = nullptr;
+    void (*CmdClearAttachments)(VkCommandBuffer, std::uint32_t, const VkClearAttachment*, std::uint32_t, const VkClearRect*) = nullptr;
     void (*CmdBindPipeline)(VkCommandBuffer, int, VkPipeline) = nullptr;
     void (*CmdBindVertexBuffers)(VkCommandBuffer, std::uint32_t, std::uint32_t, const VkBuffer*, const DeviceSize*) = nullptr;
     void (*CmdBindDescriptorSets)(VkCommandBuffer, int, VkPipelineLayout, std::uint32_t, std::uint32_t, const VkDescriptorSet*, std::uint32_t, const std::uint32_t*) = nullptr;

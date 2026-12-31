@@ -146,7 +146,7 @@ inline constexpr u32 FLAG_GLYPH_LINEAR = 1024u;
 // quad by exactly this (transpiled), and the CPU rasteriser, the tile binner
 // and the GPU pass planner bound the instance with it, so no copy can drift.
 [[nodiscard]] inline f32 quad_pad(u32 kind, u32 flags, f32 param0) noexcept {
-    if (kind == KIND_SHADOW && (flags & FLAG_INSET) == 0u) return param0 * 3.0f + 2.0f;
+    if (kind == KIND_SHADOW && (flags & FLAG_INSET) == 0u) return param0 + 1.0f;   // (shadow_coverage is 0 from there on)
     return 1.0f;
 }
 

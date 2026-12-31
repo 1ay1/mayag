@@ -15,6 +15,22 @@
 
 namespace mayag {
 
+/// `x` px (or parts) from where it goes, at `v` a second: `dt` later. `w` rad/s
+/// is how quick; `bounce` 0 never passes its end, 0.2 does by 1.5 % of the way,
+/// 0.3 by 5 %. Exact, so no frame rate changes where it is.
+inline void spring_toward(float& x, float& v, float w, float bounce, float dt) noexcept {
+    const float z = 1.0f - num::clamp(bounce, 0.0f, 0.9f), e = std::exp(-z * w * dt);
+    if (z > 0.999f) {
+        const float k = v + w * x;
+        x = (x + k * dt) * e;
+        v = (v - w * k * dt) * e;
+        return;
+    }
+    const float wd = w * std::sqrt(1.0f - z * z), c = std::cos(wd * dt), s = std::sin(wd * dt), was = x;
+    x = e * (was * c + (v + z * w * was) / wd * s);
+    v = e * (v * c - (w * w * was + z * w * v) / wd * s);
+}
+
 struct SwipeState {
     float at = 0.0f;        ///< where it is, px from rest
     float target = 0.0f;    ///< the stop it goes to
@@ -46,15 +62,16 @@ struct SwipeState {
         target = there ? stop : 0.0f;
         return there;
     }
-    constexpr void go(float to) noexcept { held = false; target = to; }
+    /// `push`: 1/s of the way it starts with, once for each way. From rest a spring is slow for its first frames, which a finger that tapped takes for a delay.
+    constexpr void go(float to, float push = 0.0f) noexcept { held = false; if (to != target) velocity += push * (to - at); target = to; }
     constexpr void put(float to) noexcept { *this = SwipeState{.at = to, .target = to}; }
 
-    /// Critically damped, in steps no frame rate changes the end of. True while it moves.
-    bool step(float dt, float stiffness = 420.0f) noexcept {
+    /// In steps no frame rate changes the end of. True while it moves.
+    bool step(float dt, float stiffness = 420.0f, float bounce = 0.0f) noexcept {
         if (!moving() || dt <= 0.0f) return false;
-        const float w = std::sqrt(stiffness), x = at - target, k = velocity + w * x, e = std::exp(-w * dt);
-        at = target + (x + k * dt) * e;
-        velocity = (velocity - w * k * dt) * e;
+        float x = at - target;
+        spring_toward(x, velocity, std::sqrt(stiffness), bounce, dt);
+        at = target + x;
         if (std::abs(at - target) < 0.25f && std::abs(velocity) < 8.0f) { at = target; velocity = 0.0f; }
         return moving();
     }
@@ -62,7 +79,7 @@ struct SwipeState {
 
 /// A thing that is there or not, and how far on its way: 0 away, 1 there.
 ///
-/// Critically damped: it starts as softly as it ends. Turned around on its way
+/// It starts as softly as it ends, unless it is pushed. Turned around on its way
 /// it keeps its speed, and a finger may take it over at any moment (hold), as
 /// the system's back gesture does.
 struct Presence {
@@ -71,19 +88,20 @@ struct Presence {
 
     friend constexpr bool operator==(const Presence&, const Presence&) = default;
 
-    [[nodiscard]] constexpr bool moving() const noexcept { return !held && at != target; }
-    [[nodiscard]] constexpr bool gone() const noexcept { return !held && at == 0.0f && target == 0.0f; }
+    [[nodiscard]] constexpr bool moving() const noexcept { return !held && (at != target || velocity != 0.0f); }
+    [[nodiscard]] constexpr bool gone() const noexcept { return !held && at == 0.0f && target == 0.0f && velocity == 0.0f; }
     /// At rest where it is seen whole.
-    [[nodiscard]] constexpr bool settled() const noexcept { return !held && at == 1.0f && target == 1.0f; }
+    [[nodiscard]] constexpr bool settled() const noexcept { return !held && at == 1.0f && target == 1.0f && velocity == 0.0f; }
     constexpr void put(bool there) noexcept { *this = Presence{}; at = target = there ? 1.0f : 0.0f; }
-    constexpr void go(bool there) noexcept { held = false; target = there ? 1.0f : 0.0f; }
+    /// `push`: as SwipeState's.
+    constexpr void go(bool there, float push = 0.0f) noexcept { held = false; const float to = there ? 1.0f : 0.0f; if (to != target) velocity += push * (to - at); target = to; }
     constexpr void hold(float where) noexcept { held = true; at = where; velocity = 0.0f; }
-    /// `pace`: 1 is a third of a second or so.
-    bool step(float dt, float pace = 1.0f) noexcept {
+    /// `pace`: 1 is a third of a second or so. With a `bounce`, `at` goes past 0 and 1 by a little.
+    bool step(float dt, float pace = 1.0f, float bounce = 0.0f) noexcept {
         if (!moving() || dt <= 0.0f) return false;
-        const float w = 19.0f * pace, x = at - target, k = velocity + w * x, e = std::exp(-w * dt);
-        at = target + (x + k * dt) * e;
-        velocity = (velocity - w * k * dt) * e;
+        float x = at - target;
+        spring_toward(x, velocity, 19.0f * pace, bounce, dt);
+        at = target + x;
         // (it may stand for a whole screen's way: what is left has to be less than a pixel of that)
         if (std::abs(at - target) < 0.0003f && std::abs(velocity) < 0.05f) { at = target; velocity = 0.0f; }
         return moving();

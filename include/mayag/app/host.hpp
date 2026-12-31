@@ -2607,6 +2607,7 @@ class window_host {
         // springs from its true radius (11 px), not from `radius_full`'s 1e9.
         motion_.begin_frame();
         motion_.set_memos(&memos_);
+        motion_.set_pace(theme_.motion_scale);
         if (springs_ || motion_.size() > 0) {
             const double dt = std::exchange(motion_dt_, 0.0);
             motion_.visit_root(tree_, dt);

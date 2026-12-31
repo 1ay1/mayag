@@ -15,6 +15,7 @@
 #include "../terminal_view.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -29,7 +30,7 @@ struct TouchTile {
     Vec2  size{160.0f, 148.0f};
 };
 
-inline constexpr float kTileFoot = 40.0f;
+inline constexpr float kTileFoot = 40.0f, kTileGap = 12.0f;
 
 template <ControlContext C>
 [[nodiscard]] inline auto touch_tile(const C& c, std::string_view id, const TouchTile& o, Node look) {
@@ -48,9 +49,11 @@ template <ControlContext C>
              h(std::move(foot)) | align(Align::center) | gap(t.spaced(8)) | height(foot_h) | clip | width(pct(100)) | pad(0.0f, 12.0f))
          | size(o.size.x, o.size.y) | shrink(0.0f) | radius(t.radius_medium) | bg(t.surface)
          | border(e.width + stir, mix(e.color, tone, stir))
-         | shadow(e.drop > 0.0f ? 0.5f : 24.0f * stir, e.drop > 0.0f ? mix(e.color, tone, stir) : tone.fade(0.55f * stir), {e.drop, e.drop})
-         // (only the press springs: `stir` comes in steps, and a spring after each is every refresh drawn)
-         | when(state::pressed, scale(0.97f)) | transition(transition_props::transform) | role(a11y::Role::button) | label(o.title) | id_of(id);
+         // (its light ends short of the tile beside it: over the words there it would be a pass of its own, for every tile that prints)
+         | shadow(e.drop > 0.0f ? 0.5f : (kTileGap - 1.0f) * stir, e.drop > 0.0f ? mix(e.color, tone, stir) : tone.fade(0.55f * stir), {e.drop, e.drop})
+         // (only the press springs: `stir` comes in steps, and a spring after each is every refresh drawn.
+         // `moves`: its words are not drawn anew at every size on the way)
+         | when(state::pressed, scale(0.955f)) | moves | transition(var::motion_emphasis, transition_props::transform) | glides(id) | role(a11y::Role::button) | label(o.title) | id_of(id);
 }
 
 /// The place where another would be: what makes it.
@@ -60,12 +63,12 @@ template <ControlContext C>
     const Color<Srgb> ink = tone.value_or(t.accent);
     return v(Node(icon(c, Icon::plus, 24.0f, ink)), text_owned(says) | type(Tier::small) | weight(FontWeight::medium) | fg(t.text_secondary))
          | center | gap(t.spaced(8)) | size(size_.x, size_.y) | shrink(0.0f) | radius(t.radius_medium) | bg(mix(t.background, t.surface, 0.5f)) | border(touch::edge_of(t).width, mix(touch::edge_of(t).color, ink, 0.25f))
-         | when(state::pressed, scale(0.97f)) | transition() | role(a11y::Role::button) | label(says) | id_of(id);
+         | when(state::pressed, scale(0.955f)) | moves | transition(var::motion_emphasis) | glides(id) | role(a11y::Role::button) | label(says) | id_of(id);
 }
 
 /// `columns` to a row.
 template <ControlContext C>
-[[nodiscard]] inline Node touch_tiles(const C& c, int columns, std::vector<Node> tiles, float between = 12.0f) {
+[[nodiscard]] inline Node touch_tiles(const C& c, int columns, std::vector<Node> tiles, float between = kTileGap) {
     (void)c;
     const auto n = static_cast<std::size_t>(std::max(columns, 1));
     std::vector<Node> rows;
@@ -102,9 +105,11 @@ template <ControlContext C>
     Node view = terminal_view(c, id, g, th, v);
     view.style().id = 0;   // (a picture: what is touched is the tile)
     const Color<Srgb> paper = rgb_of(th.bg);
-    const float r = std::max(c.theme.radius_medium - 1.0f, 0.0f), wide = 2.0f * r + 20.0f;   // (the tile's: a clip is square, and no corner is rounder than half its box)
-    return (z(h(node(std::move(view))) | width(pct(100)) | height(pct(100)),
-              h(spacer(), box() | width(wide) | height(pct(100)) | radius(0.0f, r, r, 0.0f) | linear_gradient(paper.fade(0.0f), paper, {1.0f - 20.0f / wide, 0.0f}, {1.0f, 0.0f}) | srgb_interpolation) | width(pct(100)) | height(pct(100)) | pad(0.0f, 0.0f, 12.0f, 0.0f))
+    // `spare`: at the side the words end where the first line still is within the round corner, and its rim
+    const float r = std::max(c.theme.radius_medium - 1.0f, 0.0f), off = std::clamp(r + 1.0f - o.inset, 0.0f, r), spare = 1.0f + r - std::sqrt(std::max(r * r - off * off, 0.0f));
+    const float wide = 2.0f * r + 20.0f + spare;   // (the tile's: a clip is square, and no corner is rounder than half its box)
+    return (z(h(h(node(std::move(view))) | width(0.0f) | grow() | height(pct(100)) | clip, box() | width(spare) | shrink(0.0f)) | width(pct(100)) | height(pct(100)),
+              h(spacer(), box() | width(wide) | height(pct(100)) | radius(0.0f, r, r, 0.0f) | linear_gradient(paper.fade(0.0f), paper, {1.0f - (20.0f + spare) / wide, 0.0f}, {1.0f - spare / wide, 0.0f}) | srgb_interpolation) | width(pct(100)) | height(pct(100)) | pad(0.0f, 0.0f, 12.0f, 0.0f))
             | width(pct(100)) | height(pct(100)) | bg(paper) | clip).build();
 }
 

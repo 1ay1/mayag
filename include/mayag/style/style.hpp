@@ -512,6 +512,10 @@ struct Style {
     /// what was painted is moved and scaled. Its glyphs are those it has at
     /// rest, not new ones for every size on the way.
     bool          moves = false;
+    /// Who it is among its like, 0: nobody. When the layout puts it elsewhere it
+    /// glides there, and new among ones that stood already it grows in
+    /// (StyleMotion).
+    std::uint64_t glides = 0;
     /// A finger flung off it moves it no further: the drag ends as it lifts,
     /// and the next touch is a tap or a hold like any other.
     bool          no_glide = false;

@@ -134,7 +134,8 @@ template <ControlContext C, class Undo>
     const Color<Srgb> around = mix(t.background, colors::black, t.mode == Mode::dark ? 0.35f : 0.12f);
     constexpr float kRim = 16.0f;
     std::vector<Node> layers;
-    layers.push_back((v(node(std::move(app))) | width(z_.x) | height(z_.y) | absolute(0.0f, 0.0f)
+    // (`moves`: its words were drawn anew at every size on the way, more than a frame has time for, and came with holes)
+    layers.push_back((v(node(std::move(app))) | width(z_.x) | height(z_.y) | absolute(0.0f, 0.0f) | moves
                       | transform(Affine::translation(to) * Affine::scaling({s.zoom, s.zoom}))).build());
     // the app's corners are cut by what is around it, and its edge drawn, so that
     // the one is not taken for more of the other

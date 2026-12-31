@@ -35,6 +35,7 @@ struct TouchPage {
     bool large = true;                     ///< the title starts large, on the page
     float widest = 680.0f;                 ///< what it says is in a column no wider: lines across a tablet are not read
     std::vector<Node> mark{};              ///< one node, a logo: in the bar instead of any title, always there
+    float there = 1.0f;                    ///< a page on its way in (touch_push): each thing on it comes a little after the one above
 };
 
 /// The bar alone: icons, a title (with a line under it), icons.
@@ -77,6 +78,12 @@ template <ControlContext C>
         page.push_back((v(std::move(head)) | gap(t.spaced(4)) | width(pct(100)) | opacity(1.0f - gone)).build());
     }
     for (Node& n : content) page.push_back(std::move(n));
+    if (p.there < 1.0f)
+        for (std::size_t i = 0; i < page.size(); ++i) {
+            Style& s = page[i].style();
+            s.transform = Affine::translation({(1.0f - p.there) * (24.0f + 26.0f * static_cast<float>(std::min<std::size_t>(i, 8))), 0.0f}) * s.transform;
+            s.moves = true;
+        }
 
     const auto across = pad(0.0f, safe.edges.right, 0.0f, safe.edges.left);
     std::vector<Node> layers;

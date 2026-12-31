@@ -84,7 +84,7 @@ template <ControlContext C, class Each>
                            : (text_owned(r.cap) | type(Tier::small) | semibold | fg(ink) | ellipsis | max_size(kCap - 8.0f, kCap)).build();
         on.push_back(each(i, h(std::move(face)) | center | size(kCap, kCap) | radius(kCap * 0.5f) | bg(hot ? t.accent : t.surface_raised)
                                  | absolute(radius_ + std::sin(a) * orbit - kCap * 0.5f, radius_ - std::cos(a) * orbit - kCap * 0.5f)
-                                 | scale(hot && live ? 1.16f : 1.0f) | transition()));
+                                 | scale(hot && live ? 1.16f : 1.0f) | moves | transition()));
     }
     const float hub = std::max((orbit - kCap * 0.5f - 6.0f) * 2.0f, 40.0f);
     if (live && at < 0)   // the thumb's own place, told where it can be seen, until it means something
@@ -110,7 +110,7 @@ template <ControlContext C>
     Node ring = ring_detail::disc(c, items, at, r, Vec2{d.x * keep, d.y * keep}, at >= 0 ? items[static_cast<std::size_t>(at)].says : std::string{}, true,
                                   [](std::size_t, auto cap) { return cap.build(); });
     return (z(box() | width(pct(100)) | height(pct(100)) | bg(colors::black.fade(0.42f)),
-              h(std::move(ring)) | absolute(x - r, y - r) | size(2.0f * r, 2.0f * r) | scale(0.72f + 0.28f * s.shown))
+              h(std::move(ring)) | absolute(x - r, y - r) | size(2.0f * r, 2.0f * r) | scale(0.72f + 0.28f * s.shown) | moves)
             | width(pct(100)) | height(pct(100)) | opacity(s.shown) | role(a11y::Role::dialog) | label("Ring") | id_of(id)).build();
 }
 
