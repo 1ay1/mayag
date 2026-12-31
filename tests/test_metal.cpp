@@ -453,6 +453,28 @@ int main() {
         }
     }
 
+    // Big plain boxes and outlines are drawn in parts (MetalDevice::hollow_of):
+    // no part may miss a pixel, take one twice, or end within a corner.
+    section("a big box in parts is the box");
+    {
+        DrawList dl;
+        dl.fill_rect(Rect{0, 0, w, h}, rgb<0x101418>);
+        dl.fill_rect(Rect{10.4f, 12.6f, 200.3f, 120.7f}, rgb<0xE0D0C0>, Corners{40, 3, 22.5f, 0});
+        dl.fill_rect(Rect{150, 60, 220, 200}, Color<Srgb>{0.2f, 0.5f, 0.9f, 0.4f}, Corners{12, 12, 12, 12});      // seen through: a pixel twice shows
+        dl.stroke_rect(Rect{20.5f, 150.25f, 180, 130}, 3.5f, Color<Srgb>{0.9f, 0.3f, 0.2f, 0.6f}, Corners{30, 0, 30, 8});
+        dl.stroke_rect(Rect{230, 20, 150, 90}, 12.0f, rgb<0x22C55E>, Corners{4, 4, 4, 4});                         // thicker than its corners are round
+        dl.fill_rect(Rect{60, 255, 300, 34}, rgb<0xA855F7>, Corners{17, 17, 17, 17});                             // a pill: no inside to its ends
+        dl.fill_rect(Rect{-30, 200, 90, 400}, Color<Srgb>{1.0f, 1.0f, 1.0f, 0.3f}, Corners{20, 20, 20, 20});       // past the edges
+        const auto g = gpu.render_offscreen(dl, clear, w, h);
+        backend::Framebuffer f{w, h};
+        backend::Tiled::render(dl, f, nullptr, &backend::shared_pool(), clear);
+        const auto c = f.to_rgba8();
+        int worst = 0;
+        for (std::size_t i = 0; i < std::min(g.size(), c.size()); ++i) worst = std::max(worst, std::abs(int{g[i]} - int{c[i]}));
+        std::printf("       worst channel %d of 255\n", worst);
+        check(g.size() == c.size() && worst <= 3, "every pixel is the software's");
+    }
+
     section("whole-frame agreement");
     // A global measure, so a difference the fixed probes miss still shows up.
     // Edge pixels are expected to differ slightly; large areas must not.
@@ -662,9 +684,17 @@ int main() {
         // a terminal's life: rows scrolling by, then a cursor blinking, a
         // status line, nothing, another scroll. While every tile moves the
         // tiles are hardly ever hashed; the pixels are a full draw's always.
-        const auto page = [&](int top, int cursor, int status) {
+        // (on a ground that is dear to shade: a plain one is not worth a canvas)
+        const auto page = [&](int top, int cursor, int status, bool plain = false) {
             DrawList dl;
             dl.fill_rect(Rect{0, 0, static_cast<float>(w), static_cast<float>(h)}, rgb<0x101418>);
+            Fill ground{};
+            ground.kind = FillKind::linear_gradient;
+            ground.stops[0] = GradientStop{0.0f, rgb<0x101418>};
+            ground.stops[1] = GradientStop{1.0f, rgb<0x1E1B4B>};
+            ground.stop_count = 2;
+            ground.to = {1.0f, 1.0f};
+            if (!plain) dl.fill_gradient(Rect{0, 0, static_cast<float>(w), static_cast<float>(h)}, ground);
             for (int r = 0; r * 14 < h - 20; ++r)
                 for (int c = 0; c < 6 + (top + r) * 7 % 9; ++c)
                     dl.fill_rect(Rect{static_cast<float>(6 + c * 22), static_cast<float>(4 + r * 14), static_cast<float>(8 + (top + r + c) * 5 % 11), 9},
@@ -678,20 +708,36 @@ int main() {
         DrawList was = page(0, -1, 0);
         (void)term.render_offscreen_damaged(was, clear, w, h);
         bool scrolled = true;
-        int moves = 0, hashed = 0, top = 0;
+        int moves = 0, hashed = 0, direct = 0, small_direct = 0, top = 0;
         for (int k = 0; k < 400; ++k) {
             const int phase = k % 100;   // 60 of scroll, 20 of blinking, 10 of a status line, 10 of nothing or a line at a time
             if (phase < 60) ++top;
             else if (phase >= 90 && k % 2 == 0) ++top;
             DrawList dl = page(top, phase >= 60 && phase < 80 && k % 2 == 0 ? 0 : -1, phase >= 80 && phase < 90 ? k : 0);
             const auto d = term.render_offscreen_damaged(dl, clear, w, h, nullptr, &was);
-            if (phase < 60) { ++moves; hashed += term.last_hashed() ? 1 : 0; }
+            if (phase < 60) { ++moves; hashed += term.last_hashed() ? 1 : 0; direct += term.last_direct() ? 1 : 0; }
+            else if (phase < 90) small_direct += term.last_direct() ? 1 : 0;
             if (k % 3 == 0 || phase >= 60) scrolled = scrolled && !d.empty() && d == gpu.render_offscreen(dl, clear, w, h);
             was = std::move(dl);
         }
         std::printf("       %d of %d scrolling frames hashed their tiles\n", hashed, moves);
         check(scrolled, "scrolling, blinking and still by turns: every pixel equals a full draw");
         check(hashed * 5 < moves, "...and a scrolling frame seldom hashes its tiles");
+        check(direct * 10 > moves * 9 && small_direct == 0, "...and goes past the kept canvas, as a small change does not");
+
+        backend::MetalDevice plain;
+        check(plain.init_offscreen(), "a device for a plain page");
+        bool whole = true, past = true;
+        was = page(0, -1, 0, true);
+        (void)plain.render_offscreen_damaged(was, clear, w, h);
+        for (int k = 0; k < 6; ++k) {
+            DrawList dl = page(0, k % 2 == 0 ? 0 : -1, 0, true);
+            const auto d = plain.render_offscreen_damaged(dl, clear, w, h, nullptr, &was);
+            past = past && plain.last_direct();
+            whole = whole && !d.empty() && d == gpu.render_offscreen(dl, clear, w, h);
+            was = std::move(dl);
+        }
+        check(past && whole, "a cursor blinking on a plain page: drawn whole, for less than a canvas");
     }
 
     std::printf("\n%s  %d checks, %d failures\n",

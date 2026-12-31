@@ -254,23 +254,15 @@ struct Varyings {
     uint   flags [[flat]];
 };
 
-// One quad per instance, generated from the vertex id alone: no vertex
-// buffer, no index buffer, nothing to bind but the instance array.
-vertex Varyings mayag_vertex(uint vid [[vertex_id]],
-                             uint iid [[instance_id]],
-                             const device Instance* instances [[buffer(0)]],
-                             constant float2& viewport [[buffer(1)]]) {
-    const device Instance& I = instances[iid];
+// Clip space, y down to match mayag's screen convention.
+inline float4 mg_clip(float2 pos, float2 viewport) {
+    float2 ndc = pos / viewport * 2.0 - 1.0;
+    return float4(ndc.x, -ndc.y, 0.0, 1.0);
+}
 
-    float2 corner = float2((vid << 1) & 2, vid & 2) * 0.5;
-
-    // Shadows need the quad grown so the blur is not clipped at the edge.
-    float pad = (I.kind == 6u && (I.flags & 32u) == 0u) ? I.params.x * 3.0 + 2.0 : 1.0;
-
-    float2 half_size = I.rect.zw * 0.5 + float2(pad);
-    float2 centre    = I.rect.xy + I.rect.zw * 0.5;
-    float2 pos       = centre + (corner * 2.0 - 1.0) * half_size;
-
+// What `I` is at the point `pos`.
+inline Varyings mg_vary(const device Instance& I, float2 pos, float2 viewport) {
+    float2 centre = I.rect.xy + I.rect.zw * 0.5;
     Varyings v;
     v.local     = pos - centre;
     v.norm      = (pos - I.rect.xy) / max(I.rect.zw, float2(1e-6));
@@ -289,11 +281,57 @@ vertex Varyings mayag_vertex(uint vid [[vertex_id]],
     v.kind      = I.kind;
     v.flags     = I.flags;
 
-    // Clip space, y down to match mayag's screen convention.
-    float2 ndc = pos / viewport * 2.0 - 1.0;
-    v.position = float4(ndc.x, -ndc.y, 0.0, 1.0);
+    v.position = mg_clip(pos, viewport);
     return v;
 }
+
+// One quad per instance, generated from the vertex id alone: no vertex
+// buffer, no index buffer, nothing to bind but the instance array.
+vertex Varyings mayag_vertex(uint vid [[vertex_id]],
+                             uint iid [[instance_id]],
+                             const device Instance* instances [[buffer(0)]],
+                             constant float2& viewport [[buffer(1)]]) {
+    const device Instance& I = instances[iid];
+    // Shadows need the quad grown so the blur is not clipped at the edge.
+    float pad = (I.kind == 6u && (I.flags & 32u) == 0u) ? I.params.x * 3.0 + 2.0 : 1.0;
+    float2 corner = float2((vid << 1) & 2, vid & 2) * 0.5;
+    float2 centre = I.rect.xy + I.rect.zw * 0.5;
+    return mg_vary(I, centre + (corner * 2.0 - 1.0) * (I.rect.zw * 0.5 + float2(pad)), viewport);
+}
+
+// A box in parts, by where it is one colour: within `edge` (left, top, right,
+// bottom), but for its corners, which end at `deep`. All in whole pixels.
+struct Hollow { float4 edge, deep; uint which; };
+
+// The rest of it: four corners, and what is between them.
+vertex Varyings mayag_rim_vertex(uint vid [[vertex_id]],
+                                 uint part [[instance_id]],
+                                 const device Instance* instances [[buffer(0)]],
+                                 constant float2& viewport [[buffer(1)]],
+                                 constant Hollow& h [[buffer(2)]]) {
+    const device Instance& I = instances[h.which];
+    float4 o = float4(I.rect.xy - 1.0, I.rect.xy + I.rect.zw + 1.0);
+    float4 r;
+    if (part < 4u) r = float4((part & 1u) != 0u ? h.deep.z : o.x, (part & 2u) != 0u ? h.deep.w : o.y,
+                              (part & 1u) != 0u ? o.z : h.deep.x, (part & 2u) != 0u ? o.w : h.deep.y);
+    else if (part < 6u) r = float4(h.deep.x, part == 4u ? o.y : h.edge.w, h.deep.z, part == 4u ? h.edge.y : o.w);
+    else r = float4(part == 6u ? o.x : h.edge.z, h.deep.y, part == 6u ? h.edge.x : o.z, h.deep.w);
+    return mg_vary(I, float2((vid & 1u) != 0u ? r.z : r.x, (vid & 2u) != 0u ? r.w : r.y), viewport);
+}
+
+// Its one colour: a band from edge to edge, one over it and one under.
+struct FillVaryings { float4 position [[position]]; };
+vertex FillVaryings mayag_fill_vertex(uint vid [[vertex_id]],
+                                      uint part [[instance_id]],
+                                      constant float2& viewport [[buffer(1)]],
+                                      constant Hollow& h [[buffer(2)]]) {
+    float4 r = part == 0u ? float4(h.edge.x, h.deep.y, h.edge.z, h.deep.w)
+             : part == 1u ? float4(h.deep.x, h.edge.y, h.deep.z, h.deep.y) : float4(h.deep.x, h.deep.w, h.deep.z, h.edge.w);
+    FillVaryings v;
+    v.position = mg_clip(float2((vid & 1u) != 0u ? r.z : r.x, (vid & 2u) != 0u ? r.w : r.y), viewport);
+    return v;
+}
+fragment float4 mayag_fill_fragment(constant float4& color [[buffer(0)]]) { return color; }
 
 // kernel::shape_field / shape_edge_coverage, verbatim: the exact area of the pixel
 // under the shape's edge (normal from the field by a forward difference), not a

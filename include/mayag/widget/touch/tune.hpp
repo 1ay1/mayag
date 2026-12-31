@@ -67,11 +67,11 @@ template <ControlContext C>
 
 /// Every hue at one lightness, as a slider's track.
 template <ControlContext C>
-[[nodiscard]] inline Node touch_hue(const C& c, std::string_view id, float hue, float light = 0.78f, float chroma = 0.12f) {
+[[nodiscard]] inline Node touch_hue(const C& c, std::string_view id, float hue, float lightness = 0.78f, float chroma = 0.12f) {
     std::vector<GradientStop> all;
-    for (int i = 0; i <= 12; ++i) all.push_back({static_cast<float>(i) / 12.0f, Color<Oklch>{light, chroma, std::min(static_cast<float>(i) * 30.0f, 359.0f)}.to<Srgb>()});
+    for (int i = 0; i <= 12; ++i) all.push_back({static_cast<float>(i) / 12.0f, Color<Oklch>{lightness, chroma, std::min(static_cast<float>(i) * 30.0f, 359.0f)}.to<Srgb>()});
     return touch_slider(c, id, {.name = "Hue", .value = std::to_string(static_cast<int>(hue)), .at = hue / 360.0f, .track = std::move(all),
-                                .thumb = Color<Oklch>{light, chroma, hue}.to<Srgb>()});
+                                .thumb = Color<Oklch>{lightness, chroma, hue}.to<Srgb>()});
 }
 
 struct TouchSwitch { std::string name, says; bool on = false; };

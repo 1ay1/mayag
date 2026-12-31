@@ -1630,9 +1630,15 @@ class window_host {
             ++ticks_;
             if (step.skipped) ++janks_;   // a refresh shown twice: visible judder
             static const bool say = [] { const char* e = std::getenv("MAYAG_PRESENTSTATS"); return e && *e && *e != '0'; }();
-            if (say && ticks_ % 120 == 0)
+            if (say && ticks_ % 120 == 0) {
                 ::mayag::diag::say("mayag: judder %llu of %llu animation frames skipped a refresh\n",
                              static_cast<unsigned long long>(janks_), static_cast<unsigned long long>(ticks_));
+                if constexpr (platform::has<W, platform::cap::counts_latch_misses>) {
+                    const auto [missed, tried] = window_.latch_misses();
+                    ::mayag::diag::say("mayag: latch margin %.2f ms, %llu of %llu frames missed their refresh\n", static_cast<double>(window_.latch_margin().count()) / 1e6,
+                                 static_cast<unsigned long long>(missed), static_cast<unsigned long long>(tried));
+                }
+            }
         }
         last_tick_ = target;
         booked_tick_ = g.next_tick_target(now, target);

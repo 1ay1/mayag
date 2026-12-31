@@ -860,6 +860,7 @@ class StyleMotion {
             } else {
                 heal_invisible(sp.x, target);
                 sp.target = target;
+                let_be(sp);
                 // Leaving rest: take one nominal frame NOW rather than the
                 // draw's dt. A draw caused by input has dt 0 (no frame tick
                 // ran), which would show the old look for a whole extra
@@ -901,6 +902,17 @@ class StyleMotion {
         s.backdrop = l.backdrop;
         s.opacity = l.opacity;
         s.transform = l.transform;
+    }
+
+    /// What the transition does not carry is where it is going already: it is
+    /// drawn so, and must not keep the clock running on its way there.
+    static void let_be(Spring1& sp) noexcept {
+        namespace tp = transition_props;
+        constexpr int colors = Vec::kColors * 4, transform = Vec::N - 6, opacity = transform - 1;   // (flatten's order)
+        for (int i = 0; i < Vec::N; ++i) {
+            const std::uint8_t of = i < colors ? tp::color : i < opacity ? tp::shape : i < transform ? tp::opacity : tp::transform;
+            if ((sp.target.props & of) == 0) { sp.x.v[i] = sp.target.v[i]; sp.vel.v[i] = 0.0f; }
+        }
     }
 
     static void step(Spring1& sp, const Transition& tr, double dt) {

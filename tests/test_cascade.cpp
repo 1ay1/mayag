@@ -358,6 +358,21 @@ static void test_transitions() {
     m.apply(gone, 1.0 / 60.0);
     check(m.size() == 0, "springs of removed nodes are dropped");
 
+    // Only what it carries springs, or asks for frames.
+    {
+        StyleMotion only;
+        const auto tile = [&](Color<Srgb> c, float by) { return resolve(v(box() | size(20, 20) | bg(c) | scale(by) | transition(transition_props::transform) | dsl::id<"o">), rest); };
+        Node n0 = tile(colors::black, 1.0f);
+        only.apply(n0, 0.0);
+        Node n1 = tile(colors::white, 1.0f);
+        only.apply(n1, 1.0 / 60.0);
+        check(!only.animating() && same(find(n1, "o").style().fill.color, colors::white), "a colour the transition does not carry is there at once, and no clock runs for it");
+        Node n2 = tile(colors::black, 0.5f);
+        only.apply(n2, 1.0 / 60.0);
+        const float went = find(n2, "o").style().transform.a;
+        check(only.animating() && went > 0.5f && went < 1.0f && same(find(n2, "o").style().fill.color, colors::black), "...and what it does carry springs beside it");
+    }
+
     // The common hover looks ADD something. Each must animate in, not cut.
     const auto appears = [&](const char* what, auto&& tree_of, auto&& measure) {
         StyleMotion mm;
