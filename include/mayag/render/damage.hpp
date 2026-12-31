@@ -336,8 +336,8 @@ inline void join(std::vector<DamageBox>& out, DamageBox box, std::size_t most) {
     };
     // the batch all of an anchor is drawn in, if it is one
     const auto whole_in = [](Finder& in, const auto& x) -> const Batch* {
-        const Batch* b = in(x.first);
-        return b != nullptr && static_cast<std::size_t>(x.first) + x.count <= static_cast<std::size_t>(b->first) + b->count ? b : nullptr;
+        const Batch* of = in(x.first);
+        return of != nullptr && static_cast<std::size_t>(x.first) + x.count <= static_cast<std::size_t>(of->first) + of->count ? of : nullptr;
     };
     // The anchors: spans past `head`, none inside another, in list order.
     struct Anchor { std::uint32_t first, count; std::uint64_t id; Vec2 d; const DrawList::Span* span; };

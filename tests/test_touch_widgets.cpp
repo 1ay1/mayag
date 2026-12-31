@@ -81,6 +81,37 @@ void targets(float wide, float text) {
     const Node* grip = root.find(node_id("sel", 0));
     check(grip != nullptr && std::abs(grip->frame().origin.x + grip_edge(0) - 100.0f) < 0.01f && std::abs(grip->frame().origin.y - 300.0f) < 0.01f, "a grip hangs from where it was put" + at);
 }
+/// Where the middle of `id` is on the glass: its place, and all it is moved by.
+bool drawn(const Node& n, std::uint64_t id, Vec2 by, Vec2& at) {
+    by = by + n.style().transform.apply(Vec2{});
+    if (n.style().id == id) { at = n.frame().origin + n.frame().size * 0.5f + by; return true; }
+    for (const Node& k : n.children())
+        if (drawn(k, id, by, at)) return true;
+    return false;
+}
+/// A sheet that stands is pressed where it is seen (it was 40 px above that).
+void sheet_pressed() {
+    const Vec2 size{402, 874};
+    Ctx c{size, 3.0f, 0.0, looks::touch(), nullptr};
+    c.safe = {.edges = {59, 0, 34, 0}};
+    static const TextEditState text{};
+    static const SwipeState up{};
+    std::vector<Node> in, two;
+    in.push_back(touch_field(c, "field", text, {.label = "Name"}).build());
+    two.push_back((touch_button(c, "no", "No", {.tone = TouchTone::plain}) | on_click(Go{})).build());
+    two.push_back((touch_button(c, "yes", "Yes") | on_click(Go{})).build());
+    Node root = touch_sheet(c, "sheet", up, {.title = "A question", .body = "and why"}, std::move(in), std::move(two), Go{});
+    layout::layout_tree(root, size, layout::default_measurer());
+    for (const char* id : {"field", "no", "yes"}) {
+        Vec2 at{};
+        check(drawn(root, node_id(id), {}, at), std::string{id} + " is in the sheet");
+        check(Interaction::identify_control(root, at) == node_id(id), std::string{id} + " is pressed where it is seen, at " + std::to_string(at.y));
+    }
+    const Node* card = root.find(node_id("sheet"));
+    const Node* yes = root.find(node_id("yes"));
+    check(card != nullptr && std::abs(card->frame().bottom() - (size.y + kSheetSpare)) < 0.6f && yes != nullptr && std::abs(yes->frame().bottom() - (size.y - 54.0f)) < 0.6f,
+          "a sheet goes on under the edge, and its buttons stand clear of it");
+}
 void grips() {
     GripDrag g;
     // taken 10 px right of the edge it moves and 30 below where it hangs
@@ -648,7 +679,7 @@ int main() {
     for (const float wide : {320.0f, 412.0f, 840.0f}) for (const float text : {1.0f, 1.5f}) targets(wide, text);
     for (const float wide : {320.0f, 412.0f, 840.0f}) tuning(wide);
     reading(576, 390, 3); reading(360, 600, 4); reading(320, 200, 2); low();
-    inks(); presence(); pushes(); gliding(); past_the_end(); scrollbars(); grips(); swipes(); pad(); ring(); studio(); tiles();
+    inks(); presence(); pushes(); gliding(); past_the_end(); scrollbars(); sheet_pressed(); grips(); swipes(); pad(); ring(); studio(); tiles();
     std::printf("%s  %d checks, %d failures\n", failures == 0 ? "PASS" : "FAIL", checks, failures);
     return failures == 0 ? 0 : 1;
 }

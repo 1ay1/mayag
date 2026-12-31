@@ -60,11 +60,12 @@ template <ControlContext C, class M>
         for (Node& n : actions) n.style().layout.grow = 1.0f;   // (shares alike: a thumb finds either half)
         in.push_back((h(std::move(actions)) | gap(t.spaced(10)) | width(pct(100)) | pad(4.0f, 0.0f, 0.0f, 0.0f)).build());
     }
+    Node card = (v(std::move(in)) | gap(t.spaced(16)) | width(std::min(c.size.x, kSheetWide)) | pad(4.0f, 24.0f, safe.bottom() + 20.0f + kSheetSpare, 24.0f)
+                 | radius(touch::rounded(t, 28.0f), touch::rounded(t, 28.0f), 0.0f, 0.0f) | bg(t.surface) | border(touch::line_of(t).width, touch::line_of(t).color) | role(a11y::Role::dialog) | label(o.title) | id_of(id)).build();
+    // (laid out past the edge, not moved there: a finger is taken where a thing is laid out)
+    card.style().layout.margin.bottom = -kSheetSpare;
     return (z(box() | width(pct(100)) | height(pct(100)) | bg(colors::black.fade(0.62f * here)) | on_click(std::move(close)),
-              v(spacer(),
-                v(std::move(in)) | gap(t.spaced(16)) | width(std::min(c.size.x, kSheetWide)) | pad(4.0f, 24.0f, safe.bottom() + 20.0f + kSheetSpare, 24.0f)
-                    | radius(touch::rounded(t, 28.0f), touch::rounded(t, 28.0f), 0.0f, 0.0f) | bg(t.surface) | border(touch::line_of(t).width, touch::line_of(t).color) | role(a11y::Role::dialog) | label(o.title) | id_of(id))
-                  | align(Align::center) | width(pct(100)) | height(pct(100)) | translate(0.0f, s.at + kSheetSpare))
+              v(spacer(), std::move(card)) | align(Align::center) | width(pct(100)) | height(pct(100)) | translate(0.0f, s.at))
             | width(pct(100)) | height(pct(100)) | focus_scope).build();
 }
 
