@@ -122,8 +122,7 @@ inline constexpr std::uint64_t storage_mode_shared = 0;
 /// MTLLoadActionClear / MTLStoreActionStore.
 inline constexpr std::uint64_t load_action_clear = 2;
 inline constexpr std::uint64_t store_action_store = 1;
-/// MTLLoadActionDontCare / MTLLoadActionLoad (the damage path's kept canvas).
-inline constexpr std::uint64_t load_action_dont_care = 0;
+/// MTLLoadActionLoad (the damage path's kept canvas).
 inline constexpr std::uint64_t load_action_load = 1;
 /// MTLTextureUsageRenderTarget / MTLTextureUsageShaderRead.
 inline constexpr std::uint64_t usage_render_target = 4, usage_shader_read = 1;
@@ -413,8 +412,9 @@ class MetalDevice {
     /// the main thread, and each hover reached the screen 50-100 ms late.
     /// The window reports this as a full queue, so the host holds the draw
     /// and the next one carries the freshest input instead.
-    [[nodiscard]] bool busy() const noexcept {
-        const id c = ring_[slot_].last_cmd;
+    /// `frames`: so many of the last ones are (its queue is in order).
+    [[nodiscard]] bool busy(std::size_t frames = 1) const noexcept {
+        const id c = ring_[(slot_ + ring_size + 1 - std::clamp<std::size_t>(frames, 1, ring_size)) % ring_size].last_cmd;
         return c != nullptr && mtl::msg<std::uint64_t>(c, mtl::sel("status")) < 4;   // < MTLCommandBufferStatusCompleted
     }
     /// Returns once the GPU is done with every frame submitted (its one queue is in order).
@@ -458,8 +458,8 @@ class MetalDevice {
     ///
     /// While most of the frame changes every time (a scroll, a flood of output)
     /// the canvas saves nothing and its copy costs: such frames go straight to
-    /// the drawable (goes_direct), on an M1 1.7 ms of GPU for 2.7 at a phone's
-    /// 1170x2532. The next small change draws the canvas whole, once.
+    /// the drawable (goes_direct), and so do frames that are cheaper drawn than
+    /// kept (is_light). The next other one draws the canvas whole, once.
     ///
     /// `prev`: the list of the last submit that came back drawn or unchanged,
     /// if the caller still has it: the damage is then found from what differs
@@ -489,7 +489,7 @@ class MetalDevice {
 
         id texture = msg<id>(drawable, sel("texture"));
         const int tw = static_cast<int>(msg<std::uint64_t>(texture, sel("width"))), th = static_cast<int>(msg<std::uint64_t>(texture, sel("height")));
-        if (damage_on() && goes_direct(region, tw, th)) {
+        if (damage_on() && goes_direct(list, region, tw, th)) {
             encode_pass(texture, list, clear, viewport_.x * dpi_, viewport_.y * dpi_, drawable, /*wait=*/false);
             accept_keys();
             canvas_behind_ = true;
@@ -629,7 +629,7 @@ class MetalDevice {
         dpi_ = 1.0f;
         // nothing new: a one-pixel redraw of what is there, to copy the canvas out
         Rect region = r ? *r : Rect{0.0f, 0.0f, 1.0f, 1.0f};
-        last_direct_ = goes_direct(region, w, h);
+        last_direct_ = goes_direct(list, region, w, h);
         if (last_direct_) encode_pass(out, list, clear, static_cast<float>(w), static_cast<float>(h), nullptr, /*wait=*/true);
         else {
             if (canvas_behind_) region = Rect{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
@@ -673,7 +673,7 @@ class MetalDevice {
         // the damage path keeps what is outside its region (load); all of it new: nothing to load
         const bool whole = region == nullptr || (region->left() <= 0.0f && region->top() <= 0.0f &&
                                                  region->right() >= vw && region->bottom() >= vh);
-        msg<void>(color0, sel("setLoadAction:"), region == nullptr ? load_action_clear : whole ? load_action_dont_care : load_action_load);
+        msg<void>(color0, sel("setLoadAction:"), whole ? load_action_clear : load_action_load);
         msg<void>(color0, sel("setStoreAction:"), store_action_store);
 
         // Clear in LINEAR light, because the surface is sRGB-encoded on
@@ -685,6 +685,7 @@ class MetalDevice {
         id cmd = msg<id>(queue_, sel("commandBuffer"));
         id enc = msg<id>(cmd, sel("renderCommandEncoderWithDescriptor:"), desc);
 
+        const Vec4 clear_color{static_cast<float>(c.r), static_cast<float>(c.g), static_cast<float>(c.b), static_cast<float>(c.a)};
         // the region's bounds (the damage path), in whole pixels
         std::uint64_t rx0 = 0, ry0 = 0, rx1 = 0, ry1 = 0;
         if (region != nullptr) {
@@ -722,24 +723,24 @@ class MetalDevice {
         if (bound_image != nullptr)
             msg<void>(enc, sel("setFragmentTexture:atIndex:"), bound_image, static_cast<std::uint64_t>(2));
 
-        // the region's own clear: a quad of the clear colour, written as is
-        // (no blend), past the region on every side so all of the region is
-        // its interior -- the value a clear load writes
-        if (region != nullptr && clear_pipeline_ != nullptr && rx1 > rx0 && ry1 > ry0) {
-            Instance fill{};
-            fill.rect = Vec4{static_cast<float>(rx0) - 2.0f, static_cast<float>(ry0) - 2.0f,
-                             static_cast<float>(rx1 - rx0) + 4.0f, static_cast<float>(ry1 - ry0) + 4.0f};
-            fill.color = Vec4{static_cast<float>(c.r), static_cast<float>(c.g), static_cast<float>(c.b), static_cast<float>(c.a)};
-            fill.kind = static_cast<std::uint32_t>(ShapeKind::rounded_box);
-            msg<void>(enc, sel("setRenderPipelineState:"), clear_pipeline_);
-            msg<void>(enc, sel("setVertexBytes:length:atIndex:"), &fill, sizeof(fill), static_cast<std::uint64_t>(0));
+        id bound = pipeline_;
+        const auto use = [&](id pipeline) { if (pipeline != bound) msg<void>(enc, sel("setRenderPipelineState:"), bound = pipeline); };
+        const auto quads = [&](std::uint32_t first, std::uint32_t count) {
+            msg<void>(enc, sel("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"), primitive_triangle_strip,
+                      static_cast<std::uint64_t>(0), static_cast<std::uint64_t>(4), static_cast<std::uint64_t>(count), static_cast<std::uint64_t>(first));
+        };
+        const auto fill = [&](const Hollow& h, const Vec4& color, bool as_is) {
+            use(as_is ? fill_pipeline_ : fill_blend_pipeline_);
+            msg<void>(enc, sel("setVertexBytes:length:atIndex:"), &h, sizeof(h), static_cast<std::uint64_t>(2));
+            msg<void>(enc, sel("setFragmentBytes:length:atIndex:"), &color, sizeof(color), static_cast<std::uint64_t>(0));
+            quads(0, h.deep.y > h.edge.y || h.deep.w < h.edge.w ? 3 : 1);
+        };
+
+        // the region's own clear, written as is: the value a clear load writes
+        if (!whole && rx1 > rx0 && ry1 > ry0) {
             msg<void>(enc, sel("setScissorRect:"), ScissorRect{rx0, ry0, rx1 - rx0, ry1 - ry0});
-            msg<void>(enc, sel("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"),
-                      primitive_triangle_strip, static_cast<std::uint64_t>(0), static_cast<std::uint64_t>(4),
-                      static_cast<std::uint64_t>(1), static_cast<std::uint64_t>(0));
-            msg<void>(enc, sel("setRenderPipelineState:"), pipeline_);
-            msg<void>(enc, sel("setVertexBuffer:offset:atIndex:"),
-                      instance_buffer_, static_cast<std::uint64_t>(0), static_cast<std::uint64_t>(0));
+            const Vec4 all{static_cast<float>(rx0), static_cast<float>(ry0), static_cast<float>(rx1), static_cast<float>(ry1)};
+            fill(Hollow{all, all}, clear_color, true);
         }
 
         for (const Draw& batch : draws_) {
@@ -753,11 +754,17 @@ class MetalDevice {
                 }
             }
 
-            msg<void>(enc, sel("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"),
-                      primitive_triangle_strip,
-                      static_cast<std::uint64_t>(0), static_cast<std::uint64_t>(4),
-                      static_cast<std::uint64_t>(batch.count),
-                      static_cast<std::uint64_t>(batch.first));
+            if (!batch.hollow) { use(pipeline_); quads(batch.first, batch.count); continue; }
+            const Hollow& h = *batch.hollow;
+            const float l = static_cast<float>(batch.cut.x), t = static_cast<float>(batch.cut.y);
+            const float r = static_cast<float>(batch.cut.x + batch.cut.w), b = static_cast<float>(batch.cut.y + batch.cut.h);
+            if (!(l >= h.edge.x && r <= h.edge.z && t >= h.deep.y && b <= h.deep.w) &&
+                !(l >= h.deep.x && r <= h.deep.z && t >= h.edge.y && b <= h.edge.w)) {   // (else no more of it is in view than that)
+                use(rim_pipeline_);
+                msg<void>(enc, sel("setVertexBytes:length:atIndex:"), &h, sizeof(h), static_cast<std::uint64_t>(2));
+                quads(0, 8);
+            }
+            if (batch.color.w > 0.0f) fill(h, batch.color, batch.color.w >= 1.0f);
         }
 
         msg<void>(enc, sel("endEncoding"));
@@ -1219,6 +1226,12 @@ class MetalDevice {
 
         id desc = msg<id>(msg_cls<id>(objc_getClass("MTLRenderPipelineDescriptor"),
                                       sel("alloc")), sel("init"));
+        const auto stage = [&](const char* set, const char* name) {   // (each is this descriptor's from here on)
+            id fn = msg<id>(library, sel("newFunctionWithName:"), nsstring(name));
+            msg<void>(desc, sel(set), fn);
+            if (fn != nullptr) msg<void>(fn, sel("release"));
+        };
+        const auto make = [&] { return msg<id>(device_, sel("newRenderPipelineStateWithDescriptor:error:"), desc, &err); };
         msg<void>(desc, sel("setVertexFunction:"), vfn);
         msg<void>(desc, sel("setFragmentFunction:"), ffn);
 
@@ -1236,17 +1249,41 @@ class MetalDevice {
         msg<void>(color0, sel("setDestinationRGBBlendFactor:"), static_cast<std::uint64_t>(5));
         msg<void>(color0, sel("setDestinationAlphaBlendFactor:"), static_cast<std::uint64_t>(5));
 
-        pipeline_ = msg<id>(device_, sel("newRenderPipelineStateWithDescriptor:error:"),
-                            desc, &err);
+        pipeline_ = make();
         if (pipeline_ == nullptr) return refused("pipeline");
-        // the damage path's clear quad: the same program, written as is
+        stage("setVertexFunction:", "mayag_rim_vertex");
+        rim_pipeline_ = make();
+        stage("setVertexFunction:", "mayag_fill_vertex");
+        stage("setFragmentFunction:", "mayag_fill_fragment");
+        fill_blend_pipeline_ = make();
         msg<void>(color0, sel("setBlendingEnabled:"), static_cast<BOOL>(NO));
-        clear_pipeline_ = msg<id>(device_, sel("newRenderPipelineStateWithDescriptor:error:"), desc, &err);
-        return pipeline_ != nullptr;
+        fill_pipeline_ = make();
+        return (rim_pipeline_ != nullptr && fill_blend_pipeline_ != nullptr && fill_pipeline_ != nullptr) || refused("pipeline");
     }
 
     /// One draw call: `count` instances from `first` in this frame's buffer.
-    struct Draw { std::uint32_t first, count, texture; ScissorRect cut; };
+    ///
+    /// Or one `hollow` box: its corners and edges by the program that knows
+    /// every shape, the rest by one that knows a colour. A page is a few
+    /// screens of plain boxes under its text, and an outline is as big as what
+    /// it goes around: all of that through the first program was most of a
+    /// frame (a phone's page of tiles: 2.6 ms on an M1, 13 on an A15).
+    struct Hollow { Vec4 edge, deep; std::uint32_t which = 0; std::uint32_t pad_[3]{}; };   // (the shader's; which: the instance)
+    struct Draw { std::uint32_t first, count, texture; ScissorRect cut; std::optional<Hollow> hollow{}; Vec4 color{}; };
+
+    /// Where `in` is one colour (none, for an outline) in every pixel, if
+    /// there is enough of that to be drawn by itself.
+    [[nodiscard]] static std::optional<Hollow> hollow_of(const Instance& in, std::uint32_t which) noexcept {
+        if (in.kind != kernel::KIND_ROUNDED_BOX || (in.flags & ~kernel::FLAG_STROKE) != 0u) return std::nullopt;
+        if (in.rect.z < 32.0f || in.rect.w < 32.0f) return std::nullopt;   // (most are: a cell's ground)
+        const auto within = [&in](float by) { return Vec4{std::ceil(in.rect.x + by), std::ceil(in.rect.y + by), std::floor(in.rect.x + in.rect.z - by), std::floor(in.rect.y + in.rect.w - by)}; };
+        const float line = ((in.flags & kernel::FLAG_STROKE) != 0u ? in.params.x + 1.0f : 0.0f) + 1.0f;
+        const float round = std::min(std::max({in.radii.x, in.radii.y, in.radii.z, in.radii.w}), std::min(in.rect.z, in.rect.w) * 0.5f) + 1.0f;
+        const Hollow h{within(line), within(std::max(line, round)), which};
+        const float w = h.deep.z - h.deep.x, t = h.deep.w - h.deep.y;
+        if (w < 0.0f || t < 0.0f || std::max(w * (h.edge.w - h.edge.y), t * (h.edge.z - h.edge.x)) < 4096.0f) return std::nullopt;
+        return h;
+    }
 
     /// Write the frame's instances to this frame's buffer and work out its
     /// draw calls (draws_). When only part of the frame is redrawn, only what
@@ -1337,14 +1374,26 @@ class MetalDevice {
                 count = last_uploaded_ - first;
                 if (count == 0) continue;
             }
-            // The same scissor and texture as the call before, and next to it
-            // in the buffer: one call (instances draw in order either way).
-            if (!draws_.empty()) {
-                Draw& d = draws_.back();
-                if (d.texture == batch.texture && d.first + d.count == first && d.cut.x == cut.x && d.cut.y == cut.y &&
-                    d.cut.w == cut.w && d.cut.h == cut.h) { d.count += count; continue; }
-            }
-            draws_.push_back(Draw{first, count, batch.texture, cut});
+            const auto put = [&](std::uint32_t from, std::uint32_t n) {
+                if (n == 0) return;
+                // The same scissor and texture as the call before, and next to it
+                // in the buffer: one call (instances draw in order either way).
+                if (!draws_.empty()) {
+                    Draw& d = draws_.back();
+                    if (!d.hollow && d.texture == batch.texture && d.first + d.count == from && d.cut.x == cut.x && d.cut.y == cut.y &&
+                        d.cut.w == cut.w && d.cut.h == cut.h) { d.count += n; return; }
+                }
+                draws_.push_back(Draw{from, n, batch.texture, cut});
+            };
+            const auto* at = part ? reinterpret_cast<const Instance*>(dst) + first : insts.data() + first;
+            std::uint32_t done = 0;
+            for (std::uint32_t k = 0; k < count; ++k)
+                if (const auto h = hollow_of(at[k], first + k)) {
+                    put(first + done, k - done);
+                    draws_.push_back(Draw{first + k, 1, batch.texture, cut, h, (at[k].flags & kernel::FLAG_STROKE) != 0u ? Vec4{} : at[k].color});
+                    done = k + 1;
+                }
+            put(first + done, count - done);
         }
     }
 
@@ -1467,7 +1516,8 @@ class MetalDevice {
     id    queue_ = nullptr;
     id    layer_ = nullptr;
     id    pipeline_ = nullptr;
-    id    clear_pipeline_ = nullptr;   ///< pipeline_ without blending: the damage path's clear
+    id    rim_pipeline_ = nullptr;                              ///< pipeline_, around a hole
+    id    fill_pipeline_ = nullptr, fill_blend_pipeline_ = nullptr;   ///< one colour, written as is, or over what is there
     // ── damage (submit): the canvas keeps last frame's pixels, re-shaded where tiles changed ──
     id    canvas_ = nullptr;
     int   canvas_w_ = 0, canvas_h_ = 0;
@@ -1475,11 +1525,31 @@ class MetalDevice {
     bool  canvas_behind_ = false;                ///< ...or not: the last frames went straight to the drawable
     bool  last_direct_ = false;
     int   much_ = 0;                             ///< frames in a row that changed most of the screen
-    /// Draw this frame past the canvas? Not the first such frames: one now and
-    /// then among small changes is cheaper kept.
-    [[nodiscard]] bool goes_direct(const Rect& region, int w, int h) noexcept {
+    /// Draw this frame past the canvas? Of a dear one, not the first that
+    /// changed much: one now and then among small changes is cheaper kept.
+    [[nodiscard]] bool goes_direct(const DrawList& list, const Rect& region, int w, int h) noexcept {
         much_ = region.size.x * region.size.y >= 0.6f * static_cast<float>(w) * static_cast<float>(h) ? much_ + 1 : 0;
-        return much_ > 2 && canvas_ok_ && canvas_ != nullptr && canvas_w_ == w && canvas_h_ == h;
+        return canvas_ok_ && canvas_ != nullptr && canvas_w_ == w && canvas_h_ == h && (much_ > 2 || is_light(list, w, h));
+    }
+    /// All of the frame costs the GPU less than the canvas does by itself (it
+    /// is loaded, kept and copied, however little of it changed): under a third
+    /// of a screen for the program that knows every shape, the rest one colour.
+    /// A terminal of text is: 0.32 ms on an M1 at 1170x2532, for 0.63.
+    [[nodiscard]] static bool is_light(const DrawList& list, int w, int h) noexcept {
+        const float most = 0.35f * static_cast<float>(w) * static_cast<float>(h);
+        float area = 0.0f;
+        const auto& all = list.instances();
+        for (const Batch& batch : list.batches()) {
+            const Rect seen = batch.clip.intersect(Rect{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)});
+            for (std::uint32_t k = batch.first; k < batch.first + batch.count; ++k) {
+                if (hollow_of(all[k], 0)) continue;
+                const Vec4& r = all[k].rect;
+                const float pad = kernel::quad_pad(all[k].kind, all[k].flags, all[k].params.x);
+                const Rect in = seen.intersect(Rect{r.x - pad, r.y - pad, r.z + 2.0f * pad, r.w + 2.0f * pad});
+                if ((area += std::max(in.size.x, 0.0f) * std::max(in.size.y, 0.0f)) > most) return false;
+            }
+        }
+        return true;
     }
     std::vector<std::uint64_t> keys_, next_keys_;
     Tiled::DamageScratch       damage_scratch_;

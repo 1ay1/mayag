@@ -320,8 +320,10 @@ class IosWindow {
         return now >= s_->retry_at && s_->may_ask(now);
     }
     [[nodiscard]] std::chrono::nanoseconds redraw_poll() const noexcept { return kRetry; }
-    /// The last frame is still on the GPU: another would only queue behind it.
-    [[nodiscard]] bool frame_queue_full() const noexcept { return s_ && s_->attached && s_->gpu->busy(); }
+    /// Two frames are on the GPU: another would only queue behind them. (One
+    /// may: a frame and its pixels each take most of a refresh on a phone, and
+    /// done one after the other, not side by side, they make every second one.)
+    [[nodiscard]] bool frame_queue_full() const noexcept { return s_ && s_->attached && s_->gpu->busy(2); }
     [[nodiscard]] std::uint64_t frames_skipped() const noexcept { return s_ ? s_->skipped : 0; }
     [[nodiscard]] std::uint64_t frames_presented() const noexcept { return s_ ? s_->frames : 0; }
     [[nodiscard]] std::optional<DisplayTiming> display_timing() const noexcept { return ios::port().timing(); }
