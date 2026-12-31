@@ -26,6 +26,7 @@
 #include <mayag/mayag.hpp>
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <optional>
@@ -86,13 +87,37 @@ struct OneDeep : platform::Headless {
     std::vector<tp> presented;
 };
 
-struct Rig {
-    using host_type   = window_host<Two, OneDeep, sim_clock>;
+/// A finger on a list that glides on by itself: each move of it moves the
+/// model, and the frame clock runs all the while.
+struct Glide {
+    struct Tick { double dt; };
+    struct At { float x; };
+    struct Model { double ran = 0.0; float x = 0.0f; };
+    using Msg = std::variant<Tick, At>;
+    using Cmd = mayag::Cmd<Msg>;
+    using Sub = mayag::Sub<Msg>;
+    static Cmd init(Model&) { return {}; }
+    static Cmd update(Model& m, Tick t) { m.ran += t.dt; return {}; }
+    static Cmd update(Model& m, At a) { m.x = a.x; return {}; }
+    static std::optional<Msg> on(const Model&, const MouseMove& e) { return At{e.position.x}; }
+    static Sub subscribe(const Model&) { return Sub::on_frame([](double dt) { return Tick{dt}; }); }
+    static Node view(const Model& m) { return (box() | width(20.0f + static_cast<float>(m.ran * 10.0)) | height(20.0f + m.x * 0.01f)).build(); }
+};
+
+/// A window that shows the newest of the frames given it in a refresh (MAILBOX).
+struct Newest : OneDeep {
+    explicit Newest(platform::Headless&& h) : OneDeep(std::move(h)) {}
+    [[nodiscard]] bool replaces_queued_frames() const noexcept { return true; }
+};
+
+template <class Program, class Window>
+struct RigOf {
+    using host_type   = window_host<Program, Window, sim_clock>;
     using event_type  = jaal::kernel_event_t<host_type>;
-    using kernel_type = jaal::kernel::kernel<Two, event_type, sim_clock>;
+    using kernel_type = jaal::kernel::kernel<Program, event_type, sim_clock>;
 
     struct context {
-        Rig& r;
+        RigOf& r;
         std::size_t emit(const window_events& ev) { return r.kernel.route(jaal::to_kernel_event<event_type>(ev), r.fwd); }
         void stop(int code) { r.kernel.stop(code); }
     };
@@ -108,18 +133,20 @@ struct Rig {
 
     AppConfig   cfg;
     tp          now{};
-    OneDeep     window{std::move(*platform::Headless::open(mayag::detail::window_config(cfg)))};
+    Window      window{std::move(*platform::Headless::open(mayag::detail::window_config(cfg)))};
     host_type   host{window, cfg};
     jaal::forward_host<host_type, event_type> fwd{host};
     kernel_type kernel{kernel_type::start(fwd, sim_clock{}, mayag::detail::kernel_options(cfg), [] {})};
     context     cx{*this};
 
-    explicit Rig(double budget = 0.0) : cfg(config(budget)) {
+    explicit RigOf(double budget = 0.0) : cfg(config(budget)) {
         window.sim_now = &now;
         host.set_clock(kernel.clock());
     }
     void set(tp t) { now = t; kernel.clock().set(t); }
 };
+
+using Rig = RigOf<Two, OneDeep>;
 
 struct Result { int hovers = 0; int late = 0; int disagree = 0; int spins = 0; std::chrono::nanoseconds worst{}; };
 
@@ -241,6 +268,50 @@ void out_of_sight() {
     ok(r.window.presented.size() > then, "a new size is drawn out of sight too");
 }
 
+/// Input draws a frame ahead of the clock's next, on a window that shows the
+/// newest: the clock keeps to the display all the same. It counted each as a
+/// refresh of its own, and booked the next one further off with every move: a
+/// list ran too fast under the finger, and stood still when it left (a Pixel
+/// 6a: 311 ms).
+void finger(std::chrono::nanoseconds every) {
+    std::printf("-- a finger that moves every %.1f ms, and leaves\n", std::chrono::duration<double, std::milli>(every).count());
+    const auto period = std::chrono::nanoseconds{16'666'667};
+    std::chrono::nanoseconds rest{};
+    double drift = 0.0;
+    for (std::uint64_t seed = 1; seed <= 20; ++seed) {
+        RigOf<Glide, Newest> r;
+        Rng rng{seed};
+        const auto turn = [&] { if (r.kernel.step(r.fwd).model_changed || r.host.owes_frame()) r.host.present(r.kernel); };
+        r.host.present(r.kernel);
+        tp next_input = r.now + 100ms;
+        const tp lifts = r.now + 1100ms, end = lifts + 600ms;
+        tp from{}, last{};   // the clock's frames: the first under the finger, the last
+        double ran = 0.0;
+        while (r.now < end) {
+            const auto hint = r.host.wait_hint();
+            const tp timer = hint ? r.now + *hint + rng.upto(1ms) : tp::max();
+            const bool input = next_input <= timer && next_input < lifts;
+            if (!input && timer == tp::max()) break;
+            r.set(input ? next_input : timer);
+            const double before = r.kernel.model().ran;
+            if (input) {
+                r.window.push(MouseMove{Vec2{static_cast<float>(rng.next() % 300), 20.0f}, Vec2{}, Mods{}});
+                r.host.pump(r.cx);
+                next_input = r.now + every - 500us + rng.upto(1ms);
+            }
+            for (int i = 0; i < 3; ++i) turn();   // (a frame's own message is folded at once, and drawn)
+            if (r.kernel.model().ran == before) continue;
+            if (from == tp{} && r.now > tp{} + 100ms) { from = r.now; ran = r.kernel.model().ran; }
+            if (last != tp{} && r.now > lifts - 50ms) rest = std::max(rest, r.now - last);
+            last = r.now;
+            drift = std::max(drift, std::abs((r.kernel.model().ran - ran) - std::chrono::duration<double>(last - from).count()));
+        }
+        if (last < end - 2 * period) rest = std::max(rest, end - last);
+    }
+    ok(rest <= 2 * period + 2ms, "it glides on when the finger leaves (longest rest " + std::to_string(std::chrono::duration<double, std::milli>(rest).count()) + " ms)");
+    ok(drift <= 0.034, "a second of motion a second, moved or not (off by " + std::to_string(drift * 1e3) + " ms)");
+}
+
 /// Glyphs never drawn before, more of them than a frame's budget: they come
 /// over several frames, all of them, and then it rests.
 void budget(double ms) {
@@ -296,6 +367,9 @@ int main() {
     ok(all.disagree == 0, "agree: owes_frame() whenever frame_due() has come (" + std::to_string(all.disagree) + " not)");
     ok(all.spins == 0, "no spin: the loop never re-asks at once forever (" + std::to_string(all.spins) + " runs spun)");
     out_of_sight();
+    finger(12ms);
+    finger(5ms);
+    finger(40ms);
     budget(0.0);
     budget(1e-6);
     // (what a phone asks for, on the displays phones have: a frame has time for more than its glyphs)

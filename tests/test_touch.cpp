@@ -196,6 +196,9 @@ void finger_keeps_what_it_began_on() {
     (void)to(tree(0), drag({-9, 0}));
     (void)to(tree(0), drag({}, true));
     check(spent({-9, 0}), "across a row there is no glide: it went where it goes as the finger lifted");
+    Node stick = (h(box() | size(60, 56) | no_glide | id_of("stick"))).build(), page = (h(box() | size(60, 56) | id_of("page"))).build();
+    const auto flung = [&](Node& n) { layout::layout_tree(n, {60, 56}, layout::default_measurer()); Interaction i; ScrollEvent e = drag({0, -9}); e.position = {30, 28}; (void)i.handle(Event{e}, n, 0.0); e.momentum = true; (void)i.handle(Event{e}, n, 0.1); return i.take_glide_spent(); };
+    check(flung(stick) && !flung(page), "a stick does not glide; what reads along a page does");
     Hand h;
     h.down(1.0, {0, 500});
     for (int i = 1; i <= 8; ++i) h.move(1.0 + 0.01 * i, {0, 500.0f - 20.0f * static_cast<float>(i)});

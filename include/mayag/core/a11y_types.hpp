@@ -81,6 +81,15 @@ enum class Role : std::uint8_t {
     return "unknown";
 }
 
+/// One acts on it, not only hears it.
+[[nodiscard]] constexpr bool presses(Role r) noexcept {
+    switch (r) {
+        case Role::button: case Role::link: case Role::checkbox: case Role::radio:
+        case Role::text_field: case Role::slider: case Role::tab: case Role::menu_item: return true;
+        default: return false;
+    }
+}
+
 /// Semantic state a screen reader announces alongside the role.
 struct State {
     bool selected = false;
@@ -113,6 +122,9 @@ struct Spoken {
     std::string   label, description;
     Scrolls       scrolls{};
     friend bool operator==(const Spoken&, const Spoken&) = default;
+
+    /// It goes by degrees, along its width.
+    [[nodiscard]] bool slides() const noexcept { return role == Role::slider && state.has_value && bounds.size.x > bounds.size.y; }
 };
 
 }  // namespace mayag::a11y

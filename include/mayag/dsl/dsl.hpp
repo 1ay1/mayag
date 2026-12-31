@@ -1905,6 +1905,14 @@ struct OwnsKeysMod {
 };
 inline constexpr OwnsKeysMod owns_keys{};
 
+/// A finger flung off it moves it no further (a stick, a dial): without this
+/// what a drag began on glides on, and a touch meanwhile only stops that.
+struct NoGlideMod {
+    MAYAG_MODIFIER(NoGlideMod, caps::none, caps::none, caps::none, "no_glide");
+    constexpr void apply(Style& s) const { s.no_glide = true; }
+};
+inline constexpr NoGlideMod no_glide{};
+
 /// Tab passes this subtree by: it is walked with keys of its own (a list's
 /// arrows). See AppConfig::keyboard_navigation.
 struct SkipTabMod {

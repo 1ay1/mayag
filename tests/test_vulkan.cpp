@@ -918,7 +918,10 @@ int main() {
         DrawList away, plain, last_away;
         away.keep_away(true);
         last_away.keep_away(true);
-        std::vector<std::uint8_t> ga, gb, glast;
+        std::vector<std::uint8_t> ga, gb, glast, gp;
+        backend::VulkanDevice in_part;   // draws of every frame what the boxes tell, over the one before
+        in_part.set_partial(true);
+        bool parts = in_part.init_offscreen();
         std::vector<DrawList::Range> changed;
         std::vector<render::DamageBox> boxes;
         bool settled = true, planned = true, pixels = true, told = true, bounded = true, still = true;
@@ -994,7 +997,9 @@ int main() {
                 still = !same_list || ga == glast;
                 if (same_list) ++skipped;
                 // and the boxes it tells the compositor hold every pixel that changed
-                if (render::damage(away, last_away, changed, W, H, boxes)) {
+                const bool some = render::damage(away, last_away, changed, W, H, boxes);
+                parts = parts && in_part.render_offscreen(away, W, H, clear, gp, some ? &boxes : nullptr) && gp == ga;
+                if (some) {
                     ++boxed;
                     for (int y = 0; y < H && bounded; ++y)
                         for (int x = 0; x < W && bounded; ++x) {
@@ -1006,6 +1011,7 @@ int main() {
                         }
                 }
             }
+            else parts = parts && in_part.render_offscreen(away, W, H, clear, gp) && gp == ga;
             glast = ga;
             last_away.swap_commands(away);
         }
@@ -1016,6 +1022,7 @@ int main() {
         check(told, "diff tells every instance in the list the last list did not hold there");
         check(still && skipped > 0, "lists that are the same draw the same picture");
         check(bounded && boxed > 20 && retyped > 10, "damage holds every pixel that differs from the frame before");
+        check(parts, "a frame drawn in part, over the one before, is the frame drawn whole");
     }
 
     std::printf("\n%s  %d checks, %d failures\n",

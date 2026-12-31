@@ -512,6 +512,9 @@ struct Style {
     /// what was painted is moved and scaled. Its glyphs are those it has at
     /// rest, not new ones for every size on the way.
     bool          moves = false;
+    /// A finger flung off it moves it no further: the drag ends as it lifts,
+    /// and the next touch is a tap or a hold like any other.
+    bool          no_glide = false;
     /// Eight app-defined states, matched by `st::flag<N>`.
     std::uint8_t  flags = 0;
     Transition    transition{};

@@ -122,7 +122,7 @@ void pad() {
     for (int i = 0; i < 10; ++i) x += p.steps({.delta = {5, 0}}).x;
     check(x == 3, "fifty px along the pad: three steps, however many moves");
     (void)p.steps({.ended = true});
-    check(p.steps({.delta = {15, 0}}).x == 0, "a new slide starts from nothing");
+    check(p.steps({.delta = {5, 0}}).x == 0, "a new slide starts from nothing");
     // out to the right and there it stays
     const auto drag = [](Vec2 d, Vec2 at) { return Scrolled{.delta = d, .at = at}; };
     const auto rest = [](KeyPad& k, float s) { KeyPad::Steps n; for (float t = 0.0f; t < s; t += 1.0f / 60) { const auto a = k.tick(1.0f / 60); n.x += a.x; n.y += a.y; } return n; };
@@ -165,6 +165,51 @@ void pad() {
     check(q.press({60, 20}, {-1, 0}) == KeyPad::Steps{-1, 0} && rest(q, 1.0f).x <= -8, "held on a side, it goes that way at once and on");
     const int pushed = q.made;
     check(pushed >= 9 && q.way == PadSteps{-1, 0}, "and counts");
+    // one press is one arrow, however the finger does it
+    const Vec2 glass{576, 576};
+    const auto pressed = [&](Vec2 by, PadSteps side, int moves = 3) {
+        KeyPad k;
+        const PadFrom from{side, glass};
+        PadSteps n;
+        const auto add = [&](PadSteps s) { n.x += s.x; n.y += s.y; };
+        for (int i = 1; i <= moves; ++i) { add(k.steps(drag(by / static_cast<float>(moves), Vec2{538, 500} + by * (static_cast<float>(i) / static_cast<float>(moves))), kPadStep, from)); add(k.tick(1.0f / 60)); }
+        add(k.steps({.ended = true}, kPadStep, from));
+        check(!k.held, "let go, it is over");
+        return n;
+    };
+    check(pressed({0, -10}, {}) == PadSteps{0, -1} && pressed({9, 1}, {}) == PadSteps{1, 0} && pressed({-14, 3}, {0, 1}) == PadSteps{-1, 0} && pressed({2, 18}, {1, 0}, 1) == PadSteps{0, 1}, "a flick is one arrow, the way it goes");
+    check(pressed({3, 2}, {0, -1}) == PadSteps{0, -1} && pressed({0, -4}, {-1, 0}) == PadSteps{-1, 0}, "a tap that slips is the side it came down on");
+    check(pressed({3, 0}, {}) == PadSteps{1, 0}, "...in the middle, the way it slipped");
+    check(pressed({}, {0, 1}, 0) == PadSteps{0, 1} && pressed({}, {}, 0) == PadSteps{}, "put on something that still glides, it is a tap as well");
+    check(pad_tap({5, 0}) == PadSteps{1, 0} && pad_tap({-2, -6}) == PadSteps{0, -1} && pad_tap({1, 1}) == PadSteps{} && pad_side({5, 0}) == PadSteps{}, "a tap near the middle is an arrow, a hold there is not");
+    // at the right edge there are 30 px to go that way: as far as it goes is far out
+    KeyPad r;
+    const PadFrom corner{{}, glass};
+    (void)r.steps(drag({2, 0}, {548, 500}), kPadStep, corner);
+    (void)r.steps(drag({}, {572, 500}), kPadStep, corner);
+    (void)rest(r, 1.0f);
+    const int edge = rest(r, 1.0f).x;
+    check(r.running() && edge > 40, "at the edge of the glass it runs too, and fast: " + std::to_string(edge) + " a second");
+    (void)r.steps(drag({}, {550, 500}), kPadStep, corner);
+    check(rest(r, 0.5f).x == 0 && !r.running(), "and stops when brought back");
+    (void)r.steps({.ended = true});
+    // a slow slide is as many as the finger makes, and none of its own
+    KeyPad w;
+    int made = 0;
+    for (int i = 1; i <= 60; ++i) made += w.steps(drag({-2, 0}, {538.0f - 2.0f * static_cast<float>(i), 500}), kPadStep, corner).x + w.tick(1.0f / 60).x;
+    check(made == -8 && !w.running(), "120 px in a second: eight, by the finger alone: " + std::to_string(made));
+    // the whole height of the bar is the pad's, and the margin beside it
+    const Theme t = looks::touch();
+    const Ctx c{{360, 640}, 3.0f, 0.0, t, nullptr};
+    for (const auto at : {TouchKeys::Pad::left, TouchKeys::Pad::middle, TouchKeys::Pad::right}) {
+        const TouchKeys as{.pad = at};
+        Node bar = touch_keys(c, "k", ScrollState{}, std::vector<TouchKey>(4, TouchKey{"x"}), as);
+        layout::layout_tree(bar, {360, as.height(true)}, layout::default_measurer());
+        const Node& n = *bar.find(node_id("k", part_pad));
+        const Rect is = n.frame(), seen = n.children().front().frame();
+        check(is.size.y == as.height(true) && (at != TouchKeys::Pad::right || is.right() == 360.0f) && (at != TouchKeys::Pad::left || is.origin.x == 0.0f), "its target goes to the edges");
+        check((seen.origin + seen.size * 0.5f - is.origin - as.middle(true)).length() < 0.6f, "and its middle is that of what is seen");
+    }
 }
 /// How things come and go.
 void presence() {

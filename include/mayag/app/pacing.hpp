@@ -38,6 +38,11 @@
 //      (platform/latch.hpp), never assumed: it is the program's time, the GPU's and
 //      the compositor's together. A phone's GPU alone takes longer than the
 //      2 ms a desktop's frame needs, and each frame then shows a refresh late.
+//   9. A tick that input pulls ahead of its booking serves the refresh it is
+//      drawn in (tick_target, unbooked), and moves by what is left of it --
+//      nothing, for the second in one refresh. Served from the booking, each
+//      move of a finger counted a refresh and booked the next one further
+//      off: a list ran too fast, and stood still for 311 ms once let go.
 
 #include <algorithm>
 #include <chrono>

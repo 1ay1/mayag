@@ -498,8 +498,10 @@ class window_host {
         // landed at +5 / +10 ms). With a replacing swapchain a tick NOW costs
         // no latency, so the tick comes now, with the real elapsed dt.
         if (emitted_ != emitted_at_tick_ && input_since_render_ && animating() && !external_loop_ &&
-            window_replaces_queued() && (slot_of(now) != drawn_slot_ || draws_in_slot_ < kFreshPerSlot))
-            next_frame_ = std::min(next_frame_, now);
+            window_replaces_queued() && (slot_of(now) != drawn_slot_ || draws_in_slot_ < kFreshPerSlot) && now < next_frame_) {
+            next_frame_ = now;
+            booked_tick_.reset();   // (ahead of the booked one: it serves the refresh it is drawn in -- pacing rule 9)
+        }
         if (const auto dt = take_frame()) {
             emitted_at_tick_ = emitted_;
             if (tracked_.animating()) { tracked_.step_all(*dt); dirty_ = true; }

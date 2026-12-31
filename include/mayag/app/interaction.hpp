@@ -419,7 +419,7 @@ class Interaction {
     /// a tab, which went where it goes when the finger lifted (SwipeState).
     [[nodiscard]] static bool spent(const Node& root, std::uint64_t target, Vec2 d) noexcept {
         const Node* n = target != 0 ? root.find(target) : nullptr;
-        if (n == nullptr) return true;
+        if (n == nullptr || n->style().no_glide) return true;
         const ScrollState* s = n->style().layout.scroll;
         if (s == nullptr) return d.y == 0.0f;
         const auto stuck = [](float by, float at, float most) { return by == 0.0f || (by > 0.0f ? at <= 0.5f : at >= most - 0.5f); };
