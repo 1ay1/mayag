@@ -183,6 +183,10 @@ struct Cards {
         for (int i = 0; i < 6; ++i) {
             const auto build = [&] {
                 std::vector<Node> rows;
+                if (i % 2 != 0) {   // (nothing in it is out of sight: its lines alone go on past the edge)
+                    for (int r = 0; r < 2; ++r) rows.push_back((text_owned("card " + std::to_string(i) + " a line that is longer than its card is wide") | fg(var::text_primary)).build());
+                    return (v(std::move(rows)) | size(120, 50) | clip).build();
+                }
                 for (int r = 0; r < 5; ++r) rows.push_back((h(text_owned("card " + std::to_string(i) + " row " + std::to_string(r)) | fg(var::text_primary)) | absolute(4.0f, static_cast<float>(r) * 18.0f) | size(300, 18)).build());
                 return (v(h_list(std::move(rows)) | size(300, 90)) | size(120, 50) | clip).build();
             };

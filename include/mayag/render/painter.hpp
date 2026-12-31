@@ -213,12 +213,12 @@ class PaintCache {
             // Painted partly (or wholly) outside its clip, a recording lacks
             // what was culled: a row that has scrolled into view since must
             // not replay the nothing it painted below the edge. (Unless the
-            // clip went with it, a card's own on a page: that cuts the same.)
+            // clip went with it, a card's own on a page: that cuts the same,
+            // and a line wider than its card is no reason to paint it again.)
             const auto near = [](float a, float b) { return num::abs(a - b) < 0.01f; };
             const bool with_it = near(cur.origin.x, e.clip.origin.x + d.x) && near(cur.origin.y, e.clip.origin.y + d.y) &&
                                  near(cur.size.x, e.clip.size.x) && near(cur.size.y, e.clip.size.y);
-            const bool usable = e.cut ? with_it
-                                      : !bounded || e.bounds.size.x <= 0.0f || cur.intersect(moved) == moved;
+            const bool usable = with_it || (!e.cut && (!bounded || e.bounds.size.x <= 0.0f || cur.intersect(moved) == moved));
             if (usable) {
                 e.frame = frame_;
                 if (verify_) verify(n, dl, opts, opacity, xf, *e.rec, d);
