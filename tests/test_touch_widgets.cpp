@@ -215,7 +215,7 @@ void presence() {
         render::paint(n_, dl, {});
         std::vector<float> all;
         for (const auto& i : dl.instances()) for (const float x : {static_cast<float>(i.kind), i.rect.x, i.rect.y, i.rect.z, i.rect.w, i.radii.x, i.params.x, i.axis.x, i.axis.y, i.axis.z, i.axis.w}) all.push_back(x);
-        for (const auto& b : dl.batches()) for (const float x : {b.clip.origin.x, b.clip.size.x}) all.push_back(x);
+        for (const auto& part : dl.batches()) for (const float x : {part.clip.origin.x, part.clip.size.x}) all.push_back(x);
         return all;
     };
     const auto there = ink(false), moved = ink(true);

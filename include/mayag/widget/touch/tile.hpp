@@ -49,7 +49,8 @@ template <ControlContext C>
          | size(o.size.x, o.size.y) | shrink(0.0f) | radius(t.radius_medium) | bg(t.surface)
          | border(e.width + stir, mix(e.color, tone, stir))
          | shadow(e.drop > 0.0f ? 0.5f : 24.0f * stir, e.drop > 0.0f ? mix(e.color, tone, stir) : tone.fade(0.55f * stir), {e.drop, e.drop})
-         | when(state::pressed, scale(0.97f)) | transition() | role(a11y::Role::button) | label(o.title) | id_of(id);
+         // (only the press springs: `stir` comes in steps, and a spring after each is every refresh drawn)
+         | when(state::pressed, scale(0.97f)) | transition(transition_props::transform) | role(a11y::Role::button) | label(o.title) | id_of(id);
 }
 
 /// The place where another would be: what makes it.

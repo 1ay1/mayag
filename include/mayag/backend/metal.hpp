@@ -500,7 +500,7 @@ class MetalDevice {
             accept_keys();
             canvas_ok_ = true;
             canvas_behind_ = false;
-            damage_px_ += static_cast<double>(region.size.x) * region.size.y;
+            damage_px_ += static_cast<double>(region.size.x) * static_cast<double>(region.size.y);
         } else {
             encode_pass(texture, list, clear, viewport_.x * dpi_, viewport_.y * dpi_, drawable, /*wait=*/false);
             canvas_ok_ = false;
