@@ -212,8 +212,12 @@ class PaintCache {
             const Rect moved{Vec2{e.bounds.origin.x + d.x, e.bounds.origin.y + d.y}, e.bounds.size};
             // Painted partly (or wholly) outside its clip, a recording lacks
             // what was culled: a row that has scrolled into view since must
-            // not replay the nothing it painted below the edge.
-            const bool usable = e.cut ? d.x == 0.0f && d.y == 0.0f && cur == e.clip
+            // not replay the nothing it painted below the edge. (Unless the
+            // clip went with it, a card's own on a page: that cuts the same.)
+            const auto near = [](float a, float b) { return num::abs(a - b) < 0.01f; };
+            const bool with_it = near(cur.origin.x, e.clip.origin.x + d.x) && near(cur.origin.y, e.clip.origin.y + d.y) &&
+                                 near(cur.size.x, e.clip.size.x) && near(cur.size.y, e.clip.size.y);
+            const bool usable = e.cut ? with_it
                                       : !bounded || e.bounds.size.x <= 0.0f || cur.intersect(moved) == moved;
             if (usable) {
                 e.frame = frame_;

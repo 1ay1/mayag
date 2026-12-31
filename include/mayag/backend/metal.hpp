@@ -412,9 +412,8 @@ class MetalDevice {
     /// the main thread, and each hover reached the screen 50-100 ms late.
     /// The window reports this as a full queue, so the host holds the draw
     /// and the next one carries the freshest input instead.
-    /// `frames`: so many of the last ones are (its queue is in order).
-    [[nodiscard]] bool busy(std::size_t frames = 1) const noexcept {
-        const id c = ring_[(slot_ + ring_size + 1 - std::clamp<std::size_t>(frames, 1, ring_size)) % ring_size].last_cmd;
+    [[nodiscard]] bool busy() const noexcept {
+        const id c = ring_[slot_].last_cmd;
         return c != nullptr && mtl::msg<std::uint64_t>(c, mtl::sel("status")) < 4;   // < MTLCommandBufferStatusCompleted
     }
     /// Returns once the GPU is done with every frame submitted (its one queue is in order).

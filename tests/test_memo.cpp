@@ -167,6 +167,50 @@ std::vector<std::vector<std::uint8_t>> run_pane() {
     return frames;
 }
 
+// Cards on a page: what is in one reaches past the card's own clip, and is cut
+// by it the same wherever the page has gone.
+std::uint64_t g_card_hits = 0, g_card_misses = 0;
+struct Cards {
+    using Model = Pane::Model;
+    using By = Pane::By;
+    using Msg = std::variant<By>;
+    using Cmd = mayag::Cmd<Msg>;
+    using Sub = mayag::Sub<Msg>;
+    static Cmd init(Model&) { return {}; }
+    static Cmd update(Model& m, By b) { m.top += b.dy; return {}; }
+    static Node view(const Model& m) {
+        std::vector<Node> layers;
+        for (int i = 0; i < 6; ++i) {
+            const auto build = [&] {
+                std::vector<Node> rows;
+                for (int r = 0; r < 5; ++r) rows.push_back((h(text_owned("card " + std::to_string(i) + " row " + std::to_string(r)) | fg(var::text_primary)) | absolute(4.0f, static_cast<float>(r) * 18.0f) | size(300, 18)).build());
+                return (v(h_list(std::move(rows)) | size(300, 90)) | size(120, 50) | clip).build();
+            };
+            Node look = g_memo ? memo(static_cast<std::uint64_t>(i) + 500, build)
+                               : [&] { Node w{NodeKind::box}; w.add_child(build()); return w; }();
+            layers.push_back((h(node(std::move(look))) | size(120, 50) | clip | bg(var::surface) | absolute(i % 2 == 0 ? 0.0f : 130.0f, static_cast<float>(i / 2) * 60.0f - m.top)).build());
+        }
+        return (v(h_list(std::move(layers)) | size(260, 130) | clip) | pad(30) | bg(var::background)).build();
+    }
+};
+
+std::vector<std::vector<std::uint8_t>> run_cards() {
+    std::vector<std::vector<std::uint8_t>> frames;
+    AppConfig cfg;
+    cfg.size = {320, 200};
+    (void)run_headless<Cards>(cfg, [&](auto& rt) {
+        const auto shot = [&] { rt.tick(); frames.push_back(rt.window().read_pixels()); };
+        shot(), shot();
+        const auto was = rt.host().paint_cache_stats();
+        for (int k = 0; k < 8; ++k) { rt.send(Cards::By{k < 4 ? 1.0f : -1.0f}); shot(); }   // (the page's edges cut the first two and the last two)
+        g_card_hits = rt.host().paint_cache_stats().hits - was.hits;
+        g_card_misses = rt.host().paint_cache_stats().misses - was.misses;
+        for (const float dy : {30.f, 25.f, 0.f, -40.f, 7.f, -22.f}) { rt.send(Cards::By{dy}); shot(); }
+        return 0;
+    });
+    return frames;
+}
+
 }  // namespace
 
 int main() {
@@ -260,6 +304,16 @@ int main() {
         check(want.size() == got.size() && want.size() > 10 && want[1] != want[2], "the pane scrolled");
         for (std::size_t i = 0; i < want.size() && i < got.size(); ++i)
             check(want[i] == got[i], "pane frame " + std::to_string(i) + ": rows scrolled in from past the edge are drawn");
+    }
+    {
+        g_memo = false;
+        const auto want = run_cards();
+        g_memo = true;
+        const auto got = run_cards();
+        check(want.size() == got.size() && want.size() > 10 && want[1] != want[2], "the cards scrolled");
+        for (std::size_t i = 0; i < want.size() && i < got.size(); ++i)
+            check(want[i] == got[i], "cards frame " + std::to_string(i) + ": what a card's own clip cut is cut where it has gone");
+        check(g_card_hits == 16, "...and the two whole on the page are replayed in all eight frames (those its edge cuts are painted): " + std::to_string(g_card_hits) + " replayed, " + std::to_string(g_card_misses) + " painted");
     }
     std::printf("\n%s  %d checks, %d failures\n", failures == 0 ? "PASS" : "FAIL", checks, failures);
     return failures == 0 ? 0 : 1;
