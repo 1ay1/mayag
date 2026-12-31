@@ -1800,6 +1800,7 @@ class window_host {
             dpi_  = r->dpi_scale;
             safe_ = r->safe;
             dirty_ = resized_ = true;
+            geometry_streak_ = 0;   // a new size moves the measurements by itself
         }
         if (std::holds_alternative<FrameEvent>(ev)) return;   // the host owns the clock now
         if (std::holds_alternative<MouseDown>(ev) || std::holds_alternative<KeyEvent>(ev) ||

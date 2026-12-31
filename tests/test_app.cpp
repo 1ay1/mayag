@@ -927,6 +927,18 @@ void test_scroll_feedback() {
         check(rt.model().sc.viewport.x == 1200.0f, "the viewport is the padding box: the node's full width");
         check(col && std::abs(col->origin.x - 450.0f) < 1.0f, "and the column is centred");
         check(!rt.host().layout_oscillation_detected(), "nothing is flagged");
+
+        // the window's edge pulled: every frame measures anew, and rightly so
+        for (int i = 1; i <= 12; ++i) {
+            rt.window().resize({1200.0f - static_cast<float>(i) * 10.0f, 400});
+            rt.tick();
+        }
+        check(!rt.host().layout_oscillation_detected(), "nor is a window being resized");
+        const auto pulled = rt.window().frames_presented();
+        for (int i = 0; i < 4; ++i) rt.tick();
+        check(rt.window().frames_presented() > pulled, "and its last size gets the frame that settles it");
+        const auto last = rt.node_rect(node_id("col"));
+        check(last && std::abs(last->origin.x - 390.0f) < 1.0f, "with the column centred in it");
     });
 
     run_headless<Oscillator>(kCfg, [](auto& rt) {
