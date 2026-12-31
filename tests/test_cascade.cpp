@@ -369,8 +369,8 @@ static void test_transitions() {
         check(!only.animating() && same(find(n1, "o").style().fill.color, colors::white), "a colour the transition does not carry is there at once, and no clock runs for it");
         Node n2 = tile(colors::black, 0.5f);
         only.apply(n2, 1.0 / 60.0);
-        const float a = find(n2, "o").style().transform.a;
-        check(only.animating() && a > 0.5f && a < 1.0f && same(find(n2, "o").style().fill.color, colors::black), "...and what it does carry springs beside it");
+        const float went = find(n2, "o").style().transform.a;
+        check(only.animating() && went > 0.5f && went < 1.0f && same(find(n2, "o").style().fill.color, colors::black), "...and what it does carry springs beside it");
     }
 
     // The common hover looks ADD something. Each must animate in, not cut.
