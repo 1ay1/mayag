@@ -1051,7 +1051,7 @@ class window_host {
     void run_world_inline(bool on) noexcept { world_lane_on_ = !on; }
     /// World effects handed to the lane so far (0 when they run inline).
     [[nodiscard]] std::uint64_t world_posted() const noexcept { return world_posted_; }
-    void handle(const SetCursor& e)      { window_.set_cursor(e.shape); }
+    void handle(const SetCursor& e)      { show_cursor(window_, e.shape); }
     void handle(const SetFontFeatures& e) {
         if (!cfg_.fonts) return;
         const auto before = cfg_.fonts->generation();
@@ -1355,7 +1355,7 @@ class window_host {
             if (const Overlay* o = s.overlays.empty() ? nullptr : s.overlays.hit(s.input.cursor())) return cursor_at(o->content, s.input.cursor());
             return cursor_at(s.tree, s.input.cursor());
         }();
-        if (want != s.cursor) { s.cursor = want; s.win.set_cursor(want); }
+        if (want != s.cursor) { s.cursor = want; show_cursor(s.win, want); }
     }
 
     /// Draw every child window that changed (or animates).
@@ -2424,8 +2424,14 @@ class window_host {
         const CursorShape want = wanted_cursor();
         if (want != current_cursor_) {
             current_cursor_ = want;
-            window_.set_cursor(want);
+            show_cursor(window_, want);
         }
+    }
+    template <class Win>
+    static void show_cursor(Win& w, CursorShape c) {
+        if (c != CursorShape::none) w.set_cursor(c);
+        else if constexpr (requires { w.hide_cursor(); }) w.hide_cursor();
+        else w.set_cursor(CursorShape::arrow);
     }
   public:
     /// The pointer shape currently shown (for tests).

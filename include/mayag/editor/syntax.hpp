@@ -127,6 +127,7 @@ struct Language {
     bool ini_like         = false;   ///< TOML: [section], key =
     bool markdown         = false;
     bool dollar_vars      = false;   ///< shell $VAR
+    bool comment_leads    = false;   ///< line_comment is one only where it begins its line (Vim's \", COBOL's *)
     std::string_view line_comment2{};   ///< a second way to begin a comment (PHP's #, HCL's //)
     std::string_view word_chars{};      ///< what a name goes on with besides letters, digits and _ (Lisp's -, Ruby's ?)
     bool nocase           = false;   ///< SELECT is select: the words are listed in lower case
@@ -1170,7 +1171,7 @@ inline LineState highlight_line(const Language& lang, std::string_view s, LineSt
             i = e;
             continue;
         }
-        if (starts(i, lang.line_comment) || starts(i, lang.line_comment2)) {
+        if ((starts(i, lang.line_comment) && (!lang.comment_leads || s.find_first_not_of(" \t") == i)) || starts(i, lang.line_comment2)) {
             // a lone # begins a comment where a word could begin: not in a#b, http://x/#top, color=#fff
             const bool lone_hash = c == '#' && (starts(i, lang.line_comment) ? lang.line_comment.size() : lang.line_comment2.size()) == 1;
             const char before = i > 0 ? s[i - 1] : ' ';

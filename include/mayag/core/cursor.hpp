@@ -22,6 +22,7 @@ enum class CursorShape : int {
     zoom_in = 22, zoom_out = 23, col_resize = 24, row_resize = 25,
     resize_n = 26, resize_e = 27, resize_s = 28, resize_w = 29,
     resize_ne = 30, resize_nw = 31, resize_se = 32, resize_sw = 33,
+    none = 34,   // no pointer at all: over a film that plays
 };
 
 /// A shape by name: CSS names (kitty's OSC 22 table) and the X11
@@ -29,6 +30,7 @@ enum class CursorShape : int {
 [[nodiscard]] constexpr std::optional<CursorShape> cursor_named(std::string_view n) noexcept {
     struct Name { std::string_view name; CursorShape shape; };
     constexpr Name names[] = {
+        {"none", CursorShape::none},
         {"default", CursorShape::arrow},        {"left_ptr", CursorShape::arrow},       {"arrow", CursorShape::arrow},
         {"top_left_arrow", CursorShape::arrow},
         {"text", CursorShape::text},            {"xterm", CursorShape::text},           {"ibeam", CursorShape::text},
