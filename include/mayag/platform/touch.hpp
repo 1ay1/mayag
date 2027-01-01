@@ -212,7 +212,7 @@ class TouchGestures {
     }
 
     void cancel(std::vector<Event>& out) {
-        if (state_ == State::hold) out.emplace_back(MouseUp{last_, MouseButton::left, Mods{}});
+        if (state_ == State::hold) out.emplace_back(MouseUp{last_, MouseButton::left, Mods{}, true});
         if (state_ == State::drag) out.emplace_back(ScrollEvent{.position = start_, .precise = true, .ended = true, .touch = true});
         state_ = State::idle;
     }

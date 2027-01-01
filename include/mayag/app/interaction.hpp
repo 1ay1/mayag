@@ -254,7 +254,7 @@ class Interaction {
                     // Wandering off a button and coming back before releasing
                     // IS a click, on every platform. An earlier version also
                     // required `!dragged_`, which broke exactly that case.
-                    if (hit == was) {
+                    if (hit == was && !e.cancelled) {
                         // The click completes the press, so it carries the
                         // count the press was given (see MouseDown above).
                         Gesture g{Gesture::Kind::click, was, e.position, local,

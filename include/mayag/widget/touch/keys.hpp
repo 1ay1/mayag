@@ -9,9 +9,10 @@
 //
 //   tap a side      that arrow, once; also when the finger slips a little
 //   hold a side     that arrow, on and on
-//   flick           that arrow, once
-//   slide           one more every `step` px; stay out there and it goes on by
-//                   itself, the faster the farther. Turn, and it turns. Come
+//   swipe           that arrow, once, however far it goes
+//   slide           a finger that stays, and takes its time: one more every `step`
+//                   px; rest out there and it goes on by itself, the faster the
+//                   farther. Turn, and it turns. Come
 //                   back, and it stops. Beside the glass's edge "out there" is
 //                   nearer, so it is in reach that way too.
 //   hold its middle where a ring opens from (ring.hpp)
@@ -65,14 +66,18 @@ struct KeyPad {
     using Steps = PadSteps;
     static constexpr float kFar = 32.0f;      ///< px out: here it goes on by itself
     static constexpr float kMost = 92.0f;     ///< farther is no faster, and the middle comes along: the way back is never long
-    static constexpr float kSoon = 0.18f;     ///< s out there before it does (a quick slide is only that)
-    static constexpr float kFirst = 6.0f;     ///< px (of a drag, so past its slop) to the first step: a flick is an arrow
+    static constexpr float kSoon = 0.14f;     ///< s of rest out there before it does
+    static constexpr float kFirst = 6.0f;     ///< px (of a drag, so past its slop) to the first step: a swipe is an arrow
+    static constexpr float kSwipe = 0.3f;     ///< s a slide is taken for a swipe, which is that one arrow
+    static constexpr float kSwift = 200.0f, kStill = 60.0f;   ///< px/s: faster, it is a swipe for longer; slower, the finger rests
     static constexpr float kSlow = 9.0f, kFast = 80.0f, kFastLines = 30.0f;   ///< steps a second, just out and all the way; up and down
 
     Vec2  out{}, rest{}, last{};  ///< from its middle to the finger; not yet a step; where it was
     Vec2  glass{};                ///< PadFrom::glass
     float beyond = 0.0f, ran = 0.0f, owed = 0.0f;
+    float age = 0.0f, gone = 0.0f, pace = 0.0f;   ///< s it is held; px since the last tick; px/s, evened out
     bool  held = false, going = false;
+    bool  slides = false;         ///< it is no swipe: the finger stayed
     bool  begun = false;          ///< it made a step
     bool  across = false;         ///< it leans up or down more than along
     int   made = 0;               ///< steps this way, for the eye
@@ -99,7 +104,7 @@ struct KeyPad {
     /// A hold on one of its sides: that arrow now, and on.
     [[nodiscard]] Steps press(Vec2 at, Steps side) noexcept {
         *this = {};
-        held = going = true;
+        held = going = slides = true;
         last = at;
         out = Vec2{static_cast<float>(side.x), static_cast<float>(side.y)} * (kFar + 14.0f);
         across = side.y != 0;
@@ -116,11 +121,17 @@ struct KeyPad {
 
     /// The steps `dt` seconds of being out there make.
     [[nodiscard]] Steps tick(float dt) noexcept {
-        if (!held) return {};
+        if (!held || dt <= 0.0f) return {};
+        // (moves and frames do not come in step: a frame without one is no finger that rests)
+        const float keep = std::exp(-dt / 0.03f);
+        pace = pace * keep + gone / dt * (1.0f - keep);
+        gone = 0.0f;
+        age += dt;
+        if (!slides && age >= kSwipe && pace < kSwift) { slides = true; rest = {}; }
         const float reach = num::abs(across ? out.y : out.x), most = room(), near = far(most);
         if (reach < near) { beyond = ran = owed = 0.0f; going = false; return {}; }
-        beyond += dt;
-        if (!going && beyond < kSoon) return {};
+        beyond = going || pace < kStill ? beyond + dt : 0.0f;
+        if (!going && (!slides || beyond < kSoon)) return {};
         if (!going) { going = true; rest = {}; }
         const float how = std::min((reach - near) / (most - near), 1.0f), top = across ? kFastLines : kFast;
         ran += dt;
@@ -147,19 +158,20 @@ struct KeyPad {
     [[nodiscard]] static float far(float most) noexcept { return std::min(kFar, most * 0.6f); }
     [[nodiscard]] Steps lean_by(Vec2 d, float step) noexcept {
         out = out + d;
+        gone += d.length();
         if (const float l = out.length(); l > kMost) out = out * (kMost / l);
         // it stays with the way it goes until the other is clearly meant
         const float x = num::abs(out.x), y = num::abs(out.y);
         if (!begun) across = y > x;
         else if (across ? x > y * 1.3f : y > x * 1.3f) { across = !across; ran = 0.0f; }
-        if (going) return {};   // (the stick is out: moving it is how fast, and no steps of its own)
+        if (going || (begun && !slides)) return {};   // (the stick is out: moving it is how fast, and no steps of its own; or it is a swipe, and has its arrow)
         rest = rest + d;
         // one way at a time: a slide along is not also a slide across
         const bool along = num::abs(rest.x) >= num::abs(rest.y);
         float& by = along ? rest.x : rest.y;
         int n = 0;
         if (const float first = std::min(kFirst, step); !begun && num::abs(by) >= first) { n = by > 0.0f ? 1 : -1; by -= static_cast<float>(n) * first; }
-        if (begun || n != 0) { const int more = static_cast<int>(by / step); by -= static_cast<float>(more) * step; n += more; }
+        if (slides) { const int more = static_cast<int>(by / step); by -= static_cast<float>(more) * step; n += more; }
         if (n == 0) return {};
         (along ? rest.y : rest.x) = 0.0f;
         beyond = 0.0f;   // (while the finger makes the steps, it does not also go by itself)

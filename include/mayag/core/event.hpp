@@ -227,6 +227,7 @@ struct MouseUp {
     Vec2        position{};
     MouseButton button = MouseButton::left;
     Mods        mods{};
+    bool        cancelled = false;   ///< nobody let go: the system took the finger for itself (a call, the way home). Nothing was chosen
     friend constexpr bool operator==(const MouseUp&, const MouseUp&) = default;
 };
 

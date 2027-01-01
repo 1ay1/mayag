@@ -3,6 +3,7 @@
 // carry a gesture's meaning (swipes, the sheet, the arrow pad) settle right.
 
 #include <mayag/mayag.hpp>
+#include <mayag/platform/touch.hpp>
 #include <mayag/widget/touch/all.hpp>
 
 #include <array>
@@ -149,9 +150,11 @@ void swipes() {
 }
 void pad() {
     KeyPad p;
-    int x = 0;
+    int x = p.steps({.delta = {5, 0}}).x + p.steps({.delta = {5, 0}}).x;
+    for (int i = 0; i < 24; ++i) x += p.tick(1.0f / 60).x;
+    check(x == 1, "begun, a slide is one step");
     for (int i = 0; i < 10; ++i) x += p.steps({.delta = {5, 0}}).x;
-    check(x == 3, "fifty px along the pad: three steps, however many moves");
+    check(x == 4, "and, the finger having stayed, one more every 16 px, however many moves");
     (void)p.steps({.ended = true});
     check(p.steps({.delta = {5, 0}}).x == 0, "a new slide starts from nothing");
     // out to the right and there it stays
@@ -228,7 +231,48 @@ void pad() {
     KeyPad w;
     int made = 0;
     for (int i = 1; i <= 60; ++i) made += w.steps(drag({-2, 0}, {538.0f - 2.0f * static_cast<float>(i), 500}), kPadStep, corner).x + w.tick(1.0f / 60).x;
-    check(made == -8 && !w.running(), "120 px in a second: eight, by the finger alone: " + std::to_string(made));
+    check(made == -6 && !w.running(), "120 px in a second: its first, and then by the finger alone: " + std::to_string(made));
+    // a thumb's swipe, as the glass tells it: one arrow, however far and however fast
+    for (const float far : {20.0f, 50.0f, 80.0f, 120.0f, 180.0f})
+        for (const float s : {0.08f, 0.15f, 0.25f, 0.4f})
+            for (const float hz : {60.0f, 120.0f, 240.0f})
+                for (const float bend : {0.0f, far * 0.35f}) {
+                    platform::TouchGestures fingers;
+                    KeyPad k;
+                    PadSteps n;
+                    std::vector<Event> out;
+                    const auto add = [&](PadSteps a) { n.x += a.x; n.y += a.y; };
+                    const auto touch = [&](platform::TouchInput::Kind kind, float u) {
+                        const float e = u * u * (3.0f - 2.0f * u);
+                        platform::TouchInput in{.kind = kind, .id = 1, .time = static_cast<double>(u * s), .count = 1};
+                        in.points[0] = {1, {205.0f + bend * e * e, 830.0f - far * e}};
+                        fingers.feed(in, out);
+                        for (const Event& ev : out)
+                            if (const auto* m = std::get_if<ScrollEvent>(&ev)) add(k.steps({.delta = m->delta, .ended = m->ended, .momentum = m->momentum, .at = m->at}, kPadStep, {{}, {411, 914}}));
+                        out.clear();
+                    };
+                    touch(platform::TouchInput::Kind::down, 0.0f);
+                    float frame = 1.0f / 90;
+                    for (float t = 1.0f / hz; t < s; t += 1.0f / hz) {
+                        for (; frame < t; frame += 1.0f / 90) add(k.tick(1.0f / 90));
+                        touch(platform::TouchInput::Kind::move, t / s);
+                    }
+                    touch(platform::TouchInput::Kind::up, 1.0f);
+                    check(n == PadSteps{0, -1}, "a swipe of " + std::to_string(static_cast<int>(far)) + " px in " + std::to_string(static_cast<int>(s * 1000)) + " ms is one arrow up, not " + std::to_string(-n.y) + " and " + std::to_string(n.x));
+                }
+    for (const auto how : {platform::TouchInput::Kind::up, platform::TouchInput::Kind::cancel}) {
+        platform::TouchGestures fingers;
+        std::vector<Event> out;
+        fingers.feed({.kind = platform::TouchInput::Kind::down, .id = 1, .points = {{{1, {205, 830}}}}, .count = 1}, out);
+        fingers.tick(0.5, out);
+        fingers.feed({.kind = how, .id = 1, .time = 0.6, .points = {{{1, {205, 830}}}}, .count = 1}, out);
+        const auto* let = out.empty() ? nullptr : std::get_if<MouseUp>(&out.back());
+        check(let != nullptr && let->cancelled == (how == platform::TouchInput::Kind::cancel), "a hold the system takes away was not let go of");
+    }
+    // the same, and the finger stays there: it goes on soon
+    KeyPad stay;
+    for (int i = 1; i <= 6; ++i) { (void)stay.steps(drag({0, -12}, {205, 830.0f - 12.0f * static_cast<float>(i)})); (void)stay.tick(1.0f / 60); }
+    check(rest(stay, 0.1f) == PadSteps{} && rest(stay, 0.5f).y <= -2 && stay.running(), "swiped out and kept there, it goes on by itself");
     // the whole height of the bar is the pad's, and the margin beside it
     const Theme t = looks::touch();
     const Ctx c{{360, 640}, 3.0f, 0.0, t, nullptr};
