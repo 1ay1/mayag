@@ -6,8 +6,9 @@
 // does is tested without a phone.
 //
 //   tap                 a click (two or three close together: click_count)
-//   drag                a precise scroll that follows the finger, along one
-//                       axis when it began along it; let go, it glides
+//   drag                a precise scroll that follows the finger, along the
+//                       one axis it began on (a slanted one: up and down);
+//                       let go, it glides
 //   touch a glide       stops it, and is not a tap (while it is seen to move)
 //   hold                a press with click_count 2, kept while the finger is
 //                       down: a terminal selects the word and drags by words
@@ -38,6 +39,7 @@ struct TouchInput {
 class TouchGestures {
   public:
     static constexpr float  kSlop = 8.0f;             ///< logical px before a touch is a drag
+    static constexpr float  kCatchSlop = 4.0f;        ///< ... and before one put on a glide is seen to go a way
     static constexpr double kHold = 0.38;             ///< s of stillness before it is a hold
     static constexpr double kAgain = 0.30;            ///< s between the taps of a double tap
     static constexpr float  kAgainWithin = 28.0f;
@@ -124,7 +126,7 @@ class TouchGestures {
         note(in.time, last_);
         // (a finger put on a glide stops it: it may drag on, but is no tap)
         state_ = caught ? State::drag : State::pressed;
-        along_ = Axis::both;
+        along_ = Axis::unknown;
         if (caught) speed_ = Vec2{};
     }
 
@@ -154,14 +156,14 @@ class TouchGestures {
             last_ = p->at;
             return;
         }
-        if (state_ == State::pressed) {
+        if (state_ == State::pressed || (state_ == State::drag && along_ == Axis::unknown)) {
             const Vec2 gone = p->at - start_;
-            const float far = length(gone);
-            if (far < kSlop) return;
+            const float far = length(gone), slop = state_ == State::pressed ? kSlop : kCatchSlop;
+            if (far < slop) return;
             state_ = State::drag;
-            along_ = std::abs(gone.y) >= std::abs(gone.x) * 1.4f ? Axis::y : std::abs(gone.x) >= std::abs(gone.y) * 1.4f ? Axis::x : Axis::both;
+            along_ = std::abs(gone.x) >= std::abs(gone.y) * 1.4f ? Axis::x : Axis::y;
             // from where the slop ended, so what is dragged does not jump by it
-            last_ = Vec2{start_.x + gone.x * (kSlop / far), start_.y + gone.y * (kSlop / far)};
+            last_ = Vec2{start_.x + gone.x * (slop / far), start_.y + gone.y * (slop / far)};
         }
         if (state_ != State::drag) return;
         Vec2 d = p->at - last_;
@@ -238,9 +240,9 @@ class TouchGestures {
         return Vec2{(newest.at.x - oldest->at.x) / dt, (newest.at.y - oldest->at.y) / dt};
     }
 
-    enum class Axis : std::uint8_t { both, x, y };
+    enum class Axis : std::uint8_t { unknown, x, y };
     State  state_ = State::idle;
-    Axis   along_ = Axis::both;
+    Axis   along_ = Axis::unknown;
     int    finger_ = -1, a_ = -1, b_ = -1;
     Vec2   start_{}, last_{}, speed_{}, tapped_at_{};
     double began_ = 0.0, glide_at_ = 0.0, tapped_ = -1.0;

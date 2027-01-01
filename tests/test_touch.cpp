@@ -68,6 +68,18 @@ void drags() {
         const auto e = k.all<ScrollEvent>();
         check(e.size() == 2 && e.back().delta == Vec2{} && e.back().at == Vec2{160, 380}, "across its axis it scrolls nothing, and is still followed");
     }
+    const auto one_way = [](const Hand& k) { const Vec2 s = k.scrolled(); return (s.x == 0.0f) != (s.y == 0.0f); };
+    for (int deg = 0; deg < 360; deg += 5) {
+        const float a = static_cast<float>(deg) * 0.0174533f;
+        Hand k;
+        k.down(1.0, {300, 300});
+        // (on its way the finger drifts, and now and then goes only sideways)
+        for (int i = 1; i <= 12; ++i) { const float r = 9.0f * static_cast<float>(i); k.move(1.0 + 0.01 * i, {300 + r * std::cos(a) + (i % 3 == 0 ? 6.0f : 0.0f), 300 + r * std::sin(a)}); }
+        k.up(1.13, {300, 300});
+        for (double t = 1.14; k.g.gliding() && t < 6.0; t += 1.0 / 60) k.g.tick(t, k.out);
+        check(one_way(k), "whichever way a drag goes, it and its glide go one way");
+        if (deg == 45 || deg == 135) check(k.scrolled().x == 0.0f, "a slanted one goes up or down");
+    }
     check(h.all<MouseDown>().empty(), "...and is no click");
     h.up(1.12, {110, 296});
     check(h.g.gliding(), "let go while moving, it glides");
@@ -103,6 +115,21 @@ void caught_and_rested() {
     check(!h.g.gliding(), "a finger put on a glide stops it");
     h.up(1.25, {0, 300});
     check(h.all<MouseDown>().empty(), "...and is no tap on what was passing");
+    {
+        Hand k;
+        k.down(1.0, {0, 500});
+        for (int i = 1; i <= 8; ++i) k.move(1.0 + 0.01 * i, {0, 500.0f - 20.0f * static_cast<float>(i)});
+        k.up(1.08, {0, 340});
+        k.g.tick(1.1, k.out);
+        k.down(1.2, {100, 500});
+        k.out.clear();
+        k.move(1.21, {102, 499});
+        check(k.scrolled() == Vec2{}, "a finger that trembles on a glide it caught moves nothing");
+        for (int i = 1; i <= 10; ++i) k.move(1.21 + 0.01 * i, {102.0f + 3.0f * static_cast<float>(i), 499.0f - 12.0f * static_cast<float>(i)});
+        k.up(1.32, {132, 379});
+        for (double t = 1.33; k.g.gliding() && t < 6.0; t += 1.0 / 60) k.g.tick(t, k.out);
+        check(k.scrolled().x == 0.0f && k.scrolled().y < -116.0f, "...and scrolls on from there, not sideways");
+    }
 
     Hand slow;
     slow.down(1.0, {0, 500});
