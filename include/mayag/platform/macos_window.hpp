@@ -56,6 +56,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -105,17 +106,30 @@ namespace objc {
 /// Typed `objc_msgSend`. The cast is required: `objc_msgSend` is declared
 /// variadic, but calling it that way has the wrong ABI for anything but
 /// integer args on arm64. Casting to the exact signature is the documented,
-/// correct way to invoke it.
+/// correct way to invoke it. On x86-64 what returns a struct of more than 16
+/// bytes (a CGRect) is another function: through the plain one, the callee
+/// takes the hidden result pointer for `self`.
+template <typename Ret>
+inline auto send_for() {
+#if defined(__x86_64__)
+    if constexpr (std::is_class_v<Ret>) {
+        if constexpr (sizeof(Ret) > 16) return &objc_msgSend_stret;
+        else return &objc_msgSend;
+    } else
+#endif
+    return &objc_msgSend;
+}
+
 template <typename Ret, typename... Args>
 inline Ret msg(id self, SEL op, Args... args) {
     using Fn = Ret (*)(id, SEL, Args...);
-    return reinterpret_cast<Fn>(&objc_msgSend)(self, op, args...);
+    return reinterpret_cast<Fn>(send_for<Ret>())(self, op, args...);
 }
 
 template <typename Ret, typename... Args>
 inline Ret msg_cls(Class cls, SEL op, Args... args) {
     using Fn = Ret (*)(Class, SEL, Args...);
-    return reinterpret_cast<Fn>(&objc_msgSend)(cls, op, args...);
+    return reinterpret_cast<Fn>(send_for<Ret>())(cls, op, args...);
 }
 
 inline id cls(const char* name) { return reinterpret_cast<id>(objc_getClass(name)); }
