@@ -184,6 +184,9 @@ struct AppConfig {
     /// Wayland: show the first frame as soon as there is one, drawn on the CPU
     /// if the GPU's driver is still starting. MAYAG_GPU_WAIT_MS overrides.
     bool        cpu_first = false;
+    /// Wayland: open the window at once in the theme's background, before the
+    /// first frame is there (WindowConfig::map_early).
+    bool        map_early = false;
     /// Ask the compositor for server-side decorations. An app that draws its
     /// own title bar (a terminal, an editor) turns this off; a tiling WM
     /// never decorates either way.

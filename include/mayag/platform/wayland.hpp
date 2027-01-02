@@ -702,7 +702,39 @@ class WaylandWindow {
         // ~80 MB at 2x) are only needed when the CPU path presents, so with
         // the GPU up they're made on first use instead.
         if (!gpu_on()) resize_surfaces();
+        if (cfg.map_early && !cfg.transparent && !cfg.popover && viewport_ != nullptr) map_early();
         return true;
+    }
+
+    /// Put the window on the screen before there is a frame for it: one pixel
+    /// of its background, stretched over it.
+    void map_early() {
+        const wl::Lib& L = wl::lib();
+        const auto b8 = [](float c) { return static_cast<std::uint32_t>(std::clamp(c, 0.0f, 1.0f) * 255.0f + 0.5f); };
+        const std::uint32_t px = 0xFF000000u | b8(cfg_.background.c0) << 16 | b8(cfg_.background.c1) << 8 | b8(cfg_.background.c2);
+        const int fd = wldetail::make_shm_fd(4);
+        if (fd < 0) return;
+        if (::pwrite(fd, &px, 4, 0) == 4)
+            if (wl::proxy* pool = wl::request_new(shm_, wl::shm_create_pool, L.i_shm_pool, wl::version_of(shm_), fd, std::int32_t{4})) {
+                plain_ = wl::request_new(pool, wl::shm_pool_create_buffer, L.i_buffer, wl::version_of(pool), std::int32_t{0}, std::int32_t{1},
+                                         std::int32_t{1}, std::int32_t{4}, static_cast<std::uint32_t>(wl::shm_format_xrgb8888));
+                wl::request_destroy(pool, wl::shm_pool_destroy);
+            }
+        ::close(fd);
+        if (plain_ == nullptr) return;
+        apply_surface_geometry();
+        wl::request(surface_, wl::surface_attach, plain_, std::int32_t{0}, std::int32_t{0});
+        wl::request(surface_, wl::surface_damage, std::int32_t{0}, std::int32_t{0}, std::int32_t{0x7FFFFFFF}, std::int32_t{0x7FFFFFFF});
+        wl::request(surface_, wl::surface_commit);
+        L.display_flush(display_);
+        startup::mark("window open (plain)");
+    }
+
+    /// Answer the compositor while the program is still starting; what was
+    /// typed and pressed is for the first dispatch() that somebody reads.
+    void pump() {
+        auto events = dispatch();
+        early_.insert(early_.end(), std::make_move_iterator(events.begin()), std::make_move_iterator(events.end()));
     }
 
     /// The xdg role: an ordinary window.
@@ -975,7 +1007,11 @@ class WaylandWindow {
 #endif
             resize_needed_ = false;
             pending_.push_back(ResizeEvent{logical_, scale_, {}});
-        } else if (acked_ && frames_presented_ > 0) {
+            if (acked_ && plain_ != nullptr && frames_presented_ == 0) {   // (no frame yet to carry the answer: as below)
+                wl::request(surface_, wl::surface_commit);
+                L.display_flush(display_);
+            }
+        } else if (acked_ && (frames_presented_ > 0 || plain_ != nullptr)) {
             // The answer to a configure counts from the next commit. One that
             // changes nothing we draw (the first after the window is mapped:
             // activated, tiled) brings no frame, and sway keeps the window off
@@ -984,6 +1020,10 @@ class WaylandWindow {
             L.display_flush(display_);
         }
         acked_ = false;
+        if (!early_.empty()) {
+            pending_.insert(pending_.begin(), std::make_move_iterator(early_.begin()), std::make_move_iterator(early_.end()));
+            early_.clear();
+        }
 
         return std::move(pending_);
     }
@@ -3401,6 +3441,8 @@ class WaylandWindow {
         pending_feedback_.clear();
         wl::destroy(frame_callback_);
         wl::destroy(cursor_device_);
+        if (plain_ != nullptr) wl::request_destroy(plain_, wl::buffer_destroy);
+        plain_ = nullptr;
         wl::destroy(viewport_);
         wl::destroy(frac_scale_);
         wl::destroy(decoration_);
@@ -3557,6 +3599,8 @@ class WaylandWindow {
     std::string        title_{};
     std::string        clipboard_{};
     std::vector<Event> pending_{};
+    std::vector<Event> early_{};         ///< read by pump(), owed to the program
+    wl::proxy*         plain_ = nullptr; ///< the pixel the window was opened with (map_early)
 
     Vec2  logical_{1024, 640};
     float scale_   = 1.0f;
@@ -3712,6 +3756,8 @@ class WaylandWindow {
 
     [[nodiscard]] int fd() const noexcept { return p_ ? p_->fd() : -1; }
     [[nodiscard]] std::vector<Event> dispatch() { return p_->dispatch(); }
+    /// dispatch() for a program not running yet: what came is kept for it.
+    void pump() { p_->pump(); }
 
     void present(const DrawList& dl, Color<Srgb> clear) { p_->present(dl, clear); }
     /// The frame given away: `dl` comes back holding an older one's storage,

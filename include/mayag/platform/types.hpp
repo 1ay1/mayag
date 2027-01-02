@@ -88,6 +88,11 @@ struct WindowConfig {
     /// Wayland: a first frame that is ready before the GPU goes out on the CPU
     /// (the same picture), instead of waiting for the driver to start.
     bool        cpu_first   = false;
+    /// Wayland: the window opens at once, plain `background` all over, and the
+    /// first frame is drawn into it. A compositor settles a window's size (and
+    /// scale) only when something is in it, which takes it a refresh or two:
+    /// they pass while the program starts. Not for a transparent window.
+    bool        map_early   = false;
     Color<Srgb> background  = rgb<0x0B0D10>;
     /// A secondary window of an app that already has one: no app-level setup
     /// (activation, launch handshake), placed near the main window.

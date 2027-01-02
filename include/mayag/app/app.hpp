@@ -67,7 +67,7 @@ namespace detail {
     return platform::WindowConfig{
         .title = cfg.title, .app_id = cfg.app_id, .size = cfg.size, .screen_position = cfg.screen_position, .min_size = cfg.min_size,
         .resizable = cfg.resizable, .decorated = cfg.decorated,
-        .transparent = cfg.transparent, .vsync = cfg.vsync, .cpu_first = cfg.cpu_first,
+        .transparent = cfg.transparent, .vsync = cfg.vsync, .cpu_first = cfg.cpu_first, .map_early = cfg.map_early,
         .background = cfg.theme.background, .option_as_alt = cfg.option_as_alt, .popover = cfg.popover,
     };
 }
@@ -529,14 +529,33 @@ void log_photon(W& window) {
 }
 }  // namespace detail
 
+namespace detail {
+using Pump = std::function<void()>;
+template <class W>
+void pump_window(W& window) { if constexpr (requires { window.pump(); }) window.pump(); }
+template <class Make>
+decltype(auto) make_flags(Make& make, const std::shared_ptr<typo::FontStack>& fonts, const Pump& pump) {
+    if constexpr (std::invocable<Make&, std::shared_ptr<typo::FontStack>, const Pump&>) return make(fonts, pump);
+    else return make(fonts);
+}
+template <class Make, class Flags>
+concept MakesFlags = (std::invocable<Make&, std::shared_ptr<typo::FontStack>> ||
+                      std::invocable<Make&, std::shared_ptr<typo::FontStack>, const Pump&>) &&
+    requires(Make& m, std::shared_ptr<typo::FontStack> f, Pump p) { { detail::make_flags(m, f, p) } -> std::convertible_to<Flags>; };
+}  // namespace detail
+
 /// Open a window and run P in it, with flags built from the FONTS once they
 /// are loaded: `make(stack)` returns P::Flags. Fonts load on a worker while
 /// the window opens (they don't depend on each other), so a program whose
 /// starting data includes its font set gets it without a global and without
 /// losing that overlap.
+///
+/// `make(stack, pump)` is asked instead where it can be: one that waits for
+/// something of its own calls pump() meanwhile (each ms or so), which answers
+/// the compositor. A window that is open already (AppConfig::map_early) has its
+/// size by the first frame then; what is typed into it is kept for the program.
 template <Program P, class Make>
-    requires std::invocable<Make&, std::shared_ptr<typo::FontStack>> &&
-             std::convertible_to<std::invoke_result_t<Make&, std::shared_ptr<typo::FontStack>>, jaal::prog::flags_t<P>>
+    requires detail::MakesFlags<Make, jaal::prog::flags_t<P>>
 int run(AppConfig cfg, Make make);
 
 /// Open a window and run P in it, starting from `flags` when P has Flags.
@@ -564,8 +583,7 @@ int run(AppConfig cfg, jaal::prog::flags_t<P> flags) {
 }
 
 template <Program P, class Make>
-    requires std::invocable<Make&, std::shared_ptr<typo::FontStack>> &&
-             std::convertible_to<std::invoke_result_t<Make&, std::shared_ptr<typo::FontStack>>, jaal::prog::flags_t<P>>
+    requires detail::MakesFlags<Make, jaal::prog::flags_t<P>>
 int run(AppConfig cfg, Make make) {
     detail::apply_env_overrides(cfg);
     std::optional<typo::system::FontLoad> fonts;
@@ -583,7 +601,8 @@ int run(AppConfig cfg, Make make) {
         cfg.fonts = fonts->get();
         startup::mark("fonts ready");
     }
-    jaal::prog::flags_t<P> flags = make(cfg.fonts);
+    const detail::Pump pump = [&window] { detail::pump_window(window); };
+    jaal::prog::flags_t<P> flags = detail::make_flags(make, cfg.fonts, pump);
     return run_on<P>(window, std::move(cfg), std::move(flags));
 }
 
