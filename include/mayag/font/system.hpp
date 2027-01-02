@@ -1278,19 +1278,47 @@ namespace detail {
         if (add_entry(e)) break;
     }
 
+    // What the chain serves, a bit for each codepoint: what the next two steps
+    // ask, of it and of the index of every face (`cover`), with no file opened.
+    constexpr std::uint32_t kMax = 0x110000;
+    std::vector<std::uint64_t> have(kMax / 64, 0);
+    // f(word, the bits of it that are of lo..hi), till one says true: a CJK
+    // face is 40000 characters in a few runs, and there are hundreds of faces
+    const auto words = [](std::uint32_t lo, std::uint32_t hi, auto&& f) {
+        hi = std::min(hi, kMax - 1);
+        for (std::uint32_t w = lo >> 6; lo <= hi && w <= hi >> 6; ++w) {
+            std::uint64_t m = ~std::uint64_t{0};
+            if (w == lo >> 6) m &= ~std::uint64_t{0} << (lo & 63);
+            if (w == hi >> 6) m &= ~std::uint64_t{0} >> (63 - (hi & 63));
+            if (f(w, m)) return true;
+        }
+        return false;
+    };
+    const auto mark = [&](std::uint32_t lo, std::uint32_t hi) {
+        (void)words(lo, hi, [&](std::uint32_t w, std::uint64_t m) { have[w] |= m; return false; });
+    };
+    for (std::size_t i = 0; i < stack->face_count(); ++i) {
+        const Face* f = stack->face_at(i);
+        if (f == nullptr) continue;
+        const bool lim = stack->limited(i);
+        for (const auto& [lo, hi] : f->file().cmap().runs()) {
+            if (!lim) { mark(lo, hi); continue; }
+            for (std::uint32_t c = lo; c <= hi && c < kMax; ++c) if (stack->serves(i, c)) mark(c, c);
+        }
+    }
+
     // 3b. Per-CODEPOINT coverage for what terminal UIs draw. Step 2 covers
     //     each SCRIPT by one probe letter, and "symbols" is many blocks: an
     //     agent's ⌕ ⟳ ⎺ ℘ had no face in the chain while DejaVu Sans Mono and
     //     Noto Sans Symbols, installed, had them -- tofu. So for every
     //     codepoint in tui_symbols() the chain doesn't serve, the first
     //     installed face that has it joins: monospace and symbol designs first
-    //     (drawn on a cell grid they fit best), then any. Bounded: each file
-    //     opened at most once, at most kMaxProbe files.
+    //     (drawn on a cell grid they fit best), then any.
     {
         std::vector<char32_t> want;
         for (const auto& r : tui_symbols())
             for (char32_t c = r.first; c <= r.second; ++c)
-                if (!served(c)) want.push_back(c);
+                if ((have[c >> 6] >> (c & 63) & 1) == 0) want.push_back(c);
         if (!want.empty()) {
             std::vector<const FontEntry*> order;
             for (std::string_view fam : symbol_font_families())
@@ -1298,19 +1326,16 @@ namespace detail {
             for (const auto& e : db.entries()) if (e.monospace && e.outlines && !e.italic && e.weight == 400) order.push_back(&e);
             for (const auto& e : db.entries())
                 if (e.outlines && !e.italic && e.weight == 400 && (e.covers(Script::symbols) || e.covers(Script::math))) order.push_back(&e);
-            constexpr std::size_t kMaxProbe = 48;
-            std::size_t probed = 0;
             for (const FontEntry* e : order) {
-                if (want.empty() || probed >= kMaxProbe) break;
+                if (want.empty()) break;
                 if (already(e)) continue;
-                ++probed;
-                const auto face = Face::from_file(e->path, e->face_index);
-                if (!face) continue;
-                bool useful = false;
-                for (char32_t c : want) if (face->has_glyph(c)) { useful = true; break; }
-                if (!useful) continue;
-                if (!add_entry(e)) continue;
-                std::erase_if(want, [&](char32_t c) { return served(c); });
+                const auto has = [&](char32_t c) {   // (the runs are in order)
+                    const auto at = std::ranges::upper_bound(e->cover, static_cast<std::uint32_t>(c), {}, [](const auto& run) { return run.first; });
+                    return at != e->cover.begin() && std::prev(at)->second >= c;
+                };
+                if (std::ranges::none_of(want, has) || !add_entry(e)) continue;
+                for (const auto& [lo, hi] : e->cover) mark(lo, hi);
+                std::erase_if(want, has);
             }
         }
     }
@@ -1324,32 +1349,6 @@ namespace detail {
     //     then add every face that serves something it doesn't, plainest cut
     //     first, until nothing installed can add a character.
     {
-        constexpr std::uint32_t kMax = 0x110000;
-        std::vector<std::uint64_t> have(kMax / 64, 0);
-        // f(word, the bits of it that are of lo..hi), till one says true: a CJK
-        // face is 40000 characters in a few runs, and there are hundreds of faces
-        const auto words = [](std::uint32_t lo, std::uint32_t hi, auto&& f) {
-            hi = std::min(hi, kMax - 1);
-            for (std::uint32_t w = lo >> 6; lo <= hi && w <= hi >> 6; ++w) {
-                std::uint64_t m = ~std::uint64_t{0};
-                if (w == lo >> 6) m &= ~std::uint64_t{0} << (lo & 63);
-                if (w == hi >> 6) m &= ~std::uint64_t{0} >> (63 - (hi & 63));
-                if (f(w, m)) return true;
-            }
-            return false;
-        };
-        const auto mark = [&](std::uint32_t lo, std::uint32_t hi) {
-            (void)words(lo, hi, [&](std::uint32_t w, std::uint64_t m) { have[w] |= m; return false; });
-        };
-        for (std::size_t i = 0; i < stack->face_count(); ++i) {
-            const Face* f = stack->face_at(i);
-            if (f == nullptr) continue;
-            const bool lim = stack->limited(i);
-            for (const auto& [lo, hi] : f->file().cmap().runs()) {
-                if (!lim) { mark(lo, hi); continue; }
-                for (std::uint32_t c = lo; c <= hi && c < kMax; ++c) if (stack->serves(i, c)) mark(c, c);
-            }
-        }
         // what is worth drawing: assigned characters, not controls or private use
         const auto wanted = [](std::uint32_t c) {
             if (!lastresort::tofu_wanted(c)) return false;
