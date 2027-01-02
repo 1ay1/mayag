@@ -83,6 +83,7 @@
 #include <cstring>
 #include <functional>
 #include <array>
+#include <bit>
 #include <fcntl.h>
 #include <optional>
 #include <poll.h>
@@ -701,8 +702,12 @@ class WaylandWindow {
         // The shm buffers (a float framebuffer plus three encoded copies,
         // ~80 MB at 2x) are only needed when the CPU path presents, so with
         // the GPU up they're made on first use instead.
-        if (!gpu_on()) resize_surfaces();
-        if (cfg.map_early && !cfg.transparent && !cfg.popover && viewport_ != nullptr) map_early();
+        const bool early = cfg.map_early && !cfg.transparent && !cfg.popover && viewport_ != nullptr;
+        if (early) map_early();   // (first: the compositor has it while the buffers are made)
+        if (!gpu_on()) {
+            resize_surfaces();
+            if (early) warm();
+        }
         return true;
     }
 
@@ -728,6 +733,18 @@ class WaylandWindow {
         wl::request(surface_, wl::surface_commit);
         L.display_flush(display_);
         startup::mark("window open (plain)");
+    }
+
+    /// What the first frame would otherwise meet for the first time: the
+    /// rasteriser's threads, and the pages of the buffer it goes into. The
+    /// program is still starting; there is time for it now.
+    void warm() {
+        const auto& b = buffers_[0];
+        if (b.pixels == nullptr) return;
+        constexpr std::size_t kPiece = 128 * 1024;
+        backend::shared_pool().parallel_for((b.bytes + kPiece - 1) / kPiece, [&](std::size_t k) {
+            std::memset(b.pixels + k * kPiece, 0, std::min(kPiece, b.bytes - k * kPiece));
+        });
     }
 
     /// Answer the compositor while the program is still starting; what was
@@ -1941,11 +1958,21 @@ class WaylandWindow {
         });
     }
 
-    /// One row: un-premultiply, sRGB-encode, store BGRA.
+    /// One row: un-premultiply, sRGB-encode, store BGRA. A pixel like the one
+    /// before it (most of a window is its background) is that one's bytes again.
     static void encode_row_bgra(const Vec4* src, std::uint8_t* dst,
                                 std::size_t count) noexcept {
+        using Bits = std::array<std::uint64_t, 2>;
+        Bits was{};
         for (std::size_t i = 0; i < count; ++i) {
             const Vec4& p = src[i];
+            const Bits now = std::bit_cast<Bits>(p);
+            if (i > 0 && now[0] == was[0] && now[1] == was[1]) {
+                std::memcpy(dst, dst - 4, 4);
+                dst += 4;
+                continue;
+            }
+            was = now;
             const float a = p.w >= 1.0f ? 1.0f : (p.w <= 0.0f ? 0.0f : p.w);
             if (a >= 1.0f) {
                 dst[0] = backend::detail::srgb_encode(p.z);   // B
