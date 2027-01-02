@@ -564,13 +564,16 @@ int main() {
         check(unset_all && gpu_all && soft && vk && junk,
               "MAYAG_BACKEND: unset or gpu = any GPU, a name = that one, software = none, unknown = ignored");
         const bool waits = gp::first_frame_wait(C::vulkan, env).count() == 3000 &&
-                           gp::first_frame_wait(C::d3d11, env).count() == 1000;
+                           gp::first_frame_wait(C::d3d11, env).count() == 1000 &&
+                           gp::first_frame_wait(C::vulkan, true, env).count() == 0;
         wait_v = "0";
         const bool zero = gp::first_frame_wait(C::vulkan, env).count() == 0;
+        wait_v = "500";
+        const bool said = gp::first_frame_wait(C::vulkan, true, env).count() == 500;
         wait_v = nullptr; async_v = "0";
         const bool forever = gp::first_frame_wait(C::d3d11, env).count() > 1'000'000;
         async_v = nullptr;
-        check(waits && zero && forever, "first frame waits 3 s for Vulkan, 1 s for D3D11/Metal; WAIT_MS and ASYNC=0 override both");
+        check(waits && zero && said && forever, "first frame waits 3 s for Vulkan, 1 s for D3D11/Metal, 0 for cpu_first; WAIT_MS and ASYNC=0 override all");
         present_v = "fifo";
         const bool fifo = gp::present_mode(env) == gp::Present::fifo;
         present_v = "immediate";

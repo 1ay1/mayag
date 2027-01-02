@@ -181,6 +181,9 @@ struct AppConfig {
     Vec2        min_size{};      ///< the smallest the window resizes to (0: the platform's floor)
     bool        resizable = true;
     bool        vsync     = true;   ///< false: async presents (tearing), input drawn at once: lowest latency
+    /// Wayland: show the first frame as soon as there is one, drawn on the CPU
+    /// if the GPU's driver is still starting. MAYAG_GPU_WAIT_MS overrides.
+    bool        cpu_first = false;
     /// Ask the compositor for server-side decorations. An app that draws its
     /// own title bar (a terminal, an editor) turns this off; a tiling WM
     /// never decorates either way.
@@ -635,6 +638,8 @@ class window_host {
         // vsync off (async/tearing presents): a frame is shown the moment it
         // is submitted, so holding it for a vblank only adds latency.
         if (!cfg_.vsync) return now;
+        // the first frame: none is queued before it, and nothing shows until it
+        if (last_draw_ == time_point{}) return now;
         // pacing rule 1, for every queue model: a held draw keeps the deadline
         // it was held for; a timer waking a hair past it draws now.
         if (hold_.held()) return hold_.deadline();

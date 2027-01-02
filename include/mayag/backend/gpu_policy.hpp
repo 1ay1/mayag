@@ -87,12 +87,17 @@ using EnvLookup = const char* (*)(const char*);
 /// laptop can take seconds (3000 ms); D3D11 / Metal come up in well under
 /// one (1000 ms). MAYAG_GPU_WAIT_MS overrides both (0: draw on the CPU first
 /// and switch when ready); MAYAG_GPU_ASYNC=0 waits however long it takes.
-[[nodiscard]] inline std::chrono::milliseconds first_frame_wait(Choice device, EnvLookup env = real_env) {
+/// `cpu_first`: the program would rather not wait (the user's word still wins).
+[[nodiscard]] inline std::chrono::milliseconds first_frame_wait(Choice device, bool cpu_first, EnvLookup env = real_env) {
     if (const char* a = env("MAYAG_GPU_ASYNC"); a != nullptr && std::string_view{a} == "0")
         return std::chrono::milliseconds{1 << 30};
     if (const char* e = env("MAYAG_GPU_WAIT_MS"); e != nullptr && *e != '\0')
         return std::chrono::milliseconds{std::max(0, std::atoi(e))};
+    if (cpu_first) return std::chrono::milliseconds{0};
     return std::chrono::milliseconds{device == Choice::vulkan ? 3000 : 1000};
+}
+[[nodiscard]] inline std::chrono::milliseconds first_frame_wait(Choice device, EnvLookup env = real_env) {
+    return first_frame_wait(device, false, env);
 }
 
 /// The swapchain's present mode the user forced, if any.

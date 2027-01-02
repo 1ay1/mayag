@@ -85,6 +85,9 @@ struct WindowConfig {
     bool        decorated   = true;
     bool        transparent = false;
     bool        vsync       = true;
+    /// Wayland: a first frame that is ready before the GPU goes out on the CPU
+    /// (the same picture), instead of waiting for the driver to start.
+    bool        cpu_first   = false;
     Color<Srgb> background  = rgb<0x0B0D10>;
     /// A secondary window of an app that already has one: no app-level setup
     /// (activation, launch handshake), placed near the main window.

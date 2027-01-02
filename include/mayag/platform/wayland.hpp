@@ -683,7 +683,11 @@ class WaylandWindow {
             // Only if it misses the budget do the first frames go out on the
             // CPU and the window switch when it is ready. MAYAG_GPU_WAIT_MS=0
             // restores CPU-first.
-            const auto budget = backend::gpu_policy::first_frame_wait(backend::gpu_policy::Choice::vulkan);
+            //
+            // cfg.cpu_first asks for that from the program: one with things to
+            // start of its own is ready long after this, and by then either
+            // the GPU is too or there is a picture to show without it.
+            const auto budget = backend::gpu_policy::first_frame_wait(backend::gpu_policy::Choice::vulkan, cfg.cpu_first);
             if (auto t = bringup_.first_frame(budget)) adopt_gpu(std::move(*t));
         }
         if (!gpu_) gpu_ = std::make_unique<backend::VulkanDevice>();
@@ -1051,6 +1055,13 @@ class WaylandWindow {
             if (frame_asked_ == std::chrono::steady_clock::time_point{}) frame_asked_ = std::chrono::steady_clock::now();
             wl::lib().display_flush(display_);
             ++frames_presented_;
+            // The CPU's frames are off the surface now, and not before: a
+            // buffer destroyed while it shows leaves what shows undefined.
+            if (shm_made_) {
+                drop_shm();
+                fb_ = backend::Framebuffer{1, 1};
+                shm_made_ = false;
+            }
             return;
         }
 #endif
@@ -1582,12 +1593,6 @@ class WaylandWindow {
         on_cpu().lower();
         apply_surface_geometry();   // the size may have changed since the CPU frames
         images::replay(images_, *gpu_);   // every image uploaded while on shm
-        // The shm buffers are done with; give them back.
-        if (shm_made_) {
-            drop_shm();
-            fb_ = backend::Framebuffer{1, 1};
-            shm_made_ = false;
-        }
     }
 
     /// The device is lost: this frame goes out on the CPU, and a new device
