@@ -655,8 +655,13 @@ class Software {
             kind == ShapeKind::shadow && (inst.flags & instance_flags::inset) == 0u &&
             (inst.flags & instance_flags::gradient) == 0 && simple_blend;
 
+        // A gradient's inside is as covered as a flat fill's; only its colour
+        // changes from pixel to pixel.
+        const bool covered_inside = plain_fill || plain_shadow ||
+            (kind == ShapeKind::rounded_box && (inst.flags & instance_flags::stroke_only) == 0);
+
         Rect interior{};
-        if (plain_fill || plain_shadow) {
+        if (covered_inside) {
             const float r = num::max(num::max(inst.radii.x, inst.radii.y),
                                      num::max(inst.radii.z, inst.radii.w));
             // 1 px inset keeps the antialiased edge on the slow path.
@@ -688,6 +693,25 @@ class Software {
             const float cx = center.x + inst.params.z, cy = center.y + inst.params.w;
             if (bx > 1.0f && by > 1.0f) {
                 const Rect h = Rect::from_bounds({cx - bx, cy - by}, {cx + bx, cy + by}).intersect(bounds);
+                if (!h.empty()) {
+                    hx0 = static_cast<int>(std::ceil(h.left()));
+                    hy0 = static_cast<int>(std::ceil(h.top()));
+                    hx1 = static_cast<int>(std::floor(h.right()));
+                    hy1 = static_cast<int>(std::floor(h.bottom()));
+                }
+            }
+        }
+
+        // ── a border: its middle is empty too ───────────────────────────
+        //
+        // A stroke paints nothing deeper inside than it is wide, past where
+        // its corners curve. An outlined pane asked the field about every
+        // pixel it holds, to be told 0 (most of a full frame's raster time).
+        if (kind == ShapeKind::rounded_box && (inst.flags & instance_flags::stroke_only) != 0u) {
+            const float r = num::max(num::max(inst.radii.x, inst.radii.y), num::max(inst.radii.z, inst.radii.w));
+            const float m = num::max(r, 0.0f) + num::max(inst.params.x, 0.0f) + 1.0f;   // the corner, the stroke, a pixel to spare
+            if (shape.width() > m * 2.0f + 2.0f && shape.height() > m * 2.0f + 2.0f) {
+                const Rect h = shape.inset(m).intersect(bounds);
                 if (!h.empty()) {
                     hx0 = static_cast<int>(std::ceil(h.left()));
                     hy0 = static_cast<int>(std::ceil(h.top()));
@@ -892,6 +916,7 @@ class Software {
                 col_colour.push_back(shade(inst, kind, Vec2{static_cast<float>(x) + 0.5f, static_cast<float>(y0) + 0.5f}, shape));
         }
 
+        const bool flat_inside = plain_fill || plain_shadow;   // one colour, blended as it is
         for (int y = y0; y < y1; ++y) {
             const bool interior_row = has_interior && y >= iy0 && y < iy1;
             const bool hollow_row = y >= hy0 && y < hy1 && hx1 > hx0;
@@ -902,9 +927,11 @@ class Software {
                     x = hx1 - 1;
                     continue;
                 }
-                if (interior_row && x >= ix0 && x < ix1) {
+                const bool inside = interior_row && x >= ix0 && x < ix1;
+                if (inside && flat_inside) {
                     // Fully covered: blend once, then skip the whole span.
-                    for (; x < ix1; ++x) fb.blend(x, y, inst.color, 1.0f);
+                    if (inst.color.w >= 1.0f) std::fill_n(&fb.at(x, y), ix1 - x, inst.color), x = ix1;
+                    else for (; x < ix1; ++x) fb.blend(x, y, inst.color, 1.0f);
                     --x;
                     continue;
                 }
@@ -913,7 +940,7 @@ class Software {
                 // makes a 1px line land ON a pixel instead of straddling two.
                 const Vec2 p{static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f};
 
-                const float cov = coverage_at(inst, kind, p, center, half, texture, sampler);
+                const float cov = inside ? 1.0f : coverage_at(inst, kind, p, center, half, texture, sampler);
                 if (cov <= 0.001f) continue;
 
                 if (!is_gradient && simple_blend) {

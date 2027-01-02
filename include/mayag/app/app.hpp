@@ -529,8 +529,16 @@ void log_photon(W& window) {
 }
 }  // namespace detail
 
+/// What a `make` that waits is handed: called, it answers the compositor (each
+/// ms or so); and it says how big the window is, for who has use for the wait.
+struct Waiting {
+    std::function<void()>  pump;
+    std::function<Vec2()>  size;
+    std::function<float()> dpi_scale;
+    void operator()() const { if (pump) pump(); }
+};
 namespace detail {
-using Pump = std::function<void()>;
+using Pump = Waiting;
 template <class W>
 void pump_window(W& window) { if constexpr (requires { window.pump(); }) window.pump(); }
 template <class Make>
@@ -601,7 +609,7 @@ int run(AppConfig cfg, Make make) {
         cfg.fonts = fonts->get();
         startup::mark("fonts ready");
     }
-    const detail::Pump pump = [&window] { detail::pump_window(window); };
+    const Waiting pump{[&window] { detail::pump_window(window); }, [&window] { return window.size(); }, [&window] { return window.dpi_scale(); }};
     jaal::prog::flags_t<P> flags = detail::make_flags(make, cfg.fonts, pump);
     return run_on<P>(window, std::move(cfg), std::move(flags));
 }
