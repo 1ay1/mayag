@@ -967,7 +967,15 @@ class WaylandWindow {
 #endif
             resize_needed_ = false;
             pending_.push_back(ResizeEvent{logical_, scale_, {}});
+        } else if (acked_ && frames_presented_ > 0) {
+            // The answer to a configure counts from the next commit. One that
+            // changes nothing we draw (the first after the window is mapped:
+            // activated, tiled) brings no frame, and sway keeps the window off
+            // the screen for 200 ms, waiting for it.
+            wl::request(surface_, wl::surface_commit);
+            L.display_flush(display_);
         }
+        acked_ = false;
 
         return std::move(pending_);
     }
@@ -2146,6 +2154,7 @@ class WaylandWindow {
         Impl* w = self(data);
         wl::request(xdg_surf, wl::xdg_surface_ack_configure, serial);
         w->configured_ = true;
+        w->acked_ = true;
     }
 
     static inline const struct {
@@ -3541,6 +3550,7 @@ class WaylandWindow {
 
     bool open_             = false;
     bool configured_       = false;
+    bool acked_            = false;   ///< a configure was answered, and no commit since carries the answer
     bool resize_needed_    = false;
     bool first_frame_      = true;
     bool damage_supported_ = false;
