@@ -68,7 +68,7 @@ void drags() {
         const auto e = k.all<ScrollEvent>();
         check(e.size() == 2 && e.back().delta == Vec2{} && e.back().at == Vec2{160, 380}, "across its axis it scrolls nothing, and is still followed");
     }
-    const auto one_way = [](const Hand& k) { const Vec2 s = k.scrolled(); return (s.x == 0.0f) != (s.y == 0.0f); };
+    const auto one_way = [](const Hand& k) { const Vec2 by = k.scrolled(); return (by.x == 0.0f) != (by.y == 0.0f); };
     for (int deg = 0; deg < 360; deg += 5) {
         const float a = static_cast<float>(deg) * 0.0174533f;
         Hand k;
