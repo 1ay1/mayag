@@ -482,16 +482,20 @@ int run_headless(AppConfig cfg, jaal::prog::flags_t<P> flags, Driver&& drive) {
 /// Start the GPU's window-independent bring-up now, on a worker, so it
 /// overlaps everything an app does before it opens its window (config,
 /// fonts, the shell). Call it first thing in main(); run() adopts the
-/// result. A no-op where the window brings its GPU up itself.
+/// result. A no-op where the window brings its GPU up itself. CPU_FIRST: what
+/// the program's AppConfig::cpu_first will be (such a window wants the GPU only
+/// after its first frame, where the platform can show one without it).
 namespace detail {
 template <class W>
-void gpu_prestart_on() {
+void gpu_prestart_on(bool cpu_first) {
+    if constexpr (requires { W::shows_cpu_first; })
+        if (cpu_first) return;
     if constexpr (platform::has<W, platform::cap::prestarts_gpu>) W::gpu_prestart();
 }
 }  // namespace detail
-inline void gpu_prestart() {
+inline void gpu_prestart(bool cpu_first = false) {
     platform::raise_ui_thread();   // before the first thread starts: they inherit it
-    detail::gpu_prestart_on<platform::Native>();
+    detail::gpu_prestart_on<platform::Native>(cpu_first);
 }
 
 namespace detail {

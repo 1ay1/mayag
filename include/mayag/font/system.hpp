@@ -1326,9 +1326,20 @@ namespace detail {
     {
         constexpr std::uint32_t kMax = 0x110000;
         std::vector<std::uint64_t> have(kMax / 64, 0);
-        const auto bit = [&](std::uint32_t c) { return (have[c >> 6] >> (c & 63)) & 1u; };
+        // f(word, the bits of it that are of lo..hi), till one says true: a CJK
+        // face is 40000 characters in a few runs, and there are hundreds of faces
+        const auto words = [](std::uint32_t lo, std::uint32_t hi, auto&& f) {
+            hi = std::min(hi, kMax - 1);
+            for (std::uint32_t w = lo >> 6; lo <= hi && w <= hi >> 6; ++w) {
+                std::uint64_t m = ~std::uint64_t{0};
+                if (w == lo >> 6) m &= ~std::uint64_t{0} << (lo & 63);
+                if (w == hi >> 6) m &= ~std::uint64_t{0} >> (63 - (hi & 63));
+                if (f(w, m)) return true;
+            }
+            return false;
+        };
         const auto mark = [&](std::uint32_t lo, std::uint32_t hi) {
-            for (std::uint32_t c = lo; c <= hi && c < kMax; ++c) have[c >> 6] |= std::uint64_t{1} << (c & 63);
+            (void)words(lo, hi, [&](std::uint32_t w, std::uint64_t m) { have[w] |= m; return false; });
         };
         for (std::size_t i = 0; i < stack->face_count(); ++i) {
             const Face* f = stack->face_at(i);
@@ -1347,8 +1358,11 @@ namespace detail {
         };
         const auto gains = [&](const FontEntry& e) {
             for (const auto& [lo, hi] : e.cover)
-                for (std::uint32_t c = lo; c <= hi && c < kMax; ++c)
-                    if (!bit(c) && wanted(c)) return true;
+                if (words(lo, hi, [&](std::uint32_t w, std::uint64_t m) {
+                        for (m &= ~have[w]; m != 0; m &= m - 1)
+                            if (wanted((w << 6) + static_cast<std::uint32_t>(std::countr_zero(m)))) return true;
+                        return false;
+                    })) return true;
             return false;
         };
         std::vector<const FontEntry*> pool;

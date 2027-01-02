@@ -575,18 +575,29 @@ namespace cff {
 
 /// A CFF INDEX: a count, an offset array, and packed data. Used for the
 /// charstrings, subroutines, and string tables.
+///
+/// The offsets are read where they lie, when asked for: a CJK face has 65536
+/// glyphs, and every face of a chain is parsed before a window shows.
 struct Index {
     std::span<const std::uint8_t> data{};
-    std::vector<std::uint32_t>    offsets;   ///< count+1 entries, relative to `data`
+    std::span<const std::uint8_t> offs{};    ///< count+1 offsets of off_size bytes, from 1
+    std::uint32_t                 n = 0;
+    std::uint8_t                  off_size = 0;
     std::size_t                   end = 0;   ///< byte just past this INDEX
 
-    [[nodiscard]] std::uint32_t count() const noexcept {
-        return offsets.empty() ? 0 : static_cast<std::uint32_t>(offsets.size() - 1);
+    [[nodiscard]] std::uint32_t count() const noexcept { return n; }
+
+    /// Offset `i` (0 .. count), relative to `data`.
+    [[nodiscard]] std::uint32_t offset(std::uint32_t i) const noexcept {
+        const std::size_t p = static_cast<std::size_t>(i) * off_size;
+        std::uint32_t v = 0;
+        for (std::size_t k = p; k < p + off_size; ++k) v = (v << 8) | (k < offs.size() ? offs[k] : 0u);
+        return v == 0 ? 0 : v - 1;
     }
 
     [[nodiscard]] std::span<const std::uint8_t> at(std::uint32_t i) const noexcept {
-        if (i + 1 >= offsets.size()) return {};
-        const std::uint32_t b = offsets[i], e = offsets[i + 1];
+        if (i >= n) return {};
+        const std::uint32_t b = offset(i), e = offset(i + 1);
         if (e <= b || e > data.size()) return {};
         return data.subspan(b, e - b);
     }
@@ -607,22 +618,11 @@ struct Index {
     if (off_size < 1 || off_size > 4) { idx.end = pos + hdr + 1; return idx; }
 
     const std::size_t off_array = pos + hdr + 1;
-    const auto read_off = [&](std::uint32_t i) -> std::uint32_t {
-        const std::size_t p = off_array + static_cast<std::size_t>(i) * off_size;
-        std::uint32_t v = 0;
-        for (std::uint8_t k = 0; k < off_size; ++k) v = (v << 8) | r.u8_at(p + k);
-        return v;
-    };
-
-    idx.offsets.reserve(count + 1);
-    for (std::uint32_t i = 0; i <= count; ++i) {
-        // CFF offsets are 1-based into the data block.
-        const std::uint32_t o = read_off(i);
-        idx.offsets.push_back(o == 0 ? 0 : o - 1);
-    }
-
-    const std::size_t data_start = off_array + static_cast<std::size_t>(count + 1) * off_size;
-    const std::uint32_t total = idx.offsets.back();
+    const std::size_t data_start = off_array + (static_cast<std::size_t>(count) + 1) * off_size;
+    idx.offs = r.slice(off_array, data_start - off_array);
+    idx.n = count;
+    idx.off_size = off_size;
+    const std::uint32_t total = idx.offset(count);
     idx.data = r.slice(data_start, total);
     idx.end  = data_start + total;
     return idx;

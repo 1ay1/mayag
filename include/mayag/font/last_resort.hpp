@@ -561,6 +561,15 @@ inline void add_scaled(std::vector<Contour>& out, char ch, int x0, int y0, int x
 
 namespace detail {
 
+/// The rows (of 256) in which tofu_wanted isn't the same for every codepoint.
+/// Each of the others is asked about by its first: this is done as a program
+/// starts, and there are 1.1 million of them.
+[[nodiscard]] constexpr bool tofu_row_mixed(std::uint32_t row) noexcept {
+    for (const std::uint32_t r : {0x00, 0x03, 0x06, 0x11, 0x16, 0x17, 0x18, 0x20, 0x30, 0x31, 0xFE, 0xFF, 0x1BC, 0x1D1})
+        if (row == r) return true;
+    return false;
+}
+
 [[nodiscard]] inline std::vector<std::uint8_t> build_tofu_bytes() {
     constexpr std::uint32_t rows = 0x1100;
     std::vector<std::uint8_t> glyf;
@@ -577,43 +586,63 @@ namespace detail {
         max_contours = std::max(max_contours, static_cast<int>(cs.size()));
     };
     const int x0 = 70, x1 = ADVANCE - 70, y0 = -DESCENT + 60, y1 = ASCENT - 20, t = 26;
-    const auto frame = [&] {
+    {   // gid 0: .notdef, the frame
         std::vector<Contour> cs;
         cs.push_back(Contour{{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}});
         cs.push_back(Contour{{{x0 + t, y0 + t}, {x0 + t, y1 - t}, {x1 - t, y1 - t}, {x1 - t, y0 + t}}});
-        return cs;
-    };
-    append(frame());   // gid 0: .notdef
-
-    std::vector<std::uint32_t> gid_of_row(rows, 0);
-    std::uint16_t next = 1;
-    for (std::uint32_t r = 0; r < rows; ++r) {
-        bool any = false;
-        for (std::uint32_t c = r << 8; c < (r << 8) + 256 && !any; ++c) any = tofu_wanted(c);
-        if (!any) continue;
-        gid_of_row[r] = next++;
-        char hex[16];
-        const int n = std::snprintf(hex, sizeof hex, "%02X", static_cast<unsigned>(r));
-        std::string text{hex, hex + n};
-        text += "XX";
-        // two lines, the first the longer half: "134"/"XX", "04"/"XX"
-        const std::size_t cut = (text.size() + 1) / 2;
-        const std::string line[2] = {text.substr(0, cut), text.substr(cut)};
-        std::vector<Contour> cs = frame();
+        append(cs);
+    }
+    // Then the digits, each where it stands in a box: its text is two lines,
+    // the first the longer half: "04"/"XX", "134"/"XX", "10F"/"FXX"
+    const auto digit = [&](char ch, int ln, int cnt, int k) {
         const int ix0 = x0 + t + 22, ix1 = x1 - t - 22;
         const int top = y1 - t - 40, bot = y0 + t + 40, mid = (top + bot) / 2;
-        for (int ln = 0; ln < 2; ++ln) {
-            const int ya = ln == 0 ? mid + 26 : bot, yb = ln == 0 ? top : mid - 26;
-            const int cnt = static_cast<int>(line[ln].size());
-            const int w = (ix1 - ix0) / std::max(cnt, 1);
-            const int cw = std::min(w - 14, 150);                       // a digit's width
-            const int band = yb - ya, h = std::min(band, cw * 26 / 10);  // not stretched past a tall, narrow digit
-            const int cy = (ya + yb) / 2;
-            const int lx = ix0 + ((ix1 - ix0) - cnt * w) / 2 + (w - cw) / 2;
-            for (int k = 0; k < cnt; ++k)
-                add_scaled(cs, line[ln][static_cast<std::size_t>(k)], lx + k * w, cy - h / 2, lx + k * w + cw, cy + h / 2, 15);
-        }
+        const int ya = ln == 0 ? mid + 26 : bot, yb = ln == 0 ? top : mid - 26;
+        const int w = (ix1 - ix0) / cnt;
+        const int cw = std::min(w - 14, 150);                       // a digit's width
+        const int band = yb - ya, h = std::min(band, cw * 26 / 10);  // not stretched past a tall, narrow digit
+        const int cy = (ya + yb) / 2;
+        const int lx = ix0 + ((ix1 - ix0) - cnt * w) / 2 + (w - cw) / 2;
+        std::vector<Contour> cs;
+        add_scaled(cs, ch, lx + k * w, cy - h / 2, lx + k * w + cw, cy + h / 2, 15);
         append(cs);
+    };
+    for (int cnt = 2; cnt <= 3; ++cnt)
+        for (int k = 0; k < cnt; ++k)
+            for (const char ch : std::string_view{"0123456789ABCDEF"}) digit(ch, 0, cnt, k);
+    digit('X', 1, 2, 0);
+    digit('X', 1, 2, 1);
+    for (const char ch : std::string_view{"0123456789ABCDEF"}) digit(ch, 1, 3, 0);
+    digit('X', 1, 3, 1);
+    digit('X', 1, 3, 2);
+    const auto digit_gid = [](std::uint32_t value, std::uint32_t cnt, std::uint32_t k) { return 1 + (cnt == 2 ? k : 2 + k) * 16 + value; };
+    constexpr std::uint32_t xx_gid = 1 + 5 * 16, last3_gid = xx_gid + 2, xx3_gid = last3_gid + 16;
+    max_pts *= 6, max_contours *= 6;
+
+    // And a box for each row, of those: a thousand times less to draw up, and
+    // a twentieth of the memory, than as many outlines.
+    std::vector<std::uint32_t> gid_of_row(rows, 0);
+    std::uint16_t next = static_cast<std::uint16_t>(xx3_gid + 2);
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        bool any = tofu_wanted(r << 8);
+        if (tofu_row_mixed(r))
+            for (std::uint32_t c = r << 8; c < (r << 8) + 256 && !any; ++c) any = tofu_wanted(c);
+        if (!any) continue;
+        gid_of_row[r] = next++;
+        loca.push_back(static_cast<std::uint32_t>(glyf.size()));
+        puti16(glyf, -1);   // a composite
+        puti16(glyf, x0); puti16(glyf, y0); puti16(glyf, x1); puti16(glyf, y1);
+        const auto part = [&](std::uint32_t gid, bool more) {
+            put16(glyf, static_cast<std::uint16_t>(0x0002 | (more ? 0x0020 : 0)));   // ARGS_ARE_XY_VALUES, MORE_COMPONENTS
+            put16(glyf, static_cast<std::uint16_t>(gid));
+            put16(glyf, 0);   // not moved: dx and dy, a byte each
+        };
+        part(0, true);
+        const std::uint32_t top = r >= 0x1000 ? r >> 4 : r, cnt = r >= 0x100 ? 3 : 2;
+        for (std::uint32_t k = 0; k < cnt; ++k) part(digit_gid(top >> (4 * (cnt - 1 - k)) & 15, cnt, k), true);
+        if (r >= 0x1000) part(last3_gid + (r & 15), true);
+        part(r >= 0x1000 ? xx3_gid : xx_gid, true);
+        part((r >= 0x1000 ? xx3_gid : xx_gid) + 1, false);
     }
     loca.push_back(static_cast<std::uint32_t>(glyf.size()));
     const std::uint16_t num_glyphs = next;
@@ -625,6 +654,7 @@ namespace detail {
         if (gid_of_row[r] == 0) continue;
         std::uint32_t lo = 0;
         bool open = false;
+        if (!tofu_row_mixed(r)) { groups.push_back({r << 8, (r << 8) + 255, gid_of_row[r]}); continue; }
         for (std::uint32_t c = r << 8; c <= (r << 8) + 256; ++c) {
             const bool on = c < (r << 8) + 256 && tofu_wanted(c);
             if (on && !open) { lo = c; open = true; }

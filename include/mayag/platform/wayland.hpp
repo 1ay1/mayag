@@ -588,7 +588,13 @@ class WaylandWindow {
         // Driver init (instance + device) takes tens of ms and needs no
         // window, so it runs on a worker while we talk to the compositor.
         const bool allow_gpu = backend::gpu_policy::allows(backend::gpu_policy::Choice::vulkan);
+        // A program that shows its first frame without the GPU (cpu_first)
+        // starts it after that frame: a driver's loading holds the loader's
+        // lock and the address space's, which everything else that starts up
+        // then stands in line for.
+        const auto budget = backend::gpu_policy::first_frame_wait(backend::gpu_policy::Choice::vulkan, cfg.cpu_first);
         if (auto& pre = prestart(); pre.pending()) bringup_ = std::move(pre);   // under way since gpu_prestart()
+        else if (allow_gpu && cfg.cpu_first && budget.count() == 0) gpu_later_ = true;
         else if (allow_gpu) bringup_.start(std::move(gpu_));   // platform/gpu_bringup.hpp
 #endif
 
@@ -685,13 +691,11 @@ class WaylandWindow {
             // restores CPU-first.
             //
             // cfg.cpu_first asks for that from the program: one with things to
-            // start of its own is ready long after this, and by then either
-            // the GPU is too or there is a picture to show without it.
-            const auto budget = backend::gpu_policy::first_frame_wait(backend::gpu_policy::Choice::vulkan, cfg.cpu_first);
+            // start of its own.
             if (auto t = bringup_.first_frame(budget)) adopt_gpu(std::move(*t));
         }
         if (!gpu_) gpu_ = std::make_unique<backend::VulkanDevice>();
-        startup::mark(bringup_.pending() ? "vulkan pending (missed the wait budget: cpu first)" : "vulkan ready (first frame)");
+        startup::mark(gpu_pending() ? "vulkan pending (missed the wait budget: cpu first)" : "vulkan ready (first frame)");
 #endif
 
         // The shm buffers (a float framebuffer plus three encoded copies,
@@ -1154,6 +1158,12 @@ class WaylandWindow {
         if (frame_asked_ == std::chrono::steady_clock::time_point{}) frame_asked_ = std::chrono::steady_clock::now();
         wl::lib().display_flush(display_);
         ++frames_presented_;
+#if MAYAG_GPU_VULKAN
+        if (gpu_later_) {   // (boot: cpu_first)
+            gpu_later_ = false;
+            bringup_.start(std::make_unique<backend::VulkanDevice>());
+        }
+#endif
     }
 
     /// Ask to be told when the next frame is wanted. Part of the commit that
@@ -1655,7 +1665,7 @@ class WaylandWindow {
     [[nodiscard]] std::string_view renderer_name() const noexcept {
 #if MAYAG_GPU_VULKAN
         if (gpu_active_) return "vulkan (wayland)";
-        if (bringup_.pending()) return "vulkan (wayland; first frames on cpu)";
+        if (gpu_pending()) return "vulkan (wayland; first frames on cpu)";
 #endif
         return "software (wayland/shm)";
     }
@@ -1671,7 +1681,7 @@ class WaylandWindow {
     [[nodiscard]] bool keeps_away() const noexcept { return gpu_active(); }
     [[nodiscard]] bool gpu_pending() const noexcept {
 #if MAYAG_GPU_VULKAN
-        return bringup_.pending();
+        return gpu_later_ || bringup_.pending();
 #else
         return false;
 #endif
@@ -3623,6 +3633,7 @@ class WaylandWindow {
     };
     using VulkanBringUp = GpuBringUp<backend::VulkanDevice, PrepareVulkan>;
     VulkanBringUp bringup_;
+    bool          gpu_later_ = false;   // started once the first frame is out (cpu_first)
     /// The bring-up begun by gpu_prestart(), before any window exists; the
     /// first window to open adopts it. Main thread only.
     static VulkanBringUp& prestart() {
@@ -3667,6 +3678,7 @@ class WaylandWindow {
     /// to show: they need no window, and they are the longest single thing
     /// before the first frame (NVIDIA: 0.2 - 0.4 s). An app calls this first
     /// thing in main(); the window it opens adopts the result.
+    static constexpr bool shows_cpu_first = true;   // WindowConfig::cpu_first is heeded here
     static void gpu_prestart() {
 #if MAYAG_GPU_VULKAN
         if (!backend::gpu_policy::allows(backend::gpu_policy::Choice::vulkan)) return;
